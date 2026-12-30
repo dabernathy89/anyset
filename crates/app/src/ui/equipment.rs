@@ -5,13 +5,16 @@ use anyset_domain::EquipmentConstraint;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{Overlay, State, equipment_label, format_lb};
+use crate::assets::equipment_fallback_code;
 use crate::theme::{
     BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, STATE_FATIGUED,
     STATE_READY, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, sans,
+    thumbnail_faceplate,
 };
 
 pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
+    let scale = cx.env().scale;
     let loc_name = s
         .active_location()
         .map(|l| l.name.as_str())
@@ -144,6 +147,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         let subtitle = eq.notes.clone().unwrap_or_else(|| {
             eq.constraint.load_model_tag().replace('_', " ")
         });
+        let eq_icon = s.assets.equipment_image(&eq.equipment_id, 44.0, scale);
 
         let mut card = col()
             .key(format!("eq_card_{}", eq.equipment_id))
@@ -158,8 +162,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 row()
                     .w_full()
                     .justify_between()
-                    .items_start()
+                    .items_center()
                     .gap(8.0)
+                    .child(thumbnail_faceplate(
+                        format!("eq_icon_{}", eq.equipment_id),
+                        eq_icon.as_ref(),
+                        equipment_fallback_code(&eq.equipment_id),
+                        format!("{title} icon"),
+                        44.0,
+                    ))
                     .child(
                         // grow(1.0) + min_w(0.0) + wrap() guarantees zero horizontal clipping
                         col()

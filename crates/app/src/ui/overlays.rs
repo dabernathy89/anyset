@@ -6,11 +6,12 @@ use anyset_domain::ExecutionMode;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{Overlay, State, VisionScanState, format_lb, short_unit_label, split_label};
+use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
     BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
     STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, header_keycap,
-    keycap, mono, primary_cta, sans,
+    keycap, mono, primary_cta, sans, start_peak_faceplate, thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -23,6 +24,7 @@ struct SafeInsets {
 
 pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
     let now_ms = cx.unix_ms();
+    let scale = cx.env().scale;
     let [top, right, bottom, left] = cx.safe_area();
     let insets = SafeInsets {
         top,
@@ -34,7 +36,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::None => None,
         Overlay::LocationPicker => Some(location_picker_sheet(s, now_ms, insets)),
         Overlay::NewLocation => Some(new_location_sheet(s, now_ms, insets)),
-        Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, insets)),
+        Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, scale, insets)),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, insets)),
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
@@ -45,11 +47,11 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             exercise_id,
             block_idx,
             slot_idx,
-        } => Some(info_sheet(s, exercise_id, *block_idx, *slot_idx, insets)),
+        } => Some(info_sheet(s, exercise_id, *block_idx, *slot_idx, scale, insets)),
         Overlay::Swap {
             block_idx,
             slot_idx,
-        } => Some(swap_sheet(s, *block_idx, *slot_idx, insets)),
+        } => Some(swap_sheet(s, *block_idx, *slot_idx, scale, insets)),
     }
 }
 
@@ -306,9 +308,23 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         )
 }
 
-fn info_sheet(s: &State, exercise_id: &str, block_idx: usize, slot_idx: usize, insets: SafeInsets) -> El {
+fn info_sheet(
+    s: &State,
+    exercise_id: &str,
+    block_idx: usize,
+    slot_idx: usize,
+    scale: f32,
+    insets: SafeInsets,
+) -> El {
     let spec = s.catalog.get(exercise_id);
     let name = spec.map(|e| e.name.as_str()).unwrap_or(exercise_id);
+    let start_img = s.assets.exercise_start_image(spec, exercise_id, 180.0, scale);
+    let peak_img = s.assets.exercise_peak_image(spec, exercise_id, 180.0, scale);
+    let fallback_code = exercise_fallback_code(name);
+    let single_position = start_img.is_some()
+        && peak_img.is_none()
+        && spec.is_some_and(|e| e.image_peak.is_none());
+
     let muscles_str = spec
         .map(|e| {
             e.muscles
@@ -343,6 +359,14 @@ fn info_sheet(s: &State, exercise_id: &str, block_idx: usize, slot_idx: usize, i
         .min_h(0.0)
         .gap(10.0)
         .scroll(ScrollSpec::default())
+        .child(start_peak_faceplate(
+            "info_illus",
+            name,
+            start_img.as_ref(),
+            peak_img.as_ref(),
+            &fallback_code,
+            single_position,
+        ))
         .child(bone_faceplate(
             name,
             format!("MUSCLES: {muscles_str}"),
@@ -378,7 +402,8 @@ fn info_sheet(s: &State, exercise_id: &str, block_idx: usize, slot_idx: usize, i
                         format_lb(p.target_rir)
                     ))
                     .font(sans(13.0, 400.0))
-                    .color(Color::srgb(TEXT_PRIMARY)),
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
                 );
             if let Some(band_lb) = p.suggested_band_boost_lb {
                 cap_box = cap_box.child(
@@ -387,7 +412,8 @@ fn info_sheet(s: &State, exercise_id: &str, block_idx: usize, slot_idx: usize, i
                         format_lb(band_lb)
                     ))
                     .font(mono(12.0, 600.0))
-                    .color(Color::srgb(STATE_READY)),
+                    .color(Color::srgb(STATE_READY))
+                    .wrap(),
                 );
             }
             body = body.child(cap_box);
@@ -463,7 +489,7 @@ fn info_sheet(s: &State, exercise_id: &str, block_idx: usize, slot_idx: usize, i
     modal_shell("info_sheet", "Exercise Info", insets, body)
 }
 
-fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, insets: SafeInsets) -> El {
+fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: SafeInsets) -> El {
     let candidates = s.swap_candidates(block_idx, slot_idx);
     let mut list = col()
         .w_full()
@@ -474,19 +500,24 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, insets: SafeInsets) 
         .child(
             text("Mid-block swaps keep already-logged sets credited to their original exercise.")
                 .font(sans(12.0, 400.0))
-                .color(Color::srgb(TEXT_SECONDARY)),
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
         );
 
     if candidates.is_empty() {
         list = list.child(
             text("No other same-pattern exercises available with your current location equipment.")
                 .font(sans(14.0, 500.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+                .color(Color::srgb(TEXT_PRIMARY))
+                .wrap(),
         );
     } else {
         for (idx, cand) in candidates.into_iter().enumerate() {
             let ex_id = cand.exercise_id.clone();
             let spec = s.catalog.get(&ex_id);
+            let thumb = s.assets.exercise_start_image(spec, &ex_id, 48.0, scale);
+            let thumb_code = exercise_fallback_code(&cand.name);
+            let thumb_alt = format!("{} illustration", cand.name);
             let target_str = if cand.prescribed.display_setting_lb > 0.0 {
                 format!(
                     "{} {} × {}-{} reps",
@@ -503,14 +534,21 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, insets: SafeInsets) 
                 row()
                     .key(format!("swap_cand_{idx}"))
                     .w_full()
-                    .px(12.0)
+                    .px(10.0)
                     .py(10.0)
-                    .gap(8.0)
+                    .gap(10.0)
                     .radius(6.0)
                     .fill(Color::srgb(BG_RECESS))
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .justify_between()
                     .items_center()
+                    .child(thumbnail_faceplate(
+                        format!("swap_thumb_{idx}"),
+                        thumb.as_ref(),
+                        thumb_code,
+                        thumb_alt,
+                        48.0,
+                    ))
                     .child(
                         col()
                             .grow(1.0)
@@ -729,7 +767,7 @@ fn new_location_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     modal_shell("new_location_sheet", "New Location", insets, body)
 }
 
-fn add_equipment_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+fn add_equipment_sheet(s: &State, now_ms: i64, scale: f32, insets: SafeInsets) -> El {
     let existing: std::collections::HashSet<&str> = s
         .location_equipment
         .iter()
@@ -759,18 +797,26 @@ fn add_equipment_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             );
         }
         let eq_id = tmpl.id;
+        let icon = s.assets.equipment_image(eq_id, 42.0, scale);
         list = list.child(
             row()
                 .key(format!("add_eq_row_{eq_id}"))
                 .w_full()
                 .px(10.0)
                 .py(10.0)
-                .gap(8.0)
+                .gap(10.0)
                 .radius(6.0)
                 .fill(Color::srgb(BG_RECESS))
                 .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                 .justify_between()
                 .items_center()
+                .child(thumbnail_faceplate(
+                    format!("add_eq_icon_{eq_id}"),
+                    icon.as_ref(),
+                    equipment_fallback_code(eq_id),
+                    format!("{} icon", tmpl.name),
+                    42.0,
+                ))
                 .child(
                     col()
                         .grow(1.0)

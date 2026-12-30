@@ -33,6 +33,7 @@ use rune::{
 };
 use uuid::Uuid;
 
+use crate::assets::AssetLoader;
 use crate::seed::{
     EQUIPMENT_CATALOG, HOME_LOC_ID, LocationPreset, default_equipment_item, ensure_seeded,
     load_catalog,
@@ -174,6 +175,7 @@ pub struct ActiveWorkout {
 
 pub struct State {
     pub catalog: ExerciseCatalog,
+    pub assets: AssetLoader,
     pub store: LocalStore,
     pub screen: Screen,
     pub overlay: Overlay,
@@ -345,6 +347,7 @@ impl State {
 
         Self {
             catalog,
+            assets: AssetLoader::bundled(),
             store,
             screen: Screen::Today,
             overlay: Overlay::None,
@@ -2059,6 +2062,7 @@ pub fn start() {
         fonts: BUNDLED_FONTS,
         families: ("DM Sans", "Space Mono"),
         setup: Some(|s, waker| {
+            s.assets.attach_waker(waker.clone());
             s.waker = Some(waker);
         }),
         poll: Some(|s, _t, _tx| s.poll_background_sync(system_now_ms())),
@@ -2647,5 +2651,109 @@ mod tests {
         assert!(matches!(rt.state.sync_status, SyncStatus::Synced { .. }));
         assert_eq!(rt.state.pending_outbox_count(), 0);
         assert!(rt.state.last_synced_seq() > 0);
+    }
+
+    #[test]
+    fn repdb_illustrations_and_equipment_icons_render_with_graceful_fallback() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let has_bundle = rt.state.assets.has_bundled_assets();
+
+        // 1) Info sheet: side-by-side Start -> Peak Warm Bone illustrations above muscles/cues
+        rt.state.overlay = Overlay::Info {
+            exercise_id: "db-bench-press".into(),
+            block_idx: 0,
+            slot_idx: 0,
+        };
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find("info_illus_frame").is_some());
+        if has_bundle {
+            assert!(rt.find("info_illus_start_img").is_some());
+            assert!(rt.find("info_illus_peak_img").is_some());
+        } else {
+            assert!(rt.find("info_illus_start_fallback").is_some());
+            assert!(rt.find("info_illus_peak_fallback").is_some());
+        }
+        // Android Back dismisses Info sheet cleanly
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.2);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // 2) Swap sheet: compact square Warm Bone thumbnail beside candidate
+        tap(&mut rt, "split_push", 0.25);
+        tap(&mut rt, "today_swap_0_0", 0.3);
+        assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
+        assert!(rt.find("swap_thumb_0").is_some());
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.35);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // 3) Equipment Manager: equipment icon faceplate on each card with zero horizontal overflow
+        tap(&mut rt, "equipment_btn", 0.4);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+        if has_bundle {
+            assert!(rt.find("eq_icon_dumbbell_pair_img").is_some());
+            assert!(rt.find("eq_icon_adjustable_bench_img").is_some());
+            assert!(rt.find("eq_icon_resistance_bands_img").is_some());
+        } else {
+            assert!(rt.find("eq_icon_dumbbell_pair_fallback").is_some());
+        }
+        let (dx, _dy) = rt
+            .find("eq_toggle_dumbbell_pair")
+            .expect("dumbbell toggle stays visible alongside icon faceplate");
+        assert!(dx < 395.0, "dumbbell toggle overflowed right edge: x={dx}");
+
+        // 4) Add Equipment sheet: bundled icons + graceful Warm Bone fallback for Hyrox stations
+        tap(&mut rt, "eq_add_gear_btn", 0.5);
+        assert_eq!(rt.state.overlay, Overlay::AddEquipment);
+        if has_bundle {
+            assert!(rt.find("add_eq_icon_olympic_barbell_img").is_some());
+        } else {
+            assert!(rt.find("add_eq_icon_olympic_barbell_fallback").is_some());
+        }
+        // Scroll down to Hyrox & Conditioning items (sled_turf has no RepDB equipment WebP -> fallback)
+        rt.wheel(200.0, 400.0, -1400.0);
+        rt.frame(0.55);
+        assert!(rt.find("add_eq_icon_sled_turf_fallback").is_some());
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.6);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // 5) Graceful fallback mode (simulating fresh clone without local RepDB WebPs)
+        rt.state.assets = AssetLoader::empty();
+        rt.invalidate();
+        rt.frame(0.65);
+        assert!(rt.find("eq_icon_dumbbell_pair_fallback").is_some());
+
+        rt.state.overlay = Overlay::Info {
+            exercise_id: "db-bench-press".into(),
+            block_idx: 0,
+            slot_idx: 0,
+        };
+        rt.invalidate();
+        rt.frame(0.7);
+        assert!(rt.find("info_illus_start_fallback").is_some());
+        assert!(rt.find("info_illus_peak_fallback").is_some());
+
+        rt.state.overlay = Overlay::Swap {
+            block_idx: 0,
+            slot_idx: 0,
+        };
+        rt.invalidate();
+        rt.frame(0.75);
+        assert!(rt.find("swap_thumb_0_fallback").is_some());
     }
 }
