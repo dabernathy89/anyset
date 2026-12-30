@@ -8,6 +8,7 @@ members = [
     "crates/storage",
     "crates/sync",
     "crates/vision_bridge",
+    "crates/android_bridge",
     "crates/app",
 ]
 

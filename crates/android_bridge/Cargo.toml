@@ -1,0 +1,6 @@
+[package]
+name = "anyset-android-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
