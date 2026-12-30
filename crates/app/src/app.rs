@@ -1,6 +1,8 @@
 //! Core Anyset application state and actions wiring `anyset-catalog`, `anyset-engine`,
 //! `anyset-storage`, and `anyset-openset` into Anomaly Rune.
 
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +23,14 @@ use anyset_storage::LocalStore;
 use anyset_sync::{
     SyncClient, SyncConfig, SyncError, SyncResponse, build_sync_request, commit_sync_response,
 };
-use rune::{AppSpec, Haptic, HapticOutcome, ImpactStrength, Share, TextEdit, Tx, Waker};
+use anyset_vision_bridge::{
+    ScanEvalSummary, VisionClient, VisionError, VisionScanRequest, VisionScanResponse,
+    encode_frame_bytes, evaluate_scan, sample_offline_scan,
+};
+use rune::{
+    AppSpec, Haptic, HapticOutcome, ImpactStrength, PhotoFilter, PhotoPickerOptions, Share,
+    TextEdit, Tx, Waker,
+};
 use uuid::Uuid;
 
 use crate::seed::{
@@ -55,11 +64,26 @@ pub enum Overlay {
     LocationPicker,
     NewLocation,
     AddEquipment,
+    VisionScan,
+    History,
     Info { exercise_id: String, block_idx: usize, slot_idx: usize },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
     RirHelp,
     Settings,
+}
+
+#[derive(Debug, Clone)]
+pub enum VisionScanState {
+    Idle,
+    Scanning { frame_count: usize },
+    Review {
+        response: VisionScanResponse,
+        selected_ids: HashSet<String>,
+        apply_db_cap: bool,
+        db_cap_lb: f32,
+    },
+    Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,11 +185,19 @@ pub struct State {
     // Phase 3: Persistent storage label, background Cloudflare Worker sync & OpenSet share status
     pub db_label: String,
     pub sync_config: SyncConfig,
+    pub sync_url_input: TextEdit,
+    pub sync_user_input: TextEdit,
+    pub sync_token_input: TextEdit,
     pub sync_status: SyncStatus,
     pub waker: Option<Waker>,
     pub sync_rx: Option<mpsc::Receiver<SyncJobOutcome>>,
     pub last_openset_export: Option<String>,
     pub share_feedback: Option<String>,
+    // Phase 4: Gym Vision Equipment Scanner (Native Photo Picker -> Gemini Decision 2)
+    pub vision_state: VisionScanState,
+    pub vision_store_for_eval: bool,
+    pub vision_rx: Option<mpsc::Receiver<Result<VisionScanResponse, VisionError>>>,
+    pub last_vision_eval: Option<ScanEvalSummary>,
 }
 
 fn system_now_ms() -> i64 {
@@ -288,6 +320,10 @@ impl State {
             },
         );
 
+        let sync_url_input = TextEdit::new(sync_config.base_url.clone());
+        let sync_user_input = TextEdit::new(sync_config.user_id.clone());
+        let sync_token_input = TextEdit::new(sync_config.auth_token.clone().unwrap_or_default());
+
         Self {
             catalog,
             store,
@@ -311,11 +347,18 @@ impl State {
             now_ms,
             db_label,
             sync_config,
+            sync_url_input,
+            sync_user_input,
+            sync_token_input,
             sync_status: SyncStatus::Idle,
             waker: None,
             sync_rx: None,
             last_openset_export: None,
             share_feedback: None,
+            vision_state: VisionScanState::Idle,
+            vision_store_for_eval: false,
+            vision_rx: None,
+            last_vision_eval: None,
         }
     }
 
@@ -333,7 +376,201 @@ impl State {
         let _ = self
             .store
             .set_setting("sync_auth_token", cfg.auth_token.as_deref().unwrap_or(""));
+        self.sync_url_input = TextEdit::new(cfg.base_url.clone());
+        self.sync_user_input = TextEdit::new(cfg.user_id.clone());
+        self.sync_token_input = TextEdit::new(cfg.auth_token.clone().unwrap_or_default());
         self.sync_config = cfg;
+    }
+
+    pub fn save_sync_inputs(&mut self, tx: &mut Tx) {
+        let url = self.sync_url_input.text.trim().to_string();
+        let uid = self.sync_user_input.text.trim().to_string();
+        let uid = if uid.is_empty() {
+            "default-user".to_string()
+        } else {
+            uid
+        };
+        let tok = self.sync_token_input.text.trim().to_string();
+        let mut cfg = SyncConfig::new(url, uid);
+        if !tok.is_empty() {
+            cfg = cfg.with_auth_token(tok);
+        }
+        self.configure_sync(cfg);
+        self.sync_status = SyncStatus::Idle;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 4: Gym Photo Vision Scanner (Native Photo Picker -> Gemini Decision 2)
+    // -------------------------------------------------------------------------
+
+    pub fn launch_photo_scanner(&mut self, tx: &mut Tx) {
+        let opts = PhotoPickerOptions::new()
+            .filter(PhotoFilter::Images)
+            .selection_limit(NonZeroUsize::new(6));
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        tx.pick_photos(opts, |st: &mut State, res, tx| match res {
+            Ok(Some(handles)) if !handles.is_empty() => {
+                st.start_vision_scan_handles(handles, tx);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                st.vision_state = VisionScanState::Error(format!(
+                    "Photo picker unavailable ({e}). Use Demo Scan or configure a Worker URL."
+                ));
+            }
+        });
+    }
+
+    fn start_vision_scan_handles(&mut self, handles: Vec<rune::FileHandle>, tx: &mut Tx) {
+        if !self.sync_config.is_configured() {
+            self.vision_state = VisionScanState::Error(
+                "Configure your Cloudflare Worker URL in Sync & Export first (or try Demo Scan below)."
+                    .into(),
+            );
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+
+        let frame_count = handles.len();
+        let client = VisionClient::new(
+            self.sync_config.base_url.clone(),
+            self.sync_config.user_id.clone(),
+            self.sync_config.auth_token.clone(),
+        );
+        let location_id = Some(self.active_location_id.clone());
+        let store_for_eval = self.vision_store_for_eval;
+        let waker = self.waker.clone();
+        let (sender, receiver) = mpsc::channel();
+
+        self.vision_state = VisionScanState::Scanning { frame_count };
+        self.vision_rx = Some(receiver);
+
+        std::thread::spawn(move || {
+            let mut frames = Vec::new();
+            let mut err_out = None;
+            for h in handles {
+                let mime_hint = h.mime().map(str::to_string);
+                match h.read_bytes() {
+                    Ok(bytes) => match encode_frame_bytes(&bytes, mime_hint.as_deref()) {
+                        Ok(f) => frames.push(f),
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        err_out = Some(VisionError::Transport(e.to_string()));
+                        break;
+                    }
+                }
+            }
+            let result = match err_out {
+                Some(e) => Err(e),
+                None => client.scan_gym(&VisionScanRequest {
+                    location_id,
+                    frames,
+                    store_for_eval,
+                }),
+            };
+            let _ = sender.send(result);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn load_vision_review(&mut self, resp: VisionScanResponse) {
+        let selected_ids: HashSet<String> = resp
+            .auto_added
+            .iter()
+            .map(|d| d.equipment_id.clone())
+            .collect();
+        let (apply_db_cap, db_cap_lb) = match &resp.dumbbell_cap {
+            Some(c) if c.prefill && c.estimated_max_per_hand_lb.is_some() => {
+                (true, c.estimated_max_per_hand_lb.unwrap_or(55.0))
+            }
+            _ => (false, 55.0),
+        };
+        self.vision_state = VisionScanState::Review {
+            response: resp,
+            selected_ids,
+            apply_db_cap,
+            db_cap_lb,
+        };
+    }
+
+    pub fn run_offline_demo_scan(&mut self, tx: &mut Tx) {
+        self.load_vision_review(sample_offline_scan());
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn toggle_vision_item(&mut self, equipment_id: &str, tx: &mut Tx) {
+        if let VisionScanState::Review { selected_ids, .. } = &mut self.vision_state {
+            if selected_ids.contains(equipment_id) {
+                selected_ids.remove(equipment_id);
+            } else {
+                selected_ids.insert(equipment_id.to_string());
+            }
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn adjust_vision_db_cap(&mut self, delta: f32, tx: &mut Tx) {
+        if let VisionScanState::Review { db_cap_lb, .. } = &mut self.vision_state {
+            *db_cap_lb = (*db_cap_lb + delta).clamp(15.0, 150.0);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn toggle_vision_apply_cap(&mut self, tx: &mut Tx) {
+        if let VisionScanState::Review { apply_db_cap, .. } = &mut self.vision_state {
+            *apply_db_cap = !*apply_db_cap;
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn apply_vision_scan_to_location(&mut self, now_ms: i64, tx: &mut Tx) {
+        let review = match &self.vision_state {
+            VisionScanState::Review {
+                response,
+                selected_ids,
+                apply_db_cap,
+                db_cap_lb,
+            } => (
+                response.clone(),
+                selected_ids.clone(),
+                *apply_db_cap,
+                *db_cap_lb,
+            ),
+            _ => return,
+        };
+        let (response, selected_ids, apply_db_cap, db_cap_lb) = review;
+        let now_sec = now_ms / 1000;
+
+        for eq_id in &selected_ids {
+            let mut item = self
+                .location_equipment
+                .iter()
+                .find(|e| e.equipment_id == *eq_id)
+                .cloned()
+                .unwrap_or_else(|| default_equipment_item(&self.active_location_id, eq_id, now_sec));
+            item.available = true;
+            item.updated_at = now_sec;
+            if eq_id == "dumbbell_pair" && apply_db_cap {
+                if let EquipmentConstraint::FreeWeight { max_lb, .. } = &mut item.constraint {
+                    *max_lb = db_cap_lb;
+                }
+                item.notes = Some(format!("Guess from photo ({} lb each)", format_lb(db_cap_lb)));
+            }
+            let _ = self.store.upsert_location_equipment(&item);
+        }
+
+        self.last_vision_eval = Some(evaluate_scan(&response, &selected_ids));
+        self.vision_state = VisionScanState::Idle;
+        self.overlay = Overlay::None;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
     /// Launches a non-blocking background sync pass against Cloudflare `UserLiftingDO`.
@@ -373,35 +610,47 @@ impl State {
         });
     }
 
-    /// Polls any completed background sync job on the UI thread and projects remote ops cleanly.
+    /// Polls any completed background sync or vision scan job on the UI thread.
     pub fn poll_background_sync(&mut self, now_ms: i64) -> bool {
-        let outcome = match self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            Some(o) => o,
-            None => return false,
-        };
-        self.sync_rx = None;
+        let mut changed = false;
 
-        match outcome.result {
-            Ok(resp) => match commit_sync_response(&mut self.store, &outcome.sent_ids, &resp) {
-                Ok(apply_res) => {
-                    self.sync_status = SyncStatus::Synced {
-                        pushed: outcome.sent_ids.len(),
-                        pulled: apply_res.applied_count,
-                        seq: apply_res.latest_seq,
-                    };
-                    if apply_res.applied_count > 0 && self.active.is_none() {
-                        self.recompute_plan(now_ms);
+        if let Some(outcome) = self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sync_rx = None;
+            changed = true;
+            match outcome.result {
+                Ok(resp) => match commit_sync_response(&mut self.store, &outcome.sent_ids, &resp) {
+                    Ok(apply_res) => {
+                        self.sync_status = SyncStatus::Synced {
+                            pushed: outcome.sent_ids.len(),
+                            pulled: apply_res.applied_count,
+                            seq: apply_res.latest_seq,
+                        };
+                        if apply_res.applied_count > 0 && self.active.is_none() {
+                            self.recompute_plan(now_ms);
+                        }
                     }
-                }
+                    Err(e) => {
+                        self.sync_status = SyncStatus::Error(format!("SQLite apply failed: {e}"));
+                    }
+                },
                 Err(e) => {
-                    self.sync_status = SyncStatus::Error(format!("SQLite apply failed: {e}"));
+                    self.sync_status = SyncStatus::Error(e.to_string());
                 }
-            },
-            Err(e) => {
-                self.sync_status = SyncStatus::Error(e.to_string());
             }
         }
-        true
+
+        if let Some(vision_res) = self.vision_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.vision_rx = None;
+            changed = true;
+            match vision_res {
+                Ok(resp) => self.load_vision_review(resp),
+                Err(e) => {
+                    self.vision_state = VisionScanState::Error(e.to_string());
+                }
+            }
+        }
+
+        changed
     }
 
     /// Shares the latest OpenSet v1 JSON workout via Android's native Share Sheet (`Intent.createChooser`).
@@ -1800,6 +2049,76 @@ mod tests {
             );
             prev_est = est;
         }
+    }
+
+    #[test]
+    fn vision_scanner_review_and_history_and_sync_config_work_end_to_end() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // History overlay opens and dismisses via Escape
+        tap(&mut rt, "history_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.2);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // Sync config text inputs save directly to SQLite sync_state
+        tap(&mut rt, "sync_settings_btn", 0.3);
+        rt.state.sync_url_input = TextEdit::new("https://anyset-api.example.workers.dev");
+        rt.state.sync_user_input = TextEdit::new("daniel");
+        rt.frame(0.35);
+        tap(&mut rt, "settings_save_config_btn", 0.4);
+        assert_eq!(
+            rt.state.store.get_setting("sync_url").unwrap().as_deref(),
+            Some("https://anyset-api.example.workers.dev")
+        );
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.45);
+
+        // Create an empty Travel Gym and populate it via Vision Scanner 3-tier review
+        tap(&mut rt, "equipment_btn", 0.5);
+        tap(&mut rt, "eq_new_loc_btn", 0.6);
+        rt.state.new_location_name = TextEdit::new("Travel Gym");
+        rt.frame(0.65);
+        tap(&mut rt, "preset_Empty", 0.7);
+        tap(&mut rt, "create_location_confirm_btn", 0.8);
+        assert_eq!(rt.state.location_equipment.len(), 0);
+
+        tap(&mut rt, "eq_empty_scan_btn", 0.9);
+        assert_eq!(rt.state.overlay, Overlay::VisionScan);
+        tap(&mut rt, "vision_demo_scan_btn", 1.0);
+
+        // Promote kettlebells from Verify tier & adjust photo dumbbell cap guess 55 -> 60 lb
+        tap(&mut rt, "vision_cap_inc", 1.1);
+        rt.wheel(200.0, 400.0, -600.0);
+        rt.frame(1.15);
+        tap(&mut rt, "vision_item_kettlebells", 1.2);
+        rt.wheel(200.0, 400.0, -600.0);
+        rt.frame(1.25);
+        tap(&mut rt, "vision_apply_btn", 1.3);
+
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.location_equipment.len(), 4);
+        let db = rt
+            .state
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .unwrap();
+        assert_eq!(db.constraint.max_setting_lb(), Some(60.0));
+        assert!(rt.state.last_vision_eval.is_some());
     }
 
     #[test]

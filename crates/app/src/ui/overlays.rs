@@ -5,12 +5,12 @@
 use anyset_domain::ExecutionMode;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
-use crate::app::{Overlay, State, format_lb, short_unit_label};
+use crate::app::{Overlay, State, VisionScanState, format_lb, short_unit_label, split_label};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, STATE_FATIGUED, STATE_READY,
-    SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, header_keycap, keycap, mono,
-    primary_cta, sans,
+    BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
+    STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, header_keycap,
+    keycap, mono, primary_cta, sans,
 };
 
 #[derive(Clone, Copy)]
@@ -35,6 +35,8 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::LocationPicker => Some(location_picker_sheet(s, now_ms, insets)),
         Overlay::NewLocation => Some(new_location_sheet(s, now_ms, insets)),
         Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, insets)),
+        Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
+        Overlay::History => Some(history_sheet(s, insets)),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
@@ -811,11 +813,6 @@ fn add_equipment_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
 fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
     let pending = s.pending_outbox_count();
     let seq = s.last_synced_seq();
-    let endpoint = if s.sync_config.is_configured() {
-        s.sync_config.base_url.clone()
-    } else {
-        "Not configured (local-first offline mode)".to_string()
-    };
 
     let status_line = match &s.sync_status {
         crate::app::SyncStatus::Idle => format!("Ready · {pending} ops queued · seq #{seq}"),
@@ -824,6 +821,17 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
             format!("Synced ✓ · pushed {pushed}, pulled {pulled} · seq #{seq}")
         }
         crate::app::SyncStatus::Error(msg) => format!("Sync note: {msg}"),
+    };
+
+    let field_box = |input: El| -> El {
+        el().w_full()
+            .h(44.0)
+            .px(10.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .items_center()
+            .child(input)
     };
 
     let mut body = col()
@@ -848,12 +856,14 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
                 .child(
                     text(s.db_label.clone())
                         .font(mono(12.0, 600.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
                 )
                 .child(
                     text(format!("Pending outbox: {pending} ops · Last seq: #{seq}"))
                         .font(mono(12.0, 500.0))
-                        .color(Color::srgb(STATE_READY)),
+                        .color(Color::srgb(STATE_READY))
+                        .wrap(),
                 ),
         )
         .child(
@@ -861,7 +871,7 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
                 .w_full()
                 .px(12.0)
                 .py(10.0)
-                .gap(4.0)
+                .gap(8.0)
                 .radius(6.0)
                 .fill(Color::srgb(BG_RECESS))
                 .child(
@@ -870,24 +880,61 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
                         .color(Color::srgb(TEXT_SECONDARY)),
                 )
                 .child(
-                    text(format!("Endpoint: {endpoint}"))
-                        .font(mono(12.0, 600.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
-                )
-                .child(
-                    text(format!("User ID: {}", s.sync_config.user_id))
-                        .font(mono(12.0, 500.0))
+                    text("Worker URL")
+                        .font(mono(11.0, 600.0))
                         .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(field_box(
+                    text_input(&s.sync_url_input, mono(13.0, 500.0))
+                        .key("sync_url_input")
+                        .w_full()
+                        .single_line()
+                        .placeholder("https://anyset-api.your-domain.workers.dev", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.sync_url_input),
+                ))
+                .child(
+                    text("User ID")
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(field_box(
+                    text_input(&s.sync_user_input, mono(13.0, 500.0))
+                        .key("sync_user_input")
+                        .w_full()
+                        .single_line()
+                        .placeholder("default-user", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.sync_user_input),
+                ))
+                .child(
+                    text("Auth Token (optional)")
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(field_box(
+                    text_input(&s.sync_token_input, mono(13.0, 500.0))
+                        .key("sync_token_input")
+                        .w_full()
+                        .single_line()
+                        .placeholder("Bearer token", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.sync_token_input),
+                ))
+                .child(
+                    keycap("settings_save_config_btn", "SAVE SYNC CONFIG", false, 42.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| st.save_sync_inputs(tx)),
                 )
                 .child(
                     text(status_line)
                         .font(sans(13.0, 500.0))
-                        .color(Color::srgb(SAFETY_ORANGE)),
+                        .color(Color::srgb(SAFETY_ORANGE))
+                        .wrap(),
                 ),
         )
         .child(
-            keycap("settings_sync_now_btn", "SYNC OUTBOX NOW", false, 48.0)
-                .w_full()
+            primary_cta("settings_sync_now_btn", "SYNC OUTBOX NOW", false)
                 .on_press(|st: &mut State, tx: &mut Tx| st.trigger_sync(tx)),
         )
         .child(
@@ -902,15 +949,454 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
         body = body.child(
             text(fb.clone())
                 .font(mono(12.0, 500.0))
-                .color(Color::srgb(STATE_READY)),
+                .color(Color::srgb(STATE_READY))
+                .wrap(),
         );
     }
 
     body = body.child(
         text("Exercise data by RepDB (repdb.co) · OpenSet v1 compatible")
             .font(mono(11.0, 400.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
     );
 
     modal_shell("settings_sync_sheet", "Sync & Export", insets, body)
+}
+
+fn history_sheet(s: &State, insets: SafeInsets) -> El {
+    let sessions = s.store.list_workout_sessions().unwrap_or_default();
+
+    // Compute best RIR-normalized e1RM per exercise across all locations (Home <-> Commercial continuity)
+    let mut best_by_ex: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+    for ws in &s.history {
+        if let Some(e1rm) = anyset_engine::best_exercise_e1rm_lb(&ws.exercise_id, &s.history) {
+            best_by_ex
+                .entry(ws.exercise_id.clone())
+                .and_modify(|v| *v = v.max(e1rm))
+                .or_insert(e1rm);
+        }
+    }
+
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            text("ESTIMATED 1RM (CROSS-LOCATION)")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(SAFETY_ORANGE)),
+        );
+
+    if best_by_ex.is_empty() {
+        body = body.child(
+            text("Complete your first sets to track RIR-normalized strength curves across locations.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    } else {
+        for (ex_id, e1rm) in best_by_ex.into_iter().take(10) {
+            let name = s
+                .catalog
+                .get(&ex_id)
+                .map(|e| e.name.as_str())
+                .unwrap_or(&ex_id);
+            body = body.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        text(name)
+                            .font(sans(14.0, 600.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        text(format!("{} lb e1RM", format_lb(e1rm)))
+                            .font(mono(13.0, 700.0))
+                            .color(Color::srgb(STATE_READY)),
+                    ),
+            );
+        }
+    }
+
+    body = body.child(
+        text(format!("RECENT SESSIONS ({})", sessions.len()))
+            .font(mono(12.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+    );
+
+    if sessions.is_empty() {
+        body = body.child(
+            text("No completed sessions yet — start today's workout to log your first session.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    } else {
+        for sess in sessions.iter().take(12) {
+            let loc_name = s
+                .locations
+                .iter()
+                .find(|l| l.id == sess.location_id)
+                .map(|l| l.name.as_str())
+                .unwrap_or(&sess.location_id);
+            body = body.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(split_label(sess.chosen_split))
+                                    .font(sans(15.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            )
+                            .child(
+                                text(format!("{loc_name} · {}m budget", sess.target_duration_min))
+                                    .font(mono(12.0, 500.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        text(sess.status.to_uppercase())
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(STATE_READY)),
+                    ),
+            );
+        }
+    }
+
+    modal_shell("history_sheet", "History & Strength", insets, body)
+}
+
+fn vision_scan_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    let loc_name = s
+        .active_location()
+        .map(|l| l.name.as_str())
+        .unwrap_or("This Gym");
+
+    let body_key = match &s.vision_state {
+        VisionScanState::Idle | VisionScanState::Error(_) => "vision_body_idle",
+        VisionScanState::Scanning { .. } => "vision_body_scanning",
+        VisionScanState::Review { .. } => "vision_body_review",
+    };
+
+    let mut body = col()
+        .key(body_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default());
+
+    match &s.vision_state {
+        VisionScanState::Idle | VisionScanState::Error(_) => {
+            if let VisionScanState::Error(err) = &s.vision_state {
+                body = body.child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 3.0], Color::srgb(STATE_FATIGUED))
+                        .child(
+                            text(err.clone())
+                                .font(sans(13.0, 500.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                        ),
+                );
+            }
+
+            body = body
+                .child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(12.0)
+                        .gap(6.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .child(
+                            text("PRIVACY & MODEL DISCLOSURE")
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(SAFETY_ORANGE)),
+                        )
+                        .child(
+                            text("Selected gym photos are sent to Google Gemini (gemini-decision-2) via your Cloudflare Worker to detect 34 canonical equipment types + dumbbell max weight in one zero-output-token pass.")
+                                .font(sans(13.0, 400.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                        )
+                        .child(
+                            keycap(
+                                "vision_eval_toggle",
+                                if s.vision_store_for_eval {
+                                    "Store scan metadata for eval: ON"
+                                } else {
+                                    "Keep photos off server (eval storage: OFF)"
+                                },
+                                s.vision_store_for_eval,
+                                42.0,
+                            )
+                            .w_full()
+                            .on_press(|st: &mut State, tx: &mut Tx| {
+                                st.vision_store_for_eval = !st.vision_store_for_eval;
+                                tx.haptic(rune::Haptic::Selection);
+                            }),
+                        ),
+                )
+                .child(
+                    primary_cta("vision_pick_photos_btn", "PICK GYM PHOTOS (UP TO 6)", false)
+                        .on_press(|st: &mut State, tx: &mut Tx| st.launch_photo_scanner(tx)),
+                )
+                .child(
+                    keycap("vision_demo_scan_btn", "Try Offline Demo Scan (Preview Review UI)", false, 46.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| st.run_offline_demo_scan(tx)),
+                );
+
+            if let Some(ev) = &s.last_vision_eval {
+                body = body.child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .child(
+                            text("LAST SCAN EVAL METRICS")
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(STATE_READY)),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {} ms · Precision {:.0}% · Recall {:.0}%",
+                                ev.model,
+                                ev.latency_ms,
+                                ev.precision * 100.0,
+                                ev.recall * 100.0
+                            ))
+                            .font(mono(12.0, 600.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                        ),
+                );
+            }
+        }
+        VisionScanState::Scanning { frame_count } => {
+            body = body.child(
+                col()
+                    .w_full()
+                    .px(14.0)
+                    .py(24.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .child(
+                        text("SCANNING WITH GEMINI DECISION 2…")
+                            .font(mono(14.0, 700.0))
+                            .color(Color::srgb(SAFETY_ORANGE))
+                            .wrap(),
+                    )
+                    .child(
+                        text(format!(
+                            "Evaluating 34 equipment checks + dumbbell cap across {frame_count} frame(s)."
+                        ))
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                    ),
+            );
+        }
+        VisionScanState::Review {
+            response,
+            selected_ids,
+            apply_db_cap,
+            db_cap_lb,
+        } => {
+            let env_str = response
+                .environment_class
+                .as_ref()
+                .map(|e| format!(" · {}", e.choice.replace('_', " ")))
+                .unwrap_or_default();
+            body = body.child(
+                text(format!(
+                    "{} · {} ms · {} frame(s){env_str}",
+                    response.model, response.latency_ms, response.frame_count
+                ))
+                .font(mono(12.0, 600.0))
+                .color(Color::srgb(STATE_READY))
+                .wrap(),
+            );
+
+            // Dumbbell cap guess from photo (when predicted)
+            if let Some(cap) = &response.dumbbell_cap {
+                if cap.estimated_max_per_hand_lb.is_some() {
+                    body = body.child(
+                        col()
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(8.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 3.0], Color::srgb(SOLAR_YELLOW))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(
+                                        col()
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .gap(2.0)
+                                            .child(
+                                                text("DUMBBELL CAP · GUESS FROM PHOTO")
+                                                    .font(mono(11.0, 700.0))
+                                                    .color(Color::srgb(SOLAR_YELLOW))
+                                                    .wrap(),
+                                            )
+                                            .child(
+                                                text(format!(
+                                                    "Confidence {:.0}% · {} lb each",
+                                                    cap.confidence * 100.0,
+                                                    format_lb(*db_cap_lb)
+                                                ))
+                                                .font(mono(13.0, 700.0))
+                                                .color(Color::srgb(TEXT_PRIMARY))
+                                                .wrap(),
+                                            ),
+                                    )
+                                    .child(
+                                        keycap(
+                                            "vision_cap_toggle",
+                                            if *apply_db_cap { "Apply" } else { "Skip" },
+                                            *apply_db_cap,
+                                            36.0,
+                                        )
+                                        .on_press(|st: &mut State, tx: &mut Tx| {
+                                            st.toggle_vision_apply_cap(tx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(6.0)
+                                    .child(
+                                        keycap("vision_cap_dec", "−5 lb", false, 38.0)
+                                            .grow(1.0)
+                                            .on_press(|st: &mut State, tx: &mut Tx| {
+                                                st.adjust_vision_db_cap(-5.0, tx);
+                                            }),
+                                    )
+                                    .child(
+                                        keycap("vision_cap_inc", "+5 lb", false, 38.0)
+                                            .grow(1.0)
+                                            .on_press(|st: &mut State, tx: &mut Tx| {
+                                                st.adjust_vision_db_cap(5.0, tx);
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            // Tier 1: Auto-Added (p >= 0.85)
+            body = body.child(
+                text(format!("AUTO-ADDED (p ≥ 85%) · {}", response.auto_added.len()))
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(STATE_READY)),
+            );
+            for det in &response.auto_added {
+                let id = det.equipment_id.clone();
+                let checked = selected_ids.contains(&det.equipment_id);
+                body = body.child(
+                    keycap(
+                        format!("vision_item_{}", det.equipment_id),
+                        format!(
+                            "{} {}  ({:.0}%)",
+                            if checked { "✓" } else { "○" },
+                            det.label,
+                            det.probability * 100.0
+                        ),
+                        checked,
+                        44.0,
+                    )
+                    .w_full()
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_vision_item(&id, tx)),
+                );
+            }
+
+            // Tier 2: Verify ("Are these here?" 0.35 <= p < 0.85)
+            if !response.verify.is_empty() {
+                body = body.child(
+                    text(format!("ARE THESE HERE? (35–85%) · {}", response.verify.len()))
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(SOLAR_YELLOW)),
+                );
+                for det in &response.verify {
+                    let id = det.equipment_id.clone();
+                    let checked = selected_ids.contains(&det.equipment_id);
+                    body = body.child(
+                        keycap(
+                            format!("vision_item_{}", det.equipment_id),
+                            format!(
+                                "{} {}  ({:.0}%)",
+                                if checked { "✓" } else { "+" },
+                                det.label,
+                                det.probability * 100.0
+                            ),
+                            checked,
+                            44.0,
+                        )
+                        .w_full()
+                        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_vision_item(&id, tx)),
+                    );
+                }
+            }
+
+            let count = selected_ids.len();
+            body = body.child(
+                primary_cta(
+                    "vision_apply_btn",
+                    format!("APPLY {count} ITEMS TO {}", loc_name.to_uppercase()),
+                    count == 0,
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.apply_vision_scan_to_location(now_ms, tx);
+                }),
+            );
+        }
+    }
+
+    modal_shell("vision_scan_sheet", format!("Scan {loc_name}"), insets, body)
 }

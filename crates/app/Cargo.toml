@@ -16,6 +16,7 @@ anyset-engine = { path = "../engine" }
 anyset-openset = { path = "../openset" }
 anyset-storage = { path = "../storage" }
 anyset-sync = { path = "../sync" }
+anyset-vision-bridge = { path = "../vision_bridge" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69" }
 serde_json.workspace = true
 uuid.workspace = true

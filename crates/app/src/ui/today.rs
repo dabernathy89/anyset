@@ -60,6 +60,12 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                         |st: &mut State, tx: &mut Tx| st.open_equipment_manager(tx),
                     ),
                 )
+                .child(header_keycap("history_btn", "Hist").on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.overlay = Overlay::History;
+                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                    },
+                ))
                 .child(header_keycap("sync_settings_btn", sync_label).on_press(
                     |st: &mut State, tx: &mut Tx| {
                         st.overlay = Overlay::Settings;

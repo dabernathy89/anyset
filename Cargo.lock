@@ -12,6 +12,7 @@ dependencies = [
  "anyset-openset",
  "anyset-storage",
  "anyset-sync",
+ "anyset-vision-bridge",
  "rune",
  "serde_json",
  "uuid",
@@ -85,8 +86,11 @@ dependencies = [
 name = "anyset-vision-bridge"
 version = "0.1.0"
 dependencies = [
- "anyset-domain",
+ "base64",
  "serde",
+ "serde_json",
+ "thiserror",
+ "ureq",
 ]
 
 [[package]]

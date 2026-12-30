@@ -39,12 +39,20 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
             ),
         )
         .child(
-            header_keycap("eq_add_gear_btn", "+ Gear").on_press(
-                |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::AddEquipment;
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                },
-            ),
+            row()
+                .gap(6.0)
+                .child(header_keycap("eq_scan_btn", "Scan").on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.overlay = Overlay::VisionScan;
+                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                    },
+                ))
+                .child(header_keycap("eq_add_gear_btn", "+ Gear").on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.overlay = Overlay::AddEquipment;
+                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                    },
+                )),
         );
 
     // Horizontally scrollable location bar (scales cleanly to unlimited locations + "+ New")
@@ -105,6 +113,14 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .font(sans(13.0, 400.0))
                         .color(Color::srgb(TEXT_SECONDARY))
                         .wrap(),
+                )
+                .child(
+                    keycap("eq_empty_scan_btn", "Scan Gym Photos (Gemini Decision 2)", false, 48.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::VisionScan;
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        }),
                 )
                 .child(
                     primary_cta("eq_empty_add_btn", "+ ADD EQUIPMENT", false).on_press(
