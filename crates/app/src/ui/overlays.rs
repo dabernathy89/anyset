@@ -37,6 +37,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, insets)),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, insets)),
+        Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
@@ -943,6 +944,14 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
                 .on_press(|st: &mut State, tx: &mut Tx| {
                     st.share_openset_json("settings_export_openset_btn", tx);
                 }),
+        )
+        .child(
+            keycap("settings_import_openset_btn", "IMPORT OPENSET v1 WORKOUT →", false, 48.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::ImportOpenSet;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }),
         );
 
     if let Some(fb) = &s.share_feedback {
@@ -1399,4 +1408,60 @@ fn vision_scan_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     }
 
     modal_shell("vision_scan_sheet", format!("Scan {loc_name}"), insets, body)
+}
+
+fn import_openset_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    let mut body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            text("Paste any OpenSet v1 JSON workout (strength, supersets, or Hyrox FOR_TIME / EMOM / INTERVAL blocks) to run it directly in Anyset.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(
+            keycap("openset_load_sample_btn", "Load Sample Hyrox + Strength OpenSet Plan", false, 44.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| st.load_sample_hyrox_openset(tx)),
+        )
+        .child(
+            el().w_full()
+                .min_h(180.0)
+                .px(10.0)
+                .py(10.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text_input(&s.openset_import_input, mono(12.0, 400.0))
+                        .key("openset_json_input")
+                        .w_full()
+                        .min_h(160.0)
+                        .return_inserts_newline(true)
+                        .placeholder("{ \"openset_version\": \"1.0\", ... }", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.openset_import_input),
+                ),
+        );
+
+    if let Some(err) = &s.openset_import_error {
+        body = body.child(
+            text(err.clone())
+                .font(mono(12.0, 600.0))
+                .color(Color::srgb(STATE_FATIGUED))
+                .wrap(),
+        );
+    }
+
+    body = body.child(
+        primary_cta("openset_import_start_btn", "IMPORT & START WORKOUT", false).on_press(
+            move |st: &mut State, tx: &mut Tx| st.import_and_start_openset(now_ms, tx),
+        ),
+    );
+
+    modal_shell("import_openset_sheet", "Import OpenSet v1", insets, body)
 }

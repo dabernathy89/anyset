@@ -167,7 +167,20 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 .sum();
             let compound_bonus = if ex.is_compound { 1.35 } else { 1.0 };
             let curated_bonus = if !ex.cap_escalation_chain.is_empty() { 1.15 } else { 1.0 };
-            (ex, muscle_score * compound_bonus * curated_bonus)
+            let hyrox_bonus = if chosen_split == SplitKind::HyroxConditioning
+                && (matches!(
+                    ex.category,
+                    ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
+                ) || matches!(
+                    ex.primary_equipment.as_str(),
+                    "sled_turf" | "ski_erg" | "rower" | "wall_ball" | "sandbag" | "plyo_box" | "air_bike" | "treadmill"
+                ))
+            {
+                2.2
+            } else {
+                1.0
+            };
+            (ex, muscle_score * compound_bonus * curated_bonus * hyrox_bonus)
         })
         .collect();
 
@@ -276,7 +289,24 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             });
         } else {
             paired[idx] = true;
-            let mode = if presc_a.use_myo_reps {
+            let mode = if chosen_split == SplitKind::HyroxConditioning {
+                if matches!(
+                    ex_a.primary_equipment.as_str(),
+                    "sled_turf" | "ski_erg" | "rower" | "treadmill" | "air_bike"
+                ) || ex_a.category == ExerciseCategory::Cardio
+                {
+                    ExecutionMode::ForTime
+                } else if ex_a.category == ExerciseCategory::Plyometrics
+                    || matches!(
+                        ex_a.primary_equipment.as_str(),
+                        "wall_ball" | "sandbag" | "plyo_box"
+                    )
+                {
+                    ExecutionMode::Interval
+                } else {
+                    ExecutionMode::ForTime
+                }
+            } else if presc_a.use_myo_reps {
                 ExecutionMode::Cluster
             } else {
                 ExecutionMode::Sequential

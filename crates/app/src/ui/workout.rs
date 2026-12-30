@@ -7,8 +7,8 @@ use anyset_domain::ExecutionMode;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, format_lb, load_unit_label,
-    short_unit_label, split_label,
+    ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, execution_mode_badge, format_lb,
+    is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
@@ -317,7 +317,13 @@ pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let body = match active.phase {
-        WorkoutPhase::ActiveSet => active_set_body(s, active, blk, now_ms),
+        WorkoutPhase::ActiveSet => {
+            if is_conditioning_mode(blk.execution_mode) {
+                conditioning_station_body(s, active, blk, now_ms)
+            } else {
+                active_set_body(s, active, blk, now_ms)
+            }
+        }
         WorkoutPhase::LongRest => long_rest_body(s, active, blk, now_ms),
         WorkoutPhase::ShortPause => short_pause_body(s, active, blk, now_ms),
     };
@@ -331,6 +337,217 @@ pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
         .fill(Color::srgb(BG_CANVAS))
         .child(session_bar(s, active, now_ms))
         .child(body)
+}
+
+fn conditioning_station_body(
+    s: &State,
+    active: &ActiveWorkout,
+    blk: &ActiveBlock,
+    now_ms: i64,
+) -> El {
+    let slot_idx = blk.active_slot;
+    let Some(slot) = blk.slots.get(slot_idx) else {
+        return el();
+    };
+    let spec = s.catalog.get(&slot.exercise_id);
+    let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
+    let ex_id = slot.exercise_id.clone();
+    let b_idx = active.block_idx;
+
+    let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
+    let mode_tag = execution_mode_badge(blk.execution_mode);
+    let counter_label = format!("STATION {} OF {}", blk.current_round, blk.total_rounds);
+
+    // Compute live projected pace (/500m for SkiErg/RowErg, /km for Run/Sled)
+    let is_erg = spec.is_some_and(|e| matches!(e.primary_equipment.as_str(), "ski_erg" | "rower"));
+    let pace_text = if active.input_distance_m > 0.0 && elapsed_sec > 0 {
+        let unit_dist = if is_erg { 500.0 } else { 1000.0 };
+        let sec_per_unit = ((elapsed_sec as f32) * (unit_dist / active.input_distance_m)).round() as i64;
+        format!(
+            "{} {}",
+            format_mmss(sec_per_unit),
+            if is_erg { "/500m" } else { "/km" }
+        )
+    } else if active.input_distance_m > 0.0 {
+        format!("{}m target", format_lb(active.input_distance_m))
+    } else {
+        format!("RPE {:.1}", active.input_rpe)
+    };
+
+    let header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(ex_name)
+                .font(sans(22.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Info {
+                        exercise_id: ex_id.clone(),
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }))
+                .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                })),
+        );
+
+    // Safety Orange work band + 96sp recessed hardware stopwatch
+    let stopwatch_band = col()
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([3.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(mode_tag)
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
+                )
+                .child(
+                    text(pace_text)
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
+                ),
+        )
+        .child(
+            text(format_mmss(elapsed_sec))
+                .font(mono(84.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        );
+
+    // Today's logged station splits
+    let mut ledger = col().w_full().gap(4.0);
+    for row_item in blk.logged_sets.iter().rev().take(3) {
+        let dur = row_item.duration_sec.map(|d| format_mmss(d.round() as i64)).unwrap_or_else(|| "--:--".into());
+        let dist = row_item.distance_m.map(|d| format!("{}m · ", format_lb(d))).unwrap_or_default();
+        let rpe = row_item.rpe.map(|r| format!(" · RPE {r:.1}")).unwrap_or_default();
+        ledger = ledger.child(
+            text(format!(
+                "Lap {}   {dist}{dur}{rpe}",
+                row_item.set_number
+            ))
+            .font(mono(13.0, 500.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+    }
+
+    let step_m = active.distance_step_m;
+    let dist_row = row()
+        .w_full()
+        .h(58.0)
+        .gap(8.0)
+        .child(
+            keycap("dist_dec", format!("−{}", format_lb(step_m)), false, 58.0)
+                .w(74.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.adjust_distance_m(-step_m, tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(58.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(if active.input_distance_m > 0.0 {
+                        format!("{} m", format_lb(active.input_distance_m))
+                    } else {
+                        format!("{} lb", format_lb(active.input_weight_lb))
+                    })
+                    .font(mono(19.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("dist_inc", format!("+{}", format_lb(step_m)), false, 58.0)
+                .w(74.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.adjust_distance_m(step_m, tx)),
+        );
+
+    let rpe_row = row()
+        .w_full()
+        .h(58.0)
+        .gap(8.0)
+        .child(
+            keycap("rpe_dec", "−0.5", false, 58.0)
+                .w(74.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(-0.5, tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(58.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(format!("RPE {:.1}", active.input_rpe))
+                        .font(mono(19.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("rpe_inc", "+0.5", false, 58.0)
+                .w(74.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(0.5, tx)),
+        );
+
+    let locked = now_ms < active.cta_lock_until_ms;
+    let cta = primary_cta(
+        "log_set_btn",
+        format!("LAP / COMPLETE STATION {}", blk.current_round),
+        locked,
+    )
+    .on_press(move |st: &mut State, tx: &mut Tx| st.log_current_set(now_ms, tx));
+
+    col()
+        .key("conditioning_station_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(
+            text(counter_label)
+                .font(sans(18.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            blk.current_round as usize,
+            blk.total_rounds as usize,
+            SAFETY_ORANGE,
+        ))
+        .child(stopwatch_band)
+        .child(ledger)
+        .child(el().grow(1.0))
+        .child(dist_row)
+        .child(rpe_row)
+        .child(cta)
+        .child(up_next_dock(s, active))
 }
 
 fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
@@ -782,22 +999,27 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
         );
     }
 
+    let hands_free_go = active.hands_free_myo_reps && rem_sec == 0;
     let pause_band = col()
         .w_full()
         .px(16.0)
         .py(16.0)
         .gap(8.0)
         .radius(10.0)
-        .fill(Color::srgb(SOLAR_YELLOW))
+        .fill(Color::srgb(if hands_free_go { SAFETY_ORANGE } else { SOLAR_YELLOW }))
         .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .child(
-                    text("SHORT PAUSE · MYO-REP")
-                        .font(mono(13.0, 700.0))
-                        .color(Color::srgb(BG_CANVAS)),
+                    text(if hands_free_go {
+                        "GO! PERFORM MINI-BURST"
+                    } else {
+                        "SHORT PAUSE · MYO-REP"
+                    })
+                    .font(mono(13.0, 700.0))
+                    .color(Color::srgb(BG_CANVAS)),
                 )
                 .child(
                     text(format!("BURST {} OF 3", active.short_pause_burst))
@@ -806,9 +1028,13 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
                 ),
         )
         .child(
-            text(format!("{rem_sec}"))
-                .font(mono(88.0, 700.0))
-                .color(Color::srgb(BG_CANVAS)),
+            text(if hands_free_go {
+                "GO".to_string()
+            } else {
+                format!("{rem_sec}")
+            })
+            .font(mono(88.0, 700.0))
+            .color(Color::srgb(BG_CANVAS)),
         )
         .child(pips);
 
@@ -830,6 +1056,20 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
             SOLAR_YELLOW,
         ))
         .child(pause_band)
+        .child(
+            keycap(
+                "hands_free_myo_toggle",
+                if active.hands_free_myo_reps {
+                    "Hands-Free Pacing: ON (auto-cues GO at 0s)"
+                } else {
+                    "Hands-Free Pacing: OFF"
+                },
+                active.hands_free_myo_reps,
+                42.0,
+            )
+            .w_full()
+            .on_press(|st: &mut State, tx: &mut Tx| st.toggle_hands_free_myo_reps(tx)),
+        )
         .child(el().grow(1.0))
         .child(
             keycap("end_short_pause_btn", "END THE SET HERE", false, 54.0)

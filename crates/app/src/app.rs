@@ -18,7 +18,7 @@ use anyset_engine::{
     WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
     rank_similar_swaps,
 };
-use anyset_openset::export_workout;
+use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
 use anyset_sync::{
     SyncClient, SyncConfig, SyncError, SyncResponse, build_sync_request, commit_sync_response,
@@ -40,6 +40,11 @@ use crate::seed::{
 use crate::view;
 
 pub const CTA_LOCK_MS: i64 = 600;
+
+const FONT_DM_SANS: &[u8] = include_bytes!("../assets/fonts/DMSans-Variable.ttf");
+const FONT_SPACE_MONO_REG: &[u8] = include_bytes!("../assets/fonts/SpaceMono-Regular.ttf");
+const FONT_SPACE_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/SpaceMono-Bold.ttf");
+const BUNDLED_FONTS: &[&[u8]] = &[FONT_DM_SANS, FONT_SPACE_MONO_REG, FONT_SPACE_MONO_BOLD];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -66,6 +71,7 @@ pub enum Overlay {
     AddEquipment,
     VisionScan,
     History,
+    ImportOpenSet,
     Info { exercise_id: String, block_idx: usize, slot_idx: usize },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
@@ -110,6 +116,9 @@ pub struct LoggedRow {
     pub reps: u16,
     pub rir: f32,
     pub is_myo_mini: bool,
+    pub distance_m: Option<f32>,
+    pub duration_sec: Option<f32>,
+    pub rpe: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +153,12 @@ pub struct ActiveWorkout {
     pub input_rir: f32,
     pub max_display_weight_lb: Option<f32>,
     pub weight_step_lb: f32,
+    // Phase 5: Hyrox / Conditioning live stopwatch & multi-axis metrics
+    pub station_started_at_ms: i64,
+    pub input_distance_m: f32,
+    pub distance_step_m: f32,
+    pub input_rpe: f32,
+    pub hands_free_myo_reps: bool,
     // Wall-clock rest / short-pause timers (doze/sleep proof)
     pub rest_started_at_ms: i64,
     pub rest_duration_sec: i32,
@@ -198,6 +213,9 @@ pub struct State {
     pub vision_store_for_eval: bool,
     pub vision_rx: Option<mpsc::Receiver<Result<VisionScanResponse, VisionError>>>,
     pub last_vision_eval: Option<ScanEvalSummary>,
+    // Phase 5: OpenSet v1 JSON importer state
+    pub openset_import_input: TextEdit,
+    pub openset_import_error: Option<String>,
 }
 
 fn system_now_ms() -> i64 {
@@ -360,6 +378,8 @@ impl State {
             vision_store_for_eval: false,
             vision_rx: None,
             last_vision_eval: None,
+            openset_import_input: TextEdit::default(),
+            openset_import_error: None,
         }
     }
 
@@ -1132,6 +1152,11 @@ impl State {
             input_rir: 2.0,
             max_display_weight_lb: None,
             weight_step_lb: 5.0,
+            station_started_at_ms: now_ms,
+            input_distance_m: 0.0,
+            distance_step_m: 50.0,
+            input_rpe: 8.0,
+            hands_free_myo_reps: false,
             rest_started_at_ms: now_ms,
             rest_duration_sec: 120,
             short_pause_burst: 0,
@@ -1189,6 +1214,254 @@ impl State {
 
         active.max_display_weight_lb = max_lb;
         active.weight_step_lb = step_lb;
+
+        // Default conditioning distance & increment based on equipment / Hyrox station
+        let eq = catalog
+            .get(&slot.exercise_id)
+            .map(|e| e.primary_equipment.as_str())
+            .unwrap_or("");
+        let (dist_m, step_m) = match eq {
+            "sled_turf" => (50.0, 10.0),
+            "ski_erg" | "rower" | "treadmill" => (1000.0, 100.0),
+            "air_bike" => (1000.0, 200.0),
+            "sandbag" => (100.0, 25.0),
+            _ => (0.0, 50.0),
+        };
+        active.input_distance_m = dist_m;
+        active.distance_step_m = step_m;
+        active.input_rpe = 8.0;
+    }
+
+    pub fn adjust_distance_m(&mut self, delta_m: f32, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_distance_m = (active.input_distance_m + delta_m).max(0.0);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_rpe(&mut self, delta: f32, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_rpe = ((active.input_rpe + delta) * 2.0).round() / 2.0;
+        active.input_rpe = active.input_rpe.clamp(5.0, 10.0);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_hands_free_myo_reps(&mut self, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.hands_free_myo_reps = !active.hands_free_myo_reps;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn load_sample_hyrox_openset(&mut self, tx: &mut Tx) {
+        let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "hyrox-hybrid-sim",
+  "name": "Hyrox Sled + Upper Hybrid",
+  "blocks": [
+    {
+      "id": "blk-sled",
+      "execution_mode": "FOR_TIME",
+      "group_label": "HYROX",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "sled-push",
+          "set_kind": "station",
+          "dimensions": ["load", "distance", "duration", "rpe"],
+          "load_lb": 335.0,
+          "distance_m": 50.0,
+          "duration_sec": 90.0,
+          "rpe": 8.5
+        },
+        {
+          "id": "st-2",
+          "exercise_id": "sled-push",
+          "set_kind": "station",
+          "dimensions": ["load", "distance", "duration", "rpe"],
+          "load_lb": 335.0,
+          "distance_m": 50.0,
+          "duration_sec": 90.0,
+          "rpe": 8.5
+        }
+      ]
+    },
+    {
+      "id": "blk-press",
+      "execution_mode": "SEQUENTIAL",
+      "rest_sec": 120,
+      "sets": [
+        {
+          "id": "sp-1",
+          "exercise_id": "db-bench-press",
+          "set_kind": "working",
+          "dimensions": ["load", "reps", "rir"],
+          "load_lb": 110.0,
+          "reps": 15,
+          "rir": 2.0
+        },
+        {
+          "id": "sp-2",
+          "exercise_id": "db-bench-press",
+          "set_kind": "working",
+          "dimensions": ["load", "reps", "rir"],
+          "load_lb": 110.0,
+          "reps": 15,
+          "rir": 2.0
+        }
+      ]
+    }
+  ]
+}"#;
+        self.openset_import_input = TextEdit::new(sample);
+        self.openset_import_error = None;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn import_and_start_openset(&mut self, now_ms: i64, tx: &mut Tx) {
+        let raw = self.openset_import_input.text.trim();
+        if raw.is_empty() {
+            self.openset_import_error = Some("Paste OpenSet v1 JSON or tap Load Sample first.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        let (blocks, sets) = match import_workout_json(raw) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.openset_import_error = Some(format!("Invalid OpenSet v1 JSON: {e}"));
+                tx.haptic(Haptic::Notify(HapticOutcome::Error));
+                return;
+            }
+        };
+        if blocks.is_empty() {
+            self.openset_import_error = Some("OpenSet workout contains zero blocks.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+
+        let now_sec = now_ms / 1000;
+        let session_id = format!("sess-{}", Uuid::now_v7());
+        let session = WorkoutSession {
+            id: session_id.clone(),
+            location_id: self.active_location_id.clone(),
+            started_at: now_sec,
+            ended_at: None,
+            target_duration_min: self.target_duration_min,
+            recommended_split: self.plan.recommended_split,
+            chosen_split: SplitKind::HyroxConditioning,
+            include_warmup: false,
+            include_stretch: self.include_stretch,
+            status: "active".into(),
+        };
+        let _ = self.store.upsert_workout_session(&session, now_sec);
+
+        let mut active_blocks = Vec::new();
+        for (idx, mut eb) in blocks.into_iter().enumerate() {
+            let orig_blk_id = eb.id.clone();
+            let blk_sets: Vec<&WorkoutSet> =
+                sets.iter().filter(|s| s.block_id == orig_blk_id).collect();
+            let first_set = blk_sets.first().copied();
+
+            let new_blk_id = format!("blk-{}", Uuid::now_v7());
+            eb.id = new_blk_id.clone();
+            eb.session_id = session_id.clone();
+            eb.block_order = idx as u16;
+            let _ = self.store.upsert_exercise_block(&eb, now_sec);
+
+            let ex_id = eb.planned_exercise_id.clone();
+            let total_lb = first_set.and_then(|s| s.target_weight_lb).unwrap_or(0.0);
+            let display_lb = self
+                .catalog
+                .get(&ex_id)
+                .map(|sp| {
+                    if sp.load_display == LoadDisplayMode::PerHandPair {
+                        total_lb / 2.0
+                    } else {
+                        total_lb
+                    }
+                })
+                .unwrap_or(total_lb);
+            let reps = first_set.and_then(|s| s.target_reps_max).unwrap_or(10);
+            let rir = first_set.and_then(|s| s.target_rir).unwrap_or(2.0);
+            let rounds = (blk_sets.len() as u8).max(1);
+
+            active_blocks.push(ActiveBlock {
+                block_id: new_blk_id,
+                execution_mode: eb.execution_mode,
+                group_label: eb.group_label,
+                slots: vec![PrescribedExercise {
+                    exercise_id: ex_id,
+                    display_setting_lb: display_lb,
+                    total_load_lb: total_lb,
+                    reps_min: reps,
+                    reps_max: reps,
+                    target_rir: rir,
+                    cap_adaptation: None,
+                    use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
+                    suggested_band_boost_lb: None,
+                }],
+                total_rounds: rounds,
+                current_round: 1,
+                active_slot: 0,
+                rest_between_sets_sec: eb.rest_between_sets_sec,
+                logged_sets: Vec::new(),
+                completed: false,
+            });
+        }
+
+        let mut active = ActiveWorkout {
+            session_id,
+            started_at_ms: now_ms,
+            phase: WorkoutPhase::ActiveSet,
+            warmup_ramp: Vec::new(),
+            warmup_idx: 0,
+            blocks: active_blocks,
+            block_idx: 0,
+            stretch_ids: self.plan.stretch_exercise_ids.clone(),
+            stretch_idx: 0,
+            stretch_started_at_ms: None,
+            input_weight_lb: 0.0,
+            input_reps: 10,
+            input_rir: 2.0,
+            max_display_weight_lb: None,
+            weight_step_lb: 5.0,
+            station_started_at_ms: now_ms,
+            input_distance_m: 0.0,
+            distance_step_m: 50.0,
+            input_rpe: 8.0,
+            hands_free_myo_reps: false,
+            rest_started_at_ms: now_ms,
+            rest_duration_sec: 90,
+            short_pause_burst: 0,
+            last_logged_set_id: None,
+            last_logged_block_idx: None,
+            cta_lock_until_ms: 0,
+            all_session_sets: Vec::new(),
+            openset_preview: None,
+        };
+        Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
+
+        // Preserve distance/rpe target from imported first set if specified
+        if let Some(first_s) = sets.first() {
+            if let Some(d) = first_s.target_distance_m {
+                active.input_distance_m = d;
+            }
+            if let Some(rpe) = first_s.actual_rpe {
+                active.input_rpe = rpe;
+            }
+        }
+
+        self.openset_import_error = None;
+        self.active = Some(active);
+        self.overlay = Overlay::None;
+        self.screen = Screen::Workout;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
     pub fn log_warmup_set(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -1293,8 +1566,24 @@ impl State {
             .unwrap_or(active.input_weight_lb);
 
         let is_myo_mini = active.phase == WorkoutPhase::ShortPause;
+        let is_conditioning = is_conditioning_mode(blk.execution_mode);
         let set_id = format!("set-{}", Uuid::now_v7());
         let set_number = (blk.logged_sets.len() + 1) as u16;
+
+        let elapsed_station_sec = if is_conditioning {
+            Some((((now_ms - active.station_started_at_ms).max(1000)) as f32) / 1000.0)
+        } else {
+            None
+        };
+        let dist_opt = if is_conditioning && active.input_distance_m > 0.0 {
+            Some(active.input_distance_m)
+        } else {
+            None
+        };
+        let pace_opt = match (dist_opt, elapsed_station_sec) {
+            (Some(d), Some(sec)) if d > 0.0 => Some(sec * (1000.0 / d)),
+            _ => None,
+        };
 
         let ws = WorkoutSet {
             id: set_id.clone(),
@@ -1303,25 +1592,29 @@ impl State {
             set_index: set_number - 1,
             set_kind: if is_myo_mini {
                 SetKind::MyoMini
+            } else if blk.execution_mode == ExecutionMode::Interval {
+                SetKind::Interval
+            } else if is_conditioning {
+                SetKind::Station
             } else {
                 SetKind::Working
             },
             target_weight_lb: Some(slot.total_load_lb),
-            target_reps_min: Some(slot.reps_min),
-            target_reps_max: Some(slot.reps_max),
-            target_rir: Some(slot.target_rir),
+            target_reps_min: if is_conditioning { None } else { Some(slot.reps_min) },
+            target_reps_max: if is_conditioning { None } else { Some(slot.reps_max) },
+            target_rir: if is_conditioning { None } else { Some(slot.target_rir) },
             actual_weight_lb: Some(total_load),
-            actual_reps: Some(active.input_reps),
-            actual_rir: Some(active.input_rir),
-            target_distance_m: None,
+            actual_reps: if is_conditioning { None } else { Some(active.input_reps) },
+            actual_rir: if is_conditioning { None } else { Some(active.input_rir) },
+            target_distance_m: dist_opt,
             target_duration_sec: None,
             target_pace_sec_per_km: None,
-            actual_distance_m: None,
-            actual_duration_sec: None,
-            actual_pace_sec_per_km: None,
+            actual_distance_m: dist_opt,
+            actual_duration_sec: elapsed_station_sec,
+            actual_pace_sec_per_km: pace_opt,
             actual_watts: None,
             actual_calories: None,
-            actual_rpe: None,
+            actual_rpe: if is_conditioning { Some(active.input_rpe) } else { None },
             actual_rest_sec: None,
             completed_at: Some(now_sec),
         };
@@ -1338,7 +1631,11 @@ impl State {
             reps: active.input_reps,
             rir: active.input_rir,
             is_myo_mini,
+            distance_m: dist_opt,
+            duration_sec: elapsed_station_sec,
+            rpe: if is_conditioning { Some(active.input_rpe) } else { None },
         });
+        active.station_started_at_ms = now_ms;
         active.last_logged_set_id = Some(set_id);
         active.last_logged_block_idx = Some(b_idx);
         active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
@@ -1444,6 +1741,7 @@ impl State {
         }
         active.phase = WorkoutPhase::ActiveSet;
         active.short_pause_burst = 0;
+        active.station_started_at_ms = now_ms;
         active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
         tx.haptic(Haptic::Selection);
@@ -1471,6 +1769,7 @@ impl State {
             active.block_idx = idx;
             active.phase = WorkoutPhase::ActiveSet;
             active.short_pause_burst = 0;
+            active.station_started_at_ms = now_ms;
             active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
             Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
@@ -1719,6 +2018,30 @@ pub fn format_lb(v: f32) -> String {
     }
 }
 
+pub fn is_conditioning_mode(mode: ExecutionMode) -> bool {
+    matches!(
+        mode,
+        ExecutionMode::ForTime
+            | ExecutionMode::Interval
+            | ExecutionMode::Emom
+            | ExecutionMode::Amrap
+            | ExecutionMode::Circuit
+    )
+}
+
+pub fn execution_mode_badge(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::ForTime => "FOR TIME · HYROX",
+        ExecutionMode::Interval => "INTERVAL · WORK",
+        ExecutionMode::Emom => "EMOM · WORK",
+        ExecutionMode::Amrap => "AMRAP · WORK",
+        ExecutionMode::Circuit => "CIRCUIT · STATION",
+        ExecutionMode::Superset => "SUPERSET",
+        ExecutionMode::Cluster => "MYO-REP · CLUSTER",
+        _ => "STRENGTH",
+    }
+}
+
 pub fn start() {
     rune::run(AppSpec::<State> {
         scenes: &[
@@ -1733,6 +2056,8 @@ pub fn start() {
                 s.start_workout(now, &mut tx);
             }),
         ],
+        fonts: BUNDLED_FONTS,
+        families: ("DM Sans", "Space Mono"),
         setup: Some(|s, waker| {
             s.waker = Some(waker);
         }),
@@ -2120,6 +2445,61 @@ mod tests {
             .unwrap();
         assert_eq!(db.constraint.max_setting_lb(), Some(60.0));
         assert!(rt.state.last_vision_eval.is_some());
+    }
+
+    #[test]
+    fn openset_import_and_hyrox_for_time_stopwatch_station_logging_work_end_to_end() {
+        assert!(!FONT_DM_SANS.is_empty());
+        assert!(!FONT_SPACE_MONO_REG.is_empty());
+        assert!(!FONT_SPACE_MONO_BOLD.is_empty());
+
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Open Sync & Export -> Import OpenSet v1 -> Load Sample Hyrox + Strength -> Start
+        tap(&mut rt, "sync_settings_btn", 0.1);
+        rt.wheel(200.0, 400.0, -800.0);
+        rt.frame(0.15);
+        tap(&mut rt, "settings_import_openset_btn", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::ImportOpenSet);
+
+        tap(&mut rt, "openset_load_sample_btn", 0.3);
+        rt.wheel(200.0, 400.0, -800.0);
+        rt.frame(0.35);
+        tap(&mut rt, "openset_import_start_btn", 0.4);
+
+        // Launched straight into Hyrox FOR_TIME Stopwatch HUD
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[0].execution_mode,
+            ExecutionMode::ForTime
+        );
+        assert!(rt.find("conditioning_station_body").is_some());
+
+        // Adjust distance 50m -> 60m and RPE 8.5 -> 9.0, advance wall-clock 92s, log station
+        tap(&mut rt, "dist_inc", 0.5);
+        tap(&mut rt, "rpe_inc", 0.6);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 92_000) as u64));
+        rt.frame(0.7);
+        tap(&mut rt, "log_set_btn", 0.8);
+
+        let logged = &rt.state.active.as_ref().unwrap().all_session_sets[0];
+        assert_eq!(logged.set_kind, SetKind::Station);
+        assert_eq!(logged.actual_distance_m, Some(60.0));
+        assert!(logged.actual_duration_sec.unwrap() >= 90.0);
+        assert!(logged.actual_pace_sec_per_km.is_some());
+        assert_eq!(logged.actual_rpe, Some(9.0));
     }
 
     #[test]
