@@ -1,0 +1,1047 @@
+//! Workout Execution HUD — Warm-up, Active Set (Sequential / Superset),
+//! Signal Teal Long Rest, Solar Yellow Short Pause, Stretch, and Summary.
+
+use std::collections::BTreeMap;
+
+use anyset_domain::ExecutionMode;
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
+
+use crate::app::{
+    ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, format_lb, load_unit_label,
+    short_unit_label, split_label,
+};
+use crate::theme::{
+    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
+    SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, recessed_well, sans, segmented_rail,
+};
+
+fn format_mmss(total_secs: i64) -> String {
+    let s = total_secs.max(0);
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
+    let next_sec_ms = ((now_ms / 1000) + 1) * 1000;
+    cx.wake_at_unix(next_sec_ms);
+}
+
+fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
+    let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
+    let rem_blocks = active.blocks.iter().filter(|b| !b.completed).count();
+    let est_rem_min = ((rem_blocks as i64) * 7).max(1);
+
+    row()
+        .key("session_bar")
+        .w_full()
+        .h(40.0)
+        .justify_between()
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            text(format_mmss(elapsed_sec))
+                .font(mono(14.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(
+            text(format!(
+                "Block {} of {}",
+                (active.block_idx + 1).min(active.blocks.len()),
+                active.blocks.len().max(1)
+            ))
+            .font(sans(14.0, 500.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            text(format!("~{est_rem_min}m left"))
+                .font(mono(13.0, 600.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(
+            el().key("end_session_btn")
+                .role("button")
+                .label("End")
+                .focusable(true)
+                .px(8.0)
+                .h(30.0)
+                .radius(4.0)
+                .fill(Color::srgb(BG_KEYCAP))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| st.finalize_workout(now_ms, tx))
+                .child(
+                    text("End")
+                        .font(sans(12.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        )
+}
+
+fn up_next_dock(s: &State, active: &ActiveWorkout) -> El {
+    let cur_blk = active.blocks.get(active.block_idx);
+    let (primary_line, secondary_line) = if let Some(blk) = cur_blk {
+        let next_block_name = active
+            .blocks
+            .get(active.block_idx + 1)
+            .and_then(|nb| nb.slots.first())
+            .and_then(|sl| s.catalog.get(&sl.exercise_id))
+            .map(|e| e.name.as_str())
+            .unwrap_or(if s.include_stretch && !active.stretch_ids.is_empty() {
+                "Post-workout stretch"
+            } else {
+                "Finish session"
+            });
+
+        if blk.execution_mode == ExecutionMode::Superset {
+            let other_slot = (blk.active_slot + 1) % blk.slots.len().max(1);
+            let other_name = blk
+                .slots
+                .get(other_slot)
+                .and_then(|sl| s.catalog.get(&sl.exercise_id))
+                .map(|e| e.name.as_str())
+                .unwrap_or("Next exercise");
+            let lbl = blk.group_label.as_deref().unwrap_or("A");
+            (
+                format!("NEXT  {lbl}{}: {other_name}", other_slot + 1),
+                format!("After superset: {next_block_name} · tap for queue"),
+            )
+        } else if blk.current_round < blk.total_rounds {
+            (
+                format!(
+                    "NEXT  Set {} of {}, same exercise",
+                    blk.current_round + 1,
+                    blk.total_rounds
+                ),
+                format!("Then: {next_block_name} · tap for queue"),
+            )
+        } else {
+            (
+                format!("NEXT  {next_block_name}"),
+                "Last set of this exercise · tap for queue".to_string(),
+            )
+        }
+    } else {
+        ("NEXT  Finish session".into(), "Tap for queue".into())
+    };
+
+    row()
+        .key("up_next_dock")
+        .role("button")
+        .label("Up next lookahead")
+        .focusable(true)
+        .w_full()
+        .h(64.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(Color::srgb(BG_SLAB))
+        .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .justify_between()
+        .items_center()
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.overlay = if st.overlay == Overlay::Lookahead {
+                Overlay::None
+            } else {
+                Overlay::Lookahead
+            };
+            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(
+                    text(primary_line)
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(secondary_line)
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            text("QUEUE ▴")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(SAFETY_ORANGE)),
+        )
+}
+
+pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
+    let now_ms = cx.unix_ms();
+    schedule_second_tick(cx, now_ms);
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let Some(ramp) = active.warmup_ramp.get(active.warmup_idx) else {
+        return el();
+    };
+    let first_ex = active
+        .blocks
+        .first()
+        .and_then(|b| b.slots.first())
+        .and_then(|sl| s.catalog.get(&sl.exercise_id));
+    let ex_name = first_ex.map(|e| e.name.as_str()).unwrap_or("Opening Lift");
+    let unit = load_unit_label(first_ex);
+
+    let dropped_90_note = active
+        .blocks
+        .first()
+        .and_then(|b| b.slots.first())
+        .is_some_and(|sl| sl.reps_min >= 15);
+
+    col()
+        .key("warmup_screen")
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(session_bar(s, active, now_ms))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("WARM-UP RAMP")
+                                .font(mono(13.0, 700.0))
+                                .color(Color::srgb(SAFETY_ORANGE)),
+                        )
+                        .child(
+                            text(ex_name)
+                                .font(sans(24.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        ),
+                )
+                .child(
+                    header_keycap("skip_warmup_btn", "Skip").on_press(
+                        |st: &mut State, tx: &mut Tx| st.skip_warmup(tx),
+                    ),
+                ),
+        )
+        .child(
+            text(format!(
+                "RAMP SET {} OF {}",
+                active.warmup_idx + 1,
+                active.warmup_ramp.len()
+            ))
+            .font(sans(18.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            active.warmup_idx + 1,
+            active.warmup_ramp.len(),
+            SAFETY_ORANGE,
+        ))
+        .child(
+            recessed_well().px(16.0).py(20.0).child(
+                row()
+                    .w_full()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(4.0)
+                            .child(
+                                text(format_lb(ramp.display_setting_lb))
+                                    .font(mono(52.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text(unit)
+                                    .font(mono(13.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .pl(14.0)
+                            .gap(4.0)
+                            .border_sides([0.0, 0.0, 0.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                            .child(
+                                text(format!("{}", ramp.reps))
+                                    .font(mono(52.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text("REPS · SMOOTH")
+                                    .font(mono(13.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            text(if dropped_90_note {
+                "90% ramp omitted automatically — working reps are 15+ under Home Gym cap."
+            } else {
+                "Keep warm-up sets snappy with zero grind; move straight into working sets."
+            })
+            .font(sans(13.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            primary_cta(
+                "log_warmup_btn",
+                if active.warmup_idx + 1 < active.warmup_ramp.len() {
+                    format!(
+                        "LOG RAMP {}  —  {} × {}",
+                        active.warmup_idx + 1,
+                        format_lb(ramp.display_setting_lb),
+                        ramp.reps
+                    )
+                } else {
+                    "START WORKING SETS".to_string()
+                },
+                false,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| st.log_warmup_set(now_ms, tx)),
+        )
+}
+
+pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
+    let now_ms = cx.unix_ms();
+    schedule_second_tick(cx, now_ms);
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let Some(blk) = active.blocks.get(active.block_idx) else {
+        return el();
+    };
+
+    let body = match active.phase {
+        WorkoutPhase::ActiveSet => active_set_body(s, active, blk, now_ms),
+        WorkoutPhase::LongRest => long_rest_body(s, active, blk, now_ms),
+        WorkoutPhase::ShortPause => short_pause_body(s, active, blk, now_ms),
+    };
+
+    col()
+        .key("workout_screen")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(session_bar(s, active, now_ms))
+        .child(body)
+}
+
+fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
+    let slot_idx = blk.active_slot;
+    let Some(slot) = blk.slots.get(slot_idx) else {
+        return el();
+    };
+    let spec = s.catalog.get(&slot.exercise_id);
+    let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
+    let ex_id = slot.exercise_id.clone();
+    let b_idx = active.block_idx;
+    let is_superset = blk.execution_mode == ExecutionMode::Superset;
+
+    // Exercise title + Info & Swap context menu keycaps (DESIGN.md §6.A)
+    let header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(ex_name)
+                .font(sans(22.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Info {
+                        exercise_id: ex_id.clone(),
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }))
+                .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                })),
+        );
+
+    // Superset 3dp Violet rail pairing fixed-order A1 / A2 headers
+    let superset_strip = if is_superset {
+        let lbl = blk.group_label.as_deref().unwrap_or("A");
+        let mut strip = col()
+            .w_full()
+            .pl(10.0)
+            .py(4.0)
+            .gap(4.0)
+            .border_sides([0.0, 0.0, 0.0, 3.0], Color::srgb(SUPERSET_VIOLET));
+        for (idx, sl) in blk.slots.iter().enumerate() {
+            let name = s
+                .catalog
+                .get(&sl.exercise_id)
+                .map(|e| e.name.as_str())
+                .unwrap_or(&sl.exercise_id);
+            let is_cur = idx == blk.active_slot;
+            strip = strip.child(
+                text(format!(
+                    "{lbl}{}  {}{}",
+                    idx + 1,
+                    name,
+                    if is_cur { "  ◀ NOW" } else { "" }
+                ))
+                .font(mono(12.0, if is_cur { 700.0 } else { 400.0 }))
+                .color(Color::srgb(if is_cur {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                })),
+            );
+        }
+        strip
+    } else {
+        el().h(0.0)
+    };
+
+    // Counter without redundant "N left after this"
+    let counter_label = if is_superset {
+        format!("ROUND {} OF {}", blk.current_round, blk.total_rounds)
+    } else {
+        format!("SET {} OF {}", blk.current_round, blk.total_rounds)
+    };
+
+    // Recessed 56sp two-column target well (Load | Reps · 2 RIR)
+    let unit_label = load_unit_label(spec);
+    let rir_str = format!("REPS · {} RIR ⓘ", format_lb(slot.target_rir));
+    let hero_well = recessed_well().px(14.0).py(16.0).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .gap(4.0)
+                    .child(
+                        text(if slot.display_setting_lb > 0.0 {
+                            format_lb(slot.display_setting_lb)
+                        } else {
+                            "BW".to_string()
+                        })
+                        .font(mono(48.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                    )
+                    .child(
+                        text(unit_label)
+                            .font(mono(12.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            )
+            .child(
+                col()
+                    .grow(1.3)
+                    .pl(12.0)
+                    .gap(4.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        text(format!("{}-{}", slot.reps_min, slot.reps_max))
+                            .font(mono(48.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY)),
+                    )
+                    .child(
+                        el().key("rir_help_btn")
+                            .role("button")
+                            .label("What is RIR")
+                            .focusable(true)
+                            .on_press(|st: &mut State, tx: &mut Tx| {
+                                st.overlay = Overlay::RirHelp;
+                                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                            })
+                            .child(
+                                text(rir_str)
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    ),
+            ),
+    );
+
+    // Today's logged sets only (showing original exercise name if mid-block swapped!)
+    let mut ledger = col().w_full().gap(4.0);
+    for row_item in blk.logged_sets.iter().rev().take(3) {
+        let swap_tag = if row_item.exercise_id != slot.exercise_id {
+            format!(" · {}", row_item.exercise_name)
+        } else {
+            String::new()
+        };
+        ledger = ledger.child(
+            text(format!(
+                "Set {}   {} × {} · {} RIR{swap_tag}",
+                row_item.set_number,
+                format_lb(row_item.display_weight_lb),
+                row_item.reps,
+                format_lb(row_item.rir)
+            ))
+            .font(mono(13.0, 500.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+    }
+
+    // Fixed Bottom Thumb Stack (weight row, reps row, CTA with 600ms lock, Up Next dock)
+    let at_max = active
+        .max_display_weight_lb
+        .is_some_and(|m| active.input_weight_lb >= m - 0.01);
+    let unit_short = short_unit_label(spec);
+
+    let weight_row = row()
+        .w_full()
+        .h(60.0)
+        .gap(8.0)
+        .child(
+            keycap("weight_dec", "−", false, 60.0)
+                .w(72.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.dec_weight(tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .h(60.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(format!("{} {unit_short}", format_lb(active.input_weight_lb)))
+                        .font(mono(19.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("weight_inc", if at_max { "MAX" } else { "+" }, false, 60.0)
+                .w(72.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.inc_weight(tx)),
+        );
+
+    let reps_row = row()
+        .w_full()
+        .h(60.0)
+        .gap(8.0)
+        .child(
+            keycap("reps_dec", "−", false, 60.0)
+                .w(72.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.dec_reps(tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .h(60.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(format!("{} reps", active.input_reps))
+                        .font(mono(19.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("reps_inc", "+", false, 60.0)
+                .w(72.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.inc_reps(tx)),
+        );
+
+    let locked = now_ms < active.cta_lock_until_ms;
+    let cta_text = format!(
+        "LOG SET {}  —  {} × {}",
+        blk.current_round,
+        format_lb(active.input_weight_lb),
+        active.input_reps
+    );
+    let cta = primary_cta("log_set_btn", cta_text, locked)
+        .on_press(move |st: &mut State, tx: &mut Tx| st.log_current_set(now_ms, tx));
+
+    col()
+        .key("active_set_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(superset_strip)
+        .child(
+            text(counter_label)
+                .font(sans(18.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            blk.current_round as usize,
+            blk.total_rounds as usize,
+            SAFETY_ORANGE,
+        ))
+        .child(hero_well)
+        .child(ledger)
+        .child(el().grow(1.0))
+        .child(weight_row)
+        .child(reps_row)
+        .child(cta)
+        .child(up_next_dock(s, active))
+}
+
+fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
+    let elapsed_sec = ((now_ms - active.rest_started_at_ms) / 1000) as i32;
+    let rem_sec = active.rest_duration_sec - elapsed_sec;
+    let is_overrun = rem_sec < 0;
+    let timer_str = if is_overrun {
+        format!("+{}", format_mmss((-rem_sec) as i64))
+    } else {
+        format_mmss(rem_sec as i64)
+    };
+    let progress = if active.rest_duration_sec > 0 {
+        (elapsed_sec as f32 / active.rest_duration_sec as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let next_round = (blk.current_round + 1).min(blk.total_rounds);
+    let slot = blk.slots.first();
+    let spec = slot.and_then(|sl| s.catalog.get(&sl.exercise_id));
+    let ex_name = spec.map(|e| e.name.as_str()).unwrap_or("Next set");
+
+    // Signal Teal Long Rest Band (bone-white overrun — never red!)
+    let band_fill = if is_overrun { BG_SLAB } else { SIGNAL_TEAL };
+    let band_fg = if is_overrun { TEXT_PRIMARY } else { BG_CANVAS };
+
+    let rest_band = col()
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(Color::srgb(band_fill))
+        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(if is_overrun { "REST OVERRUN" } else { "LONG REST" })
+                        .font(mono(14.0, 700.0))
+                        .color(Color::srgb(band_fg)),
+                )
+                .child(
+                    text(format!("then SET {next_round} OF {}", blk.total_rounds))
+                        .font(mono(14.0, 700.0))
+                        .color(Color::srgb(band_fg)),
+                ),
+        )
+        .child(
+            text(timer_str)
+                .font(mono(84.0, 700.0))
+                .color(Color::srgb(band_fg)),
+        )
+        // Continuous progress bar (distinct from Short Pause individual pips!)
+        .child(
+            el().w_full()
+                .h(8.0)
+                .radius(4.0)
+                .fill(Color::srgb(BG_RECESS))
+                .child(
+                    el().w_frac(progress)
+                        .h(8.0)
+                        .radius(4.0)
+                        .fill(Color::srgb(if is_overrun {
+                            TEXT_PRIMARY
+                        } else {
+                            BG_CANVAS
+                        })),
+                ),
+        );
+
+    // Actionable Setup Card
+    let setup_card = col()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(Color::srgb(BG_SLAB))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .child(
+            text("SET UP NOW")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            text(format!(
+                "{ex_name} · {} {}",
+                format_lb(active.input_weight_lb),
+                short_unit_label(spec)
+            ))
+            .font(sans(16.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(
+            text(match slot {
+                Some(sl) => format!(
+                    "Target {}-{} reps · {} RIR",
+                    sl.reps_min,
+                    sl.reps_max,
+                    format_lb(sl.target_rir)
+                ),
+                None => String::new(),
+            })
+            .font(sans(13.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+
+    // Quick RIR correction row for the set just logged
+    let mut rir_row = row().w_full().gap(6.0);
+    for rir_val in [0.0f32, 1.0, 2.0, 3.0] {
+        let selected = (active.input_rir - rir_val).abs() < 0.1;
+        rir_row = rir_row.child(
+            keycap(
+                format!("rir_set_{}", rir_val as u8),
+                format!("{} RIR", rir_val as u8),
+                selected,
+                44.0,
+            )
+            .grow(1.0)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.adjust_last_logged_rir(rir_val, now_ms, tx);
+            }),
+        );
+    }
+
+    let adjust_row = row()
+        .w_full()
+        .h(56.0)
+        .gap(8.0)
+        .child(
+            keycap("rest_minus_15", "−15 s", false, 56.0)
+                .grow(1.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rest_sec(-15, tx)),
+        )
+        .child(
+            keycap("rest_plus_15", "+15 s", false, 56.0)
+                .grow(1.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rest_sec(15, tx)),
+        );
+
+    let skip_btn = keycap("skip_rest_btn", "SKIP REST → NEXT SET", false, 64.0)
+        .w_full()
+        .on_press(move |st: &mut State, tx: &mut Tx| st.skip_rest(now_ms, tx));
+
+    col()
+        .key("long_rest_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(rest_band)
+        .child(setup_card)
+        .child(
+            text("ADJUST LAST SET RIR")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(rir_row)
+        .child(el().grow(1.0))
+        .child(adjust_row)
+        .child(skip_btn)
+        .child(up_next_dock(s, active))
+}
+
+fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
+    let elapsed_sec = ((now_ms - active.rest_started_at_ms) / 1000) as i32;
+    let rem_sec = (active.rest_duration_sec - elapsed_sec).max(0);
+    let slot = blk.slots.get(blk.active_slot);
+    let ex_name = slot
+        .and_then(|sl| s.catalog.get(&sl.exercise_id))
+        .map(|e| e.name.as_str())
+        .unwrap_or("Myo-Rep Burst");
+
+    // Individual second pips (grayscale-distinct from Long Rest continuous bar!)
+    let total_pips = active.rest_duration_sec.clamp(5, 20);
+    let mut pips = row().w_full().gap(3.0);
+    for i in 0..total_pips {
+        let filled = i < rem_sec;
+        pips = pips.child(
+            el().grow(1.0)
+                .h(10.0)
+                .radius(2.0)
+                .fill(Color::srgb(if filled { BG_CANVAS } else { BG_KEYCAP })),
+        );
+    }
+
+    let pause_band = col()
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(Color::srgb(SOLAR_YELLOW))
+        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text("SHORT PAUSE · MYO-REP")
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(BG_CANVAS)),
+                )
+                .child(
+                    text(format!("BURST {} OF 3", active.short_pause_burst))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(BG_CANVAS)),
+                ),
+        )
+        .child(
+            text(format!("{rem_sec}"))
+                .font(mono(88.0, 700.0))
+                .color(Color::srgb(BG_CANVAS)),
+        )
+        .child(pips);
+
+    col()
+        .key("short_pause_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        // Exercise header + divided rail stay visible during Short Pause (DESIGN.md §6.C)
+        .child(
+            text(ex_name)
+                .font(sans(20.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            active.short_pause_burst as usize,
+            3,
+            SOLAR_YELLOW,
+        ))
+        .child(pause_band)
+        .child(el().grow(1.0))
+        .child(
+            keycap("end_short_pause_btn", "END THE SET HERE", false, 54.0)
+                .w_full()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.end_short_pause_set_here(now_ms, tx);
+                }),
+        )
+        .child(
+            primary_cta(
+                "go_now_btn",
+                format!("GO NOW — LOG {} MINI-REPS", active.input_reps),
+                false,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| st.go_now_from_short_pause(now_ms, tx)),
+        )
+}
+
+pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
+    let now_ms = cx.unix_ms();
+    schedule_second_tick(cx, now_ms);
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let stretch_id = active
+        .stretch_ids
+        .get(active.stretch_idx)
+        .map(String::as_str)
+        .unwrap_or("stretch");
+    let spec = s.catalog.get(stretch_id);
+    let name = spec.map(|e| e.name.as_str()).unwrap_or(stretch_id);
+    let cue = spec
+        .and_then(|e| e.instructions.first())
+        .map(String::as_str)
+        .unwrap_or("Hold gently and breathe smoothly for 30 seconds.");
+
+    let started = active.stretch_started_at_ms.unwrap_or(now_ms);
+    let rem = (30 - ((now_ms - started) / 1000)).max(0);
+
+    col()
+        .key("stretch_screen")
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(
+            text("POST-WORKOUT STRETCH")
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(SIGNAL_TEAL)),
+        )
+        .child(
+            text(name)
+                .font(sans(24.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            active.stretch_idx + 1,
+            active.stretch_ids.len().max(1),
+            SIGNAL_TEAL,
+        ))
+        .child(
+            recessed_well().px(16.0).py(22.0).child(
+                col()
+                    .gap(6.0)
+                    .child(
+                        text(format!("0:{rem:02}"))
+                            .font(mono(72.0, 700.0))
+                            .color(Color::srgb(SIGNAL_TEAL)),
+                    )
+                    .child(
+                        text(cue)
+                            .font(sans(14.0, 400.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            ),
+        )
+        .child(el().grow(1.0))
+        .child(
+            primary_cta(
+                "next_stretch_btn",
+                if active.stretch_idx + 1 < active.stretch_ids.len() {
+                    "NEXT STRETCH"
+                } else {
+                    "FINISH WORKOUT"
+                },
+                false,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| st.next_stretch(now_ms, tx)),
+        )
+}
+
+pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
+    let now_ms = cx.unix_ms();
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let elapsed_min = (((now_ms - active.started_at_ms) / 60_000).max(1)) as u32;
+    let total_sets = active.all_session_sets.len();
+
+    // Credit effective sets per muscle using each set's own `exercise_id` (mid-block swap accurate!)
+    let mut muscle_sets: BTreeMap<String, f32> = BTreeMap::new();
+    for ws in &active.all_session_sets {
+        if let Some(spec) = s.catalog.get(&ws.exercise_id) {
+            for mc in &spec.muscles {
+                let key = format!("{:?}", mc.muscle);
+                *muscle_sets.entry(key).or_insert(0.0) += mc.weight;
+            }
+        }
+    }
+
+    let mut vol_rows = col().w_full().gap(6.0);
+    for (m, count) in muscle_sets.into_iter().take(6) {
+        vol_rows = vol_rows.child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    text(m)
+                        .font(sans(14.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(format!("{count:.1} eff. sets"))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
+                ),
+        );
+    }
+
+    let outbox_pending = s.store.pending_outbox(500).map(|v| v.len()).unwrap_or(0);
+    let openset_bytes = active
+        .openset_preview
+        .as_ref()
+        .map(|j| j.len())
+        .unwrap_or(0);
+
+    col()
+        .key("summary_screen")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(12.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(
+            text("SESSION COMPLETE")
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(STATE_READY)),
+        )
+        .child(
+            text(split_label(s.plan.chosen_split).to_uppercase())
+                .font(sans(26.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(
+            recessed_well().px(14.0).py(16.0).child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        col()
+                            .child(
+                                text(format!("{total_sets}"))
+                                    .font(mono(40.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text("SETS LOGGED")
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .child(
+                                text(format!("{elapsed_min}m"))
+                                    .font(mono(40.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text("DURATION")
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text("MUSCLE VOLUME CREDITED (PER-SET)")
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .radius(8.0)
+                        .fill(Color::srgb(BG_SLAB))
+                        .child(vol_rows),
+                )
+                .child(
+                    text(format!(
+                        "Saved locally to SQLite · {outbox_pending} ops queued for sync · OpenSet v1 export ready ({openset_bytes} B)"
+                    ))
+                    .font(mono(11.0, 500.0))
+                    .color(Color::srgb(TEXT_MUTED)),
+                ),
+        )
+        .child(
+            primary_cta("summary_done_btn", "DONE — BACK TO TODAY", false)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.finish_summary_to_today(now_ms, tx)),
+        )
+}

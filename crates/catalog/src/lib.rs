@@ -128,6 +128,18 @@ impl ExerciseCatalog {
         Ok(catalog)
     }
 
+    /// Builds a catalog directly from pre-normalized [`ExerciseSpec`] values (used for
+    /// embedded offline fallback catalogs and unit tests).
+    pub fn from_specs(specs: Vec<ExerciseSpec>) -> Self {
+        let mut by_id = HashMap::with_capacity(specs.len());
+        let mut ordered_ids = Vec::with_capacity(specs.len());
+        for spec in specs {
+            ordered_ids.push(spec.id.clone());
+            by_id.insert(spec.id.clone(), spec);
+        }
+        Self { by_id, ordered_ids }
+    }
+
     pub fn validate(&self) -> Result<(), CatalogError> {
         for ex in self.all() {
             if ex.muscles.is_empty() && ex.category == ExerciseCategory::Strength {

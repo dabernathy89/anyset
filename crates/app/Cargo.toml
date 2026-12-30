@@ -10,5 +10,11 @@ crate-type = ["cdylib", "rlib"]
 hot = ["rune/hot"]
 
 [dependencies]
+anyset-catalog = { path = "../catalog" }
 anyset-domain = { path = "../domain" }
+anyset-engine = { path = "../engine" }
+anyset-openset = { path = "../openset" }
+anyset-storage = { path = "../storage" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69" }
+serde_json.workspace = true
+uuid.workspace = true

@@ -1,133 +1,1355 @@
-use anyset_domain::ExecutionMode;
-use rune::AppSpec;
+//! Core Anyset application state and actions wiring `anyset-catalog`, `anyset-engine`,
+//! `anyset-storage`, and `anyset-openset` into Anomaly Rune.
 
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyset_catalog::ExerciseCatalog;
+use anyset_domain::{
+    BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseSpec, ExecutionMode, LoadDisplayMode,
+    Location, LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind, WorkoutSession,
+    WorkoutSet,
+};
+use anyset_engine::{
+    PlannedWorkout, PlanRequest, PrescribedExercise, RecoverySnapshot, SwapCandidate,
+    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
+    rank_similar_swaps,
+};
+use anyset_openset::export_workout;
+use anyset_storage::LocalStore;
+use rune::{AppSpec, Haptic, HapticOutcome, ImpactStrength, Tx};
+use uuid::Uuid;
+
+use crate::seed::{HOME_LOC_ID, ensure_seeded, load_catalog};
 use crate::view;
 
+pub const CTA_LOCK_MS: i64 = 600;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
+pub enum Screen {
+    Today,
+    EquipmentManager,
+    Warmup,
+    Workout,
+    Stretch,
+    Summary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkoutPhase {
     ActiveSet,
     LongRest,
+    ShortPause,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    LocationPicker,
+    Info { exercise_id: String, block_idx: usize, slot_idx: usize },
+    Swap { block_idx: usize, slot_idx: usize },
+    Lookahead,
+    RirHelp,
 }
 
 #[derive(Debug, Clone)]
-pub struct State {
-    pub phase: Phase,
-    #[allow(dead_code)]
-    pub mode: ExecutionMode,
-    pub exercise_name: &'static str,
-    pub current_set: u8,
-    pub total_sets: u8,
-    pub weight_per_hand_lb: u16,
-    pub max_per_hand_lb: u16,
-    pub step_lb: u16,
+pub struct LoggedRow {
+    pub set_id: String,
+    pub set_number: u16,
+    pub exercise_id: String,
+    pub exercise_name: String,
+    pub display_weight_lb: f32,
+    pub total_weight_lb: f32,
     pub reps: u16,
-    pub target_reps_min: u16,
-    pub target_reps_max: u16,
-    pub rest_seconds: u16,
-    pub show_cap_info: bool,
-    pub last_logged: Option<(u16, u16)>,
+    pub rir: f32,
+    pub is_myo_mini: bool,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            phase: Phase::ActiveSet,
-            mode: ExecutionMode::Sequential,
-            exercise_name: "DB Chest Press",
-            current_set: 2,
-            total_sets: 4,
-            weight_per_hand_lb: 55,
-            max_per_hand_lb: 55,
-            step_lb: 5,
-            reps: 16,
-            target_reps_min: 15,
-            target_reps_max: 17,
-            rest_seconds: 120,
-            show_cap_info: false,
-            last_logged: Some((55, 16)),
+#[derive(Debug, Clone)]
+pub struct ActiveBlock {
+    pub block_id: String,
+    pub execution_mode: ExecutionMode,
+    pub group_label: Option<String>,
+    pub slots: Vec<PrescribedExercise>,
+    pub total_rounds: u8,
+    pub current_round: u8,
+    pub active_slot: usize,
+    pub rest_between_sets_sec: u16,
+    pub logged_sets: Vec<LoggedRow>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveWorkout {
+    pub session_id: String,
+    pub started_at_ms: i64,
+    pub phase: WorkoutPhase,
+    pub warmup_ramp: Vec<WarmupRampSet>,
+    pub warmup_idx: usize,
+    pub blocks: Vec<ActiveBlock>,
+    pub block_idx: usize,
+    pub stretch_ids: Vec<String>,
+    pub stretch_idx: usize,
+    pub stretch_started_at_ms: Option<i64>,
+    // Current live input steppers
+    pub input_weight_lb: f32,
+    pub input_reps: u16,
+    pub input_rir: f32,
+    pub max_display_weight_lb: Option<f32>,
+    pub weight_step_lb: f32,
+    // Wall-clock rest / short-pause timers (doze/sleep proof)
+    pub rest_started_at_ms: i64,
+    pub rest_duration_sec: i32,
+    pub short_pause_burst: u8,
+    pub last_logged_set_id: Option<String>,
+    pub last_logged_block_idx: Option<usize>,
+    // Anti-accidental-double-tap 600ms lock
+    pub cta_lock_until_ms: i64,
+    // Persisted session summary data
+    pub all_session_sets: Vec<WorkoutSet>,
+    pub openset_preview: Option<String>,
+}
+
+pub struct State {
+    pub catalog: ExerciseCatalog,
+    pub store: LocalStore,
+    pub screen: Screen,
+    pub overlay: Overlay,
+    pub locations: Vec<Location>,
+    pub active_location_id: String,
+    pub location_equipment: Vec<LocationEquipment>,
+    pub muscle_targets: Vec<MuscleTarget>,
+    pub history: Vec<WorkoutSet>,
+    pub recovery: RecoverySnapshot,
+    // Today launchpad preferences
+    pub target_duration_min: u16,
+    pub split_override: Option<SplitKind>,
+    pub include_warmup: bool,
+    pub include_stretch: bool,
+    pub plan: PlannedWorkout,
+    // Active workout (when in Warmup / Workout / Stretch / Summary)
+    pub active: Option<ActiveWorkout>,
+    // Equipment manager band-adder scratch value
+    pub new_band_lb: u16,
+    // Clock anchor used when initializing outside a view frame
+    pub now_ms: i64,
+}
+
+fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(1_798_500_000_000)
+}
+
+fn default_db_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ANYSET_DB_PATH") {
+        return Some(PathBuf::from(p));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = PathBuf::from(home).join(".local/share/anyset");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return Some(dir.join("anyset.sqlite"));
         }
     }
+    None
 }
 
 impl State {
-    pub fn dec_weight(&mut self) {
-        self.weight_per_hand_lb = self.weight_per_hand_lb.saturating_sub(self.step_lb).max(5);
-        self.show_cap_info = false;
+    pub fn new_live() -> Self {
+        let now_ms = system_now_ms();
+        let store = default_db_path()
+            .and_then(|p| LocalStore::open(&p, "android-primary").ok())
+            .unwrap_or_else(|| LocalStore::open_in_memory("android-primary").expect("sqlite memory"));
+        Self::from_store(load_catalog(), store, now_ms)
     }
 
-    pub fn inc_weight(&mut self) {
-        if self.weight_per_hand_lb >= self.max_per_hand_lb {
-            self.show_cap_info = !self.show_cap_info;
+    pub fn new_in_memory(now_ms: i64) -> Self {
+        let store = LocalStore::open_in_memory("test-device").expect("sqlite memory");
+        Self::from_store(load_catalog(), store, now_ms)
+    }
+
+    pub fn from_store(catalog: ExerciseCatalog, mut store: LocalStore, now_ms: i64) -> Self {
+        let now_sec = now_ms / 1000;
+        ensure_seeded(&mut store, now_sec);
+
+        let locations = store.list_locations().unwrap_or_default();
+        let active_location_id = locations
+            .iter()
+            .find(|l| l.is_default)
+            .or_else(|| locations.first())
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| HOME_LOC_ID.into());
+
+        let location_equipment = store
+            .list_location_equipment(&active_location_id)
+            .unwrap_or_default();
+        let muscle_targets = store.list_muscle_targets().unwrap_or_default();
+        let history = store
+            .list_sets_since(now_sec - 14 * 86_400)
+            .unwrap_or_default();
+
+        let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
+        let plan = plan_workout(
+            &catalog,
+            &PlanRequest {
+                location_equipment: &location_equipment,
+                history: &history,
+                recovery: &recovery,
+                target_duration_min: 45,
+                split_override: None,
+                include_warmup: true,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+
+        Self {
+            catalog,
+            store,
+            screen: Screen::Today,
+            overlay: Overlay::None,
+            locations,
+            active_location_id,
+            location_equipment,
+            muscle_targets,
+            history,
+            recovery,
+            target_duration_min: 45,
+            split_override: None,
+            include_warmup: true,
+            include_stretch: false,
+            plan,
+            active: None,
+            new_band_lb: 25,
+            now_ms,
+        }
+    }
+
+    pub fn active_location(&self) -> Option<&Location> {
+        self.locations
+            .iter()
+            .find(|l| l.id == self.active_location_id)
+    }
+
+    pub fn available_equipment_count(&self) -> usize {
+        self.location_equipment
+            .iter()
+            .filter(|e| e.available)
+            .count()
+    }
+
+    pub fn recompute_plan(&mut self, now_ms: i64) {
+        self.now_ms = now_ms;
+        let now_sec = now_ms / 1000;
+        self.locations = self.store.list_locations().unwrap_or_default();
+        self.location_equipment = self
+            .store
+            .list_location_equipment(&self.active_location_id)
+            .unwrap_or_default();
+        self.history = self
+            .store
+            .list_sets_since(now_sec - 14 * 86_400)
+            .unwrap_or_default();
+        self.recovery = compute_recovery(&self.catalog, &self.muscle_targets, &self.history, now_sec);
+        self.plan = plan_workout(
+            &self.catalog,
+            &PlanRequest {
+                location_equipment: &self.location_equipment,
+                history: &self.history,
+                recovery: &self.recovery,
+                target_duration_min: self.target_duration_min,
+                split_override: self.split_override,
+                include_warmup: self.include_warmup,
+                include_stretch: self.include_stretch,
+                allow_supersets: true,
+            },
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Today Launchpad & Navigation Actions
+    // -------------------------------------------------------------------------
+
+    pub fn select_location(&mut self, loc_id: &str, now_ms: i64, tx: &mut Tx) {
+        self.active_location_id = loc_id.to_string();
+        self.overlay = Overlay::None;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_split(&mut self, split: SplitKind, now_ms: i64, tx: &mut Tx) {
+        self.split_override = if split == self.plan.recommended_split && self.split_override == Some(split) {
+            None
         } else {
-            self.weight_per_hand_lb = (self.weight_per_hand_lb + self.step_lb).min(self.max_per_hand_lb);
+            Some(split)
+        };
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_duration(&mut self, mins: u16, now_ms: i64, tx: &mut Tx) {
+        self.target_duration_min = mins;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_warmup(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_warmup = !self.include_warmup;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_stretch = !self.include_stretch;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn open_equipment_manager(&mut self, tx: &mut Tx) {
+        self.overlay = Overlay::None;
+        self.screen = Screen::EquipmentManager;
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn close_equipment_manager(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.screen = Screen::Today;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // Equipment Manager Actions (Typed Constraints & Weighted Bands)
+    // -------------------------------------------------------------------------
+
+    pub fn toggle_equipment(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            eq.available = !eq.available;
+            eq.updated_at = now_sec;
+            let _ = self.store.upsert_location_equipment(eq);
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_free_weight_cap(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight {
+                min_lb, max_lb, ..
+            } = &mut eq.constraint
+            {
+                *max_lb = (*max_lb + delta_lb).clamp((*min_lb).max(10.0), 200.0);
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_new_band_lb(&mut self, delta: i16, tx: &mut Tx) {
+        let next = (self.new_band_lb as i16 + delta).clamp(5, 150) as u16;
+        self.new_band_lb = next;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn add_weighted_band(&mut self, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == "resistance_bands")
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                let w = self.new_band_lb as f32;
+                bands.push(BandSpec {
+                    id: format!("band-{}", Uuid::now_v7()),
+                    effective_lb: w,
+                    min_lb: Some((w * 0.7).round()),
+                    max_lb: Some((w * 1.3).round()),
+                    color_tag: None,
+                    count: 1,
+                });
+                bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
+                eq.available = true;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn remove_weighted_band(&mut self, band_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == "resistance_bands")
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                bands.retain(|b| b.id != band_id);
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_band_stacking(&mut self, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == "resistance_bands")
+        {
+            if let EquipmentConstraint::ResistanceBands { allow_stacking, .. } = &mut eq.constraint {
+                *allow_stacking = !*allow_stacking;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // Workout Execution Actions
+    // -------------------------------------------------------------------------
+
+    pub fn start_workout(&mut self, now_ms: i64, tx: &mut Tx) {
+        if self.plan.blocks.is_empty() {
+            return;
+        }
+        let now_sec = now_ms / 1000;
+        let session_id = format!("sess-{}", Uuid::now_v7());
+
+        let session = WorkoutSession {
+            id: session_id.clone(),
+            location_id: self.active_location_id.clone(),
+            started_at: now_sec,
+            ended_at: None,
+            target_duration_min: self.target_duration_min,
+            recommended_split: self.plan.recommended_split,
+            chosen_split: self.plan.chosen_split,
+            include_warmup: self.include_warmup,
+            include_stretch: self.include_stretch,
+            status: "active".into(),
+        };
+        let _ = self.store.upsert_workout_session(&session, now_sec);
+
+        let mut active_blocks = Vec::new();
+        for (idx, pb) in self.plan.blocks.iter().enumerate() {
+            let block_id = format!("blk-{}", Uuid::now_v7());
+            let first = pb.exercises.first().expect("planned block has exercise");
+            let eb = ExerciseBlock {
+                id: block_id.clone(),
+                session_id: session_id.clone(),
+                block_order: idx as u16,
+                execution_mode: pb.execution_mode,
+                group_label: pb.group_label.clone(),
+                group_slot: None,
+                transition_sec: if pb.execution_mode == ExecutionMode::Superset {
+                    Some(15)
+                } else {
+                    None
+                },
+                planned_exercise_id: first.exercise_id.clone(),
+                cap_adaptation: first.cap_adaptation.clone(),
+                tempo_cue: None,
+                burst_target_count: if pb.execution_mode == ExecutionMode::Cluster {
+                    Some(3)
+                } else {
+                    None
+                },
+                block_time_cap_sec: None,
+                rest_between_sets_sec: pb.rest_between_sets_sec,
+                intra_set_rest_sec: if pb.execution_mode == ExecutionMode::Cluster {
+                    Some(15)
+                } else {
+                    None
+                },
+            };
+            let _ = self.store.upsert_exercise_block(&eb, now_sec);
+
+            active_blocks.push(ActiveBlock {
+                block_id,
+                execution_mode: pb.execution_mode,
+                group_label: pb.group_label.clone(),
+                slots: pb.exercises.clone(),
+                total_rounds: pb.sets,
+                current_round: 1,
+                active_slot: 0,
+                rest_between_sets_sec: pb.rest_between_sets_sec,
+                logged_sets: Vec::new(),
+                completed: false,
+            });
+        }
+
+        let has_warmup = self.include_warmup && !self.plan.warmup_ramp.is_empty();
+        let mut active = ActiveWorkout {
+            session_id,
+            started_at_ms: now_ms,
+            phase: WorkoutPhase::ActiveSet,
+            warmup_ramp: self.plan.warmup_ramp.clone(),
+            warmup_idx: 0,
+            blocks: active_blocks,
+            block_idx: 0,
+            stretch_ids: self.plan.stretch_exercise_ids.clone(),
+            stretch_idx: 0,
+            stretch_started_at_ms: None,
+            input_weight_lb: 0.0,
+            input_reps: 10,
+            input_rir: 2.0,
+            max_display_weight_lb: None,
+            weight_step_lb: 5.0,
+            rest_started_at_ms: now_ms,
+            rest_duration_sec: 120,
+            short_pause_burst: 0,
+            last_logged_set_id: None,
+            last_logged_block_idx: None,
+            cta_lock_until_ms: 0,
+            all_session_sets: Vec::new(),
+            openset_preview: None,
+        };
+        Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
+
+        self.active = Some(active);
+        self.overlay = Overlay::None;
+        self.screen = if has_warmup { Screen::Warmup } else { Screen::Workout };
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn sync_inputs_for_current_slot(
+        catalog: &ExerciseCatalog,
+        location_equipment: &[LocationEquipment],
+        active: &mut ActiveWorkout,
+    ) {
+        let Some(blk) = active.blocks.get(active.block_idx) else {
+            return;
+        };
+        let Some(slot) = blk.slots.get(blk.active_slot) else {
+            return;
+        };
+        active.input_weight_lb = slot.display_setting_lb;
+        active.input_reps = ((slot.reps_min + slot.reps_max) / 2).max(1);
+        active.input_rir = slot.target_rir;
+        active.short_pause_burst = 0;
+
+        let (max_lb, step_lb) = catalog
+            .get(&slot.exercise_id)
+            .and_then(|ex| {
+                location_equipment
+                    .iter()
+                    .find(|le| le.available && le.equipment_id == ex.primary_equipment)
+            })
+            .map(|le| {
+                let step = match &le.constraint {
+                    EquipmentConstraint::FreeWeight { increment_lb, .. } => (*increment_lb).max(2.5),
+                    EquipmentConstraint::PlateLoaded { smallest_plate_pair_lb, .. } => {
+                        (*smallest_plate_pair_lb).max(2.5)
+                    }
+                    EquipmentConstraint::SelectorizedStack { increment_lb, add_on_pin_lb, .. } => {
+                        add_on_pin_lb.unwrap_or(*increment_lb).max(2.5)
+                    }
+                    _ => 5.0,
+                };
+                (le.constraint.max_setting_lb(), step)
+            })
+            .unwrap_or((None, 5.0));
+
+        active.max_display_weight_lb = max_lb;
+        active.weight_step_lb = step_lb;
+    }
+
+    pub fn log_warmup_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.warmup_idx + 1 < active.warmup_ramp.len() {
+            active.warmup_idx += 1;
+            tx.haptic(Haptic::Selection);
+        } else {
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            self.screen = Screen::Workout;
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
         }
     }
 
-    pub fn dec_reps(&mut self) {
-        self.reps = self.reps.saturating_sub(1).max(1);
+    pub fn skip_warmup(&mut self, tx: &mut Tx) {
+        self.screen = Screen::Workout;
+        tx.haptic(Haptic::Selection);
     }
 
-    pub fn inc_reps(&mut self) {
-        self.reps = (self.reps + 1).min(50);
+    pub fn dec_weight(&mut self, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_weight_lb = (active.input_weight_lb - active.weight_step_lb).max(0.0);
+        tx.haptic(Haptic::Selection);
     }
 
-    pub fn log_set(&mut self) {
-        self.last_logged = Some((self.weight_per_hand_lb, self.reps));
-        self.show_cap_info = false;
-        self.rest_seconds = 120;
-        self.phase = Phase::LongRest;
-    }
-
-    pub fn skip_rest(&mut self) {
-        self.phase = Phase::ActiveSet;
-        if self.current_set < self.total_sets {
-            self.current_set += 1;
+    pub fn inc_weight(&mut self, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if let Some(max_lb) = active.max_display_weight_lb {
+            if active.input_weight_lb >= max_lb - 0.01 {
+                // Tapping MAX opens Info explaining the equipment cap + band boost
+                if let Some(blk) = active.blocks.get(active.block_idx) {
+                    if let Some(slot) = blk.slots.get(blk.active_slot) {
+                        self.overlay = Overlay::Info {
+                            exercise_id: slot.exercise_id.clone(),
+                            block_idx: active.block_idx,
+                            slot_idx: blk.active_slot,
+                        };
+                    }
+                }
+                tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                return;
+            }
+            active.input_weight_lb = (active.input_weight_lb + active.weight_step_lb).min(max_lb);
+        } else {
+            active.input_weight_lb += active.weight_step_lb;
         }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn dec_reps(&mut self, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_reps = active.input_reps.saturating_sub(1).max(1);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn inc_reps(&mut self, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_reps = (active.input_reps + 1).min(60);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn log_current_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if now_ms < active.cta_lock_until_ms {
+            return;
+        }
+
+        let now_sec = now_ms / 1000;
+        let b_idx = active.block_idx;
+        let Some(blk) = active.blocks.get_mut(b_idx) else {
+            return;
+        };
+        let slot_idx = blk.active_slot;
+        let Some(slot) = blk.slots.get(slot_idx).cloned() else {
+            return;
+        };
+
+        let ex_spec = self.catalog.get(&slot.exercise_id);
+        let ex_name = ex_spec
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| slot.exercise_id.clone());
+
+        let total_load = ex_spec
+            .and_then(|ex| {
+                self.location_equipment
+                    .iter()
+                    .find(|le| le.available && le.equipment_id == ex.primary_equipment)
+                    .map(|le| display_to_total_load(active.input_weight_lb, ex.load_display, &le.constraint))
+            })
+            .unwrap_or(active.input_weight_lb);
+
+        let is_myo_mini = active.phase == WorkoutPhase::ShortPause;
+        let set_id = format!("set-{}", Uuid::now_v7());
+        let set_number = (blk.logged_sets.len() + 1) as u16;
+
+        let ws = WorkoutSet {
+            id: set_id.clone(),
+            block_id: blk.block_id.clone(),
+            exercise_id: slot.exercise_id.clone(),
+            set_index: set_number - 1,
+            set_kind: if is_myo_mini {
+                SetKind::MyoMini
+            } else {
+                SetKind::Working
+            },
+            target_weight_lb: Some(slot.total_load_lb),
+            target_reps_min: Some(slot.reps_min),
+            target_reps_max: Some(slot.reps_max),
+            target_rir: Some(slot.target_rir),
+            actual_weight_lb: Some(total_load),
+            actual_reps: Some(active.input_reps),
+            actual_rir: Some(active.input_rir),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: None,
+            completed_at: Some(now_sec),
+        };
+        let _ = self.store.upsert_workout_set(&ws, now_sec);
+        active.all_session_sets.push(ws);
+
+        blk.logged_sets.push(LoggedRow {
+            set_id: set_id.clone(),
+            set_number,
+            exercise_id: slot.exercise_id.clone(),
+            exercise_name: ex_name,
+            display_weight_lb: active.input_weight_lb,
+            total_weight_lb: total_load,
+            reps: active.input_reps,
+            rir: active.input_rir,
+            is_myo_mini,
+        });
+        active.last_logged_set_id = Some(set_id);
+        active.last_logged_block_idx = Some(b_idx);
+        active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+
+        // Determine next transition:
+        // 1. Cluster / Myo-Rep short pause (Solar Yellow, 15s, up to 3 mini-bursts)
+        if blk.execution_mode == ExecutionMode::Cluster && active.short_pause_burst < 3 {
+            active.short_pause_burst += 1;
+            active.phase = WorkoutPhase::ShortPause;
+            active.rest_started_at_ms = now_ms;
+            active.rest_duration_sec = 15;
+            active.input_reps = 4; // typical myo-rep mini burst
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            return;
+        }
+
+        // 2. Superset with next slot still in this round -> advance directly to A2
+        if blk.execution_mode == ExecutionMode::Superset && blk.active_slot + 1 < blk.slots.len() {
+            blk.active_slot += 1;
+            active.phase = WorkoutPhase::ActiveSet;
+            Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            return;
+        }
+
+        // 3. End of round — either enter Long Rest (Signal Teal) or complete block
+        if blk.current_round < blk.total_rounds {
+            active.phase = WorkoutPhase::LongRest;
+            active.rest_started_at_ms = now_ms;
+            active.rest_duration_sec = blk.rest_between_sets_sec as i32;
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        } else {
+            blk.completed = true;
+            self.advance_to_next_block_or_finish(now_ms, tx);
+        }
+    }
+
+    /// Manually enter Solar Yellow short pause (myo-rep / rest-pause mode) or resume from it.
+    pub fn end_short_pause_set_here(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.short_pause_burst = 0;
+        let Some(blk) = active.blocks.get_mut(active.block_idx) else {
+            return;
+        };
+        if blk.current_round < blk.total_rounds {
+            active.phase = WorkoutPhase::LongRest;
+            active.rest_started_at_ms = now_ms;
+            active.rest_duration_sec = blk.rest_between_sets_sec as i32;
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            tx.haptic(Haptic::Selection);
+        } else {
+            blk.completed = true;
+            self.advance_to_next_block_or_finish(now_ms, tx);
+        }
+    }
+
+    pub fn go_now_from_short_pause(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.log_current_set(now_ms, tx);
+    }
+
+    pub fn adjust_rest_sec(&mut self, delta: i32, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.rest_duration_sec = (active.rest_duration_sec + delta).max(15);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_last_logged_rir(&mut self, new_rir: f32, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_rir = new_rir;
+        let Some(set_id) = active.last_logged_set_id.clone() else {
+            return;
+        };
+        let now_sec = now_ms / 1000;
+        if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
+            ws.actual_rir = Some(new_rir);
+            let _ = self.store.upsert_workout_set(ws, now_sec);
+        }
+        if let Some(b_idx) = active.last_logged_block_idx {
+            if let Some(blk) = active.blocks.get_mut(b_idx) {
+                if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
+                    row.rir = new_rir;
+                }
+            }
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn skip_rest(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if let Some(blk) = active.blocks.get_mut(active.block_idx) {
+            if blk.current_round < blk.total_rounds {
+                blk.current_round += 1;
+            }
+            blk.active_slot = 0;
+        }
+        active.phase = WorkoutPhase::ActiveSet;
+        active.short_pause_burst = 0;
+        active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+        Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// "Complete [exercise / superset] early (N of M logged)" from the Lookahead sheet.
+    pub fn complete_current_block_early(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.overlay = Overlay::None;
+        if let Some(active) = &mut self.active {
+            if let Some(blk) = active.blocks.get_mut(active.block_idx) {
+                blk.completed = true;
+            }
+        }
+        self.advance_to_next_block_or_finish(now_ms, tx);
+    }
+
+    fn advance_to_next_block_or_finish(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let next_idx = ((active.block_idx + 1)..active.blocks.len())
+            .find(|&i| !active.blocks[i].completed);
+
+        if let Some(idx) = next_idx {
+            active.block_idx = idx;
+            active.phase = WorkoutPhase::ActiveSet;
+            active.short_pause_burst = 0;
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            return;
+        }
+
+        // All workout blocks done — either enter optional Stretch or complete Session Summary
+        if self.include_stretch && !active.stretch_ids.is_empty() {
+            active.stretch_idx = 0;
+            active.stretch_started_at_ms = Some(now_ms);
+            self.screen = Screen::Stretch;
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        } else {
+            self.finalize_workout(now_ms, tx);
+        }
+    }
+
+    pub fn next_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        let finished = if let Some(active) = &mut self.active {
+            if active.stretch_idx + 1 < active.stretch_ids.len() {
+                active.stretch_idx += 1;
+                active.stretch_started_at_ms = Some(now_ms);
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if finished {
+            self.finalize_workout(now_ms, tx);
+        } else {
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn finalize_workout(&mut self, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(active) = &mut self.active {
+            let session = WorkoutSession {
+                id: active.session_id.clone(),
+                location_id: self.active_location_id.clone(),
+                started_at: active.started_at_ms / 1000,
+                ended_at: Some(now_sec),
+                target_duration_min: self.target_duration_min,
+                recommended_split: self.plan.recommended_split,
+                chosen_split: self.plan.chosen_split,
+                include_warmup: self.include_warmup,
+                include_stretch: self.include_stretch,
+                status: "completed".into(),
+            };
+            let _ = self.store.upsert_workout_session(&session, now_sec);
+
+            // Build lossless OpenSet v1 export preview
+            let domain_blocks = self
+                .store
+                .list_exercise_blocks(&active.session_id)
+                .unwrap_or_default();
+            let doc = export_workout(
+                &active.session_id,
+                split_label(self.plan.chosen_split),
+                Some(&self.active_location_id),
+                &domain_blocks,
+                &active.all_session_sets,
+            );
+            active.openset_preview = serde_json::to_string_pretty(&doc).ok();
+        }
+        self.overlay = Overlay::None;
+        self.screen = Screen::Summary;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn finish_summary_to_today(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.active = None;
+        self.overlay = Overlay::None;
+        self.screen = Screen::Today;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mid-Block & Upcoming Exercise Swapping (Per-Set Attribution Preserved)
+    // -------------------------------------------------------------------------
+
+    pub fn swap_candidates(&self, block_idx: usize, slot_idx: usize) -> Vec<SwapCandidate> {
+        let ex_id = if let Some(active) = &self.active {
+            active
+                .blocks
+                .get(block_idx)
+                .and_then(|b| b.slots.get(slot_idx))
+                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()))
+        } else {
+            self.plan
+                .blocks
+                .get(block_idx)
+                .and_then(|b| b.exercises.get(slot_idx))
+                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()))
+        };
+
+        let Some((id, is_capped)) = ex_id else {
+            return Vec::new();
+        };
+        let Some(spec) = self.catalog.get(id) else {
+            return Vec::new();
+        };
+
+        let mut cands = rank_similar_swaps(
+            &self.catalog,
+            spec,
+            is_capped,
+            &self.location_equipment,
+            &self.history,
+            6,
+        );
+
+        // If the pattern only had 1 available exercise at this location, include same-primary-muscle backups
+        if cands.is_empty() {
+            let primary: Vec<MuscleGroup> = spec.primary_muscles().collect();
+            for alt in self.catalog.all() {
+                if alt.id == spec.id || alt.category != spec.category {
+                    continue;
+                }
+                if !anyset_engine::exercise_available(alt, &self.location_equipment) {
+                    continue;
+                }
+                if alt.primary_muscles().any(|m| primary.contains(&m)) {
+                    let presc = prescribe_exercise(
+                        &self.catalog,
+                        alt,
+                        &self.location_equipment,
+                        if alt.is_compound { 135.0 } else { 55.0 },
+                        2.0,
+                    );
+                    cands.push(SwapCandidate {
+                        exercise_id: alt.id.clone(),
+                        name: alt.name.clone(),
+                        avoids_cap: is_capped && presc.cap_adaptation.is_none(),
+                        prescribed: presc,
+                        primary_overlap: 1.0,
+                    });
+                    if cands.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        cands
+    }
+
+    pub fn apply_swap(&mut self, block_idx: usize, slot_idx: usize, new_exercise_id: &str, tx: &mut Tx) {
+        let Some(spec) = self.catalog.get(new_exercise_id) else {
+            return;
+        };
+        let default_e1rm = if spec.is_compound { 135.0 } else { 55.0 };
+        let e1rm = anyset_engine::best_exercise_e1rm_lb(new_exercise_id, &self.history)
+            .unwrap_or(default_e1rm);
+        let prescribed = prescribe_exercise(
+            &self.catalog,
+            spec,
+            &self.location_equipment,
+            e1rm,
+            2.0,
+        );
+
+        if let Some(active) = &mut self.active {
+            if let Some(blk) = active.blocks.get_mut(block_idx) {
+                if let Some(slot) = blk.slots.get_mut(slot_idx) {
+                    *slot = prescribed;
+                }
+            }
+            if active.block_idx == block_idx {
+                Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+            }
+        } else if let Some(pb) = self.plan.blocks.get_mut(block_idx) {
+            if let Some(slot) = pb.exercises.get_mut(slot_idx) {
+                *slot = prescribed;
+            }
+        }
+
+        self.overlay = Overlay::None;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    /// Returns the most recent completed sets for `exercise_id` from history (shown in Info sheet).
+    pub fn last_session_sets(&self, exercise_id: &str) -> Vec<&WorkoutSet> {
+        self.history
+            .iter()
+            .filter(|s| s.exercise_id == exercise_id && s.completed_at.is_some())
+            .rev()
+            .take(4)
+            .collect()
+    }
+}
+
+pub fn split_label(split: SplitKind) -> &'static str {
+    match split {
+        SplitKind::Lower => "Lower Body",
+        SplitKind::Upper => "Upper Body",
+        SplitKind::FullBody => "Full Body",
+        SplitKind::Push => "Push",
+        SplitKind::Pull => "Pull",
+        SplitKind::ArmsDelts => "Arms & Delts",
+        SplitKind::ChestBack => "Chest & Back",
+        SplitKind::HyroxConditioning => "Hyrox",
+    }
+}
+
+pub fn equipment_label(id: &str) -> &'static str {
+    match id {
+        "dumbbell_pair" => "Dumbbells",
+        "olympic_barbell" => "Barbell & Plates",
+        "adjustable_bench" => "Adjustable Bench",
+        "power_rack" => "Power Rack",
+        "pullup_bar" => "Pull-Up Bar",
+        "resistance_bands" => "Weighted Bands",
+        "cable_stack" => "Cable Stack",
+        "lat_pulldown" => "Lat Pulldown",
+        "sled_turf" => "Hyrox Sled Turf",
+        "ski_erg" => "SkiErg",
+        "rower" => "RowErg",
+        "wall_ball" => "Wall Balls",
+        _ => "Equipment",
+    }
+}
+
+pub fn load_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
+    match spec.map(|s| s.load_display) {
+        Some(LoadDisplayMode::PerHandPair) => "LB EACH HAND",
+        Some(LoadDisplayMode::SingleImplement) => "LB IMPLEMENT",
+        Some(LoadDisplayMode::StackSetting) => "LB STACK PIN",
+        Some(LoadDisplayMode::BandResistance) => "LB BAND",
+        Some(LoadDisplayMode::BodyweightPlus) => "LB ADDED",
+        _ => "LB TOTAL",
+    }
+}
+
+pub fn short_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
+    match spec.map(|s| s.load_display) {
+        Some(LoadDisplayMode::PerHandPair) => "lb each",
+        Some(LoadDisplayMode::StackSetting) => "lb pin",
+        Some(LoadDisplayMode::BandResistance) => "lb band",
+        Some(LoadDisplayMode::BodyweightPlus) => "lb +BW",
+        _ => "lb",
+    }
+}
+
+pub fn format_lb(v: f32) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{v:.1}")
     }
 }
 
 pub fn start() {
     rune::run(AppSpec::<State> {
-        scenes: &[("rest", |s| s.phase = Phase::LongRest)],
-        ..AppSpec::new("Anyset", (412.0, 915.0), State::default, view::view)
+        scenes: &[
+            ("today", |_| {}),
+            ("equipment", |s| s.screen = Screen::EquipmentManager),
+            ("workout", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+            }),
+        ],
+        ..AppSpec::new("Anyset", (412.0, 915.0), State::new_live, view::view)
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use rune::{Env, Runtime};
 
+    fn tap(rt: &mut Runtime<State>, key: &str, t_sec: f64) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected key `{key}` in view"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(t_sec);
+    }
+
     #[test]
-    fn field_instrument_cap_and_log_flow_works_headlessly() {
+    fn full_field_instrument_workout_swap_cap_and_early_complete_flow() {
+        let base_ms: i64 = 1_798_500_000_000;
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view::view, (412.0, 915.0), env);
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
-        // Tapping MAX at the 55 lb Home Gym cap opens the cap explanation instead of exceeding 55.
-        let (mx, my) = rt.find("weight_inc").expect("weight_inc keycap present");
-        rt.pointer_down(mx, my);
-        rt.pointer_up(mx, my);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.weight_per_hand_lb, 55);
-        assert!(rt.state.show_cap_info);
+        // Today opens with a recommended split (not Push, since chest was trained recently)
+        assert_eq!(rt.state.screen, Screen::Today);
+        let rec = rt.state.plan.recommended_split;
+        assert_ne!(rec, SplitKind::Push);
 
-        // Tapping LOG SET transitions into Signal Teal Long Rest.
-        let (lx, ly) = rt.find("log_set").expect("log_set CTA present");
-        rt.pointer_down(lx, ly);
-        rt.pointer_up(lx, ly);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.phase, Phase::LongRest);
+        // 1-tap override to Push (Recommend, Never Force!)
+        tap(&mut rt, "split_push", 0.1);
+        assert_eq!(rt.state.plan.chosen_split, SplitKind::Push);
 
-        // Tapping SKIP REST advances to Set 3 of 4.
-        let (sx, sy) = rt.find("skip_rest").expect("skip_rest CTA present");
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.phase, Phase::ActiveSet);
-        assert_eq!(rt.state.current_set, 3);
+        // Start workout -> enters Warm-up ramp for opening chest press
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Skip warm-up straight into Active Set
+        tap(&mut rt, "skip_warmup_btn", 0.3);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+
+        // Opening lift is capped at Home Gym 55 lb each; tapping MAX opens Info sheet
+        let first_ex = rt.state.active.as_ref().unwrap().blocks[0].slots[0]
+            .exercise_id
+            .clone();
+        if rt.state.active.as_ref().unwrap().input_weight_lb >= 54.9 {
+            tap(&mut rt, "weight_inc", 0.4);
+            assert!(matches!(rt.state.overlay, Overlay::Info { .. }));
+            tap(&mut rt, "overlay_close_btn", 0.5);
+            assert_eq!(rt.state.overlay, Overlay::None);
+        }
+
+        // Advance wall clock past 600ms lock and log Set 1 -> transitions to Signal Teal Long Rest
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 2_000) as u64));
+        rt.frame(0.6);
+        tap(&mut rt, "log_set_btn", 0.7);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert_eq!(rt.state.active.as_ref().unwrap().all_session_sets.len(), 1);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().all_session_sets[0].exercise_id,
+            first_ex
+        );
+
+        // Adjust RIR during Long Rest and skip rest -> Set 2
+        tap(&mut rt, "rir_set_1", 0.8);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().all_session_sets[0].actual_rir,
+            Some(1.0)
+        );
+        tap(&mut rt, "skip_rest_btn", 0.9);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 2);
+
+        // Mid-block Swap on Set 2 -> Set 2 logs under swapped exercise while Set 1 stays on original!
+        tap(&mut rt, "swap_btn", 1.0);
+        assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
+        if rt.find("swap_pick_0").is_some() {
+            tap(&mut rt, "swap_pick_0", 1.1);
+            let swapped_ex = rt.state.active.as_ref().unwrap().blocks[0].slots[0]
+                .exercise_id
+                .clone();
+            assert_ne!(swapped_ex, first_ex);
+
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 5_000) as u64));
+            rt.frame(1.2);
+            tap(&mut rt, "log_set_btn", 1.3);
+            let sets = &rt.state.active.as_ref().unwrap().all_session_sets;
+            assert_eq!(sets.len(), 2);
+            assert_eq!(sets[0].exercise_id, first_ex);
+            assert_eq!(sets[1].exercise_id, swapped_ex);
+        }
+
+        // Open mid-screen Lookahead dock and tap "Complete early"
+        tap(&mut rt, "up_next_dock", 1.4);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        tap(&mut rt, "complete_early_btn", 1.5);
+        assert!(rt.state.active.as_ref().unwrap().blocks[0].completed);
+
+        // Finish session -> Summary has OpenSet export + SQLite outbox entries
+        tap(&mut rt, "end_session_btn", 1.6);
+        assert_eq!(rt.state.screen, Screen::Summary);
+        assert!(rt.state.active.as_ref().unwrap().openset_preview.is_some());
+        assert!(!rt.state.store.pending_outbox(100).unwrap().is_empty());
+
+        // Done returns cleanly to Today
+        tap(&mut rt, "summary_done_btn", 1.7);
+        assert_eq!(rt.state.screen, Screen::Today);
+    }
+
+    #[test]
+    fn equipment_manager_updates_dumbbell_cap_and_weighted_bands_in_sqlite() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "equipment_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+
+        // Lower Home Gym dumbbell cap from 55 -> 50 lb each
+        tap(&mut rt, "cap_dec_dumbbell_pair", 0.2);
+        let db_eq = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .unwrap();
+        assert_eq!(db_eq.constraint.max_setting_lb(), Some(50.0));
+
+        // Add a new 25 lb weighted resistance band (no color required)
+        tap(&mut rt, "band_add_btn", 0.3);
+        let band_eq = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "resistance_bands")
+            .unwrap();
+        if let EquipmentConstraint::ResistanceBands { bands, .. } = band_eq.constraint {
+            assert_eq!(bands.len(), 4);
+            assert!(bands.iter().any(|b| (b.effective_lb - 25.0).abs() < 0.1));
+        } else {
+            panic!("expected ResistanceBands constraint");
+        }
+
+        // Back to Today
+        tap(&mut rt, "eq_back_btn", 0.4);
+        assert_eq!(rt.state.screen, Screen::Today);
+    }
+
+    #[test]
+    fn stretch_and_short_pause_myo_rep_flows_work_headlessly() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Enable post-workout stretch & disable warm-up
+        tap(&mut rt, "toggle_warmup", 0.1);
+        tap(&mut rt, "toggle_stretch", 0.2);
+        assert!(!rt.state.include_warmup);
+        assert!(rt.state.include_stretch);
+
+        tap(&mut rt, "start_workout_btn", 0.3);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Put block 0 into Cluster/Myo-Rep mode to exercise Solar Yellow Short Pause band + pips
+        rt.state.active.as_mut().unwrap().blocks[0].execution_mode = ExecutionMode::Cluster;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 2_000) as u64));
+        rt.frame(0.4);
+
+        tap(&mut rt, "log_set_btn", 0.5);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
+        assert_eq!(rt.state.active.as_ref().unwrap().short_pause_burst, 1);
+
+        // "End the set here" moves cleanly from Short Pause -> Long Rest
+        tap(&mut rt, "end_short_pause_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+
+        // Complete all remaining blocks early -> lands in Stretch screen
+        for step in 0..10 {
+            if rt.state.screen != Screen::Workout {
+                break;
+            }
+            tap(&mut rt, "up_next_dock", 0.7 + (step as f64) * 0.2);
+            tap(&mut rt, "complete_early_btn", 0.8 + (step as f64) * 0.2);
+        }
+        assert_eq!(rt.state.screen, Screen::Stretch);
+
+        // Advance through stretches -> Summary
+        for step in 0..6 {
+            if rt.state.screen == Screen::Summary {
+                break;
+            }
+            tap(&mut rt, "next_stretch_btn", 3.0 + (step as f64) * 0.1);
+        }
+        assert_eq!(rt.state.screen, Screen::Summary);
     }
 }

@@ -6,8 +6,14 @@ version = 4
 name = "anyset-app"
 version = "0.1.0"
 dependencies = [
+ "anyset-catalog",
  "anyset-domain",
+ "anyset-engine",
+ "anyset-openset",
+ "anyset-storage",
  "rune",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

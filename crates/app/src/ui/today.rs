@@ -1,0 +1,321 @@
+//! Today Launchpad — "Recommend, Never Force" (DESIGN.md §6.D).
+
+use anyset_domain::{ExecutionMode, MuscleGroup, SplitKind};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
+
+use crate::app::{Overlay, State, format_lb, short_unit_label, split_label};
+use crate::theme::{
+    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SUPERSET_VIOLET,
+    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, recovery_gauge, sans,
+};
+
+const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
+    (SplitKind::Lower, "split_lower", "Lower"),
+    (SplitKind::Upper, "split_upper", "Upper"),
+    (SplitKind::FullBody, "split_full", "Full Body"),
+    (SplitKind::Push, "split_push", "Push"),
+    (SplitKind::Pull, "split_pull", "Pull"),
+    (SplitKind::HyroxConditioning, "split_hyrox", "Hyrox"),
+];
+
+const DURATIONS: [u16; 5] = [20, 30, 45, 60, 75];
+
+pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
+    let now_ms = cx.unix_ms();
+    let loc_name = s
+        .active_location()
+        .map(|l| l.name.as_str())
+        .unwrap_or("Home Gym");
+    let eq_count = s.available_equipment_count();
+
+    let top_bar = row()
+        .w_full()
+        .h(48.0)
+        .justify_between()
+        .items_center()
+        .pb(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            header_keycap("location_btn", format!("{loc_name} ▾")).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::LocationPicker;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
+        )
+        .child(
+            header_keycap("equipment_btn", format!("Equipment ({eq_count})")).on_press(
+                |st: &mut State, tx: &mut Tx| st.open_equipment_manager(tx),
+            ),
+        );
+
+    let is_overridden = s.plan.chosen_split != s.plan.recommended_split;
+    let rec_tag = if is_overridden {
+        format!(
+            "OVERRIDE · RECOMMENDED: {}",
+            split_label(s.plan.recommended_split).to_uppercase()
+        )
+    } else {
+        "RECOMMENDED FOR TODAY".to_string()
+    };
+
+    let hero_header = col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(rec_tag)
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(if is_overridden {
+                    SAFETY_ORANGE
+                } else {
+                    TEXT_SECONDARY
+                })),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(split_label(s.plan.chosen_split).to_uppercase())
+                        .font(sans(24.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(format!("~{} min", s.plan.estimated_duration_min))
+                        .font(mono(15.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        );
+
+    // Compact 4-row muscle recovery gauges
+    let gauge_muscles = [
+        ("Chest", MuscleGroup::Chest),
+        ("Back / Lats", MuscleGroup::Lats),
+        ("Quads", MuscleGroup::Quads),
+        ("Hamstrings", MuscleGroup::Hamstrings),
+    ];
+    let mut gauges = col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(Color::srgb(BG_SLAB))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP));
+    for (label, m) in gauge_muscles {
+        let ready = s
+            .recovery
+            .muscles
+            .get(&m)
+            .map(|ms| ms.readiness)
+            .unwrap_or(1.0);
+        gauges = gauges.child(recovery_gauge(label, ready));
+    }
+
+    // Planned exercises list (tappable to open Swap directly from Today)
+    let mut plan_rows = col()
+        .w_full()
+        .gap(6.0);
+
+    for (b_idx, block) in s.plan.blocks.iter().enumerate() {
+        let is_ss = block.execution_mode == ExecutionMode::Superset;
+        let mut card = col()
+            .key(format!("plan_block_{b_idx}"))
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(Color::srgb(BG_SLAB))
+            .border_sides(
+                [1.0, 1.0, 1.0, if is_ss { 3.0 } else { 1.0 }],
+                Color::srgb(if is_ss { SUPERSET_VIOLET } else { KEYCAP_LIP }),
+            );
+
+        for (s_idx, ex) in block.exercises.iter().enumerate() {
+            let spec = s.catalog.get(&ex.exercise_id);
+            let name = spec.map(|e| e.name.as_str()).unwrap_or(&ex.exercise_id);
+            let unit = short_unit_label(spec);
+            let prefix = if let Some(lbl) = &block.group_label {
+                format!("{lbl}{}  ", s_idx + 1)
+            } else {
+                String::new()
+            };
+            let target = if ex.display_setting_lb > 0.0 {
+                format!(
+                    "{}×{}-{} @ {} {unit}",
+                    block.sets,
+                    ex.reps_min,
+                    ex.reps_max,
+                    format_lb(ex.display_setting_lb)
+                )
+            } else {
+                format!("{}×{}-{} reps", block.sets, ex.reps_min, ex.reps_max)
+            };
+            let cap_note = ex.cap_adaptation.as_ref().map(|c| {
+                format!(
+                    "Capped at {} — {}-{} reps",
+                    format_lb(c.capped_setting_lb),
+                    c.adapted_reps.0,
+                    c.adapted_reps.1
+                )
+            });
+
+            let row_el = row()
+                .key(format!("plan_ex_{b_idx}_{s_idx}"))
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!("{prefix}{name}"))
+                                .font(sans(15.0, 600.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        )
+                        .child(
+                            text(cap_note.unwrap_or(target))
+                                .font(mono(12.0, 500.0))
+                                .color(Color::srgb(if ex.cap_adaptation.is_some() {
+                                    SAFETY_ORANGE
+                                } else {
+                                    TEXT_SECONDARY
+                                })),
+                        ),
+                )
+                .child(
+                    keycap(format!("today_swap_{b_idx}_{s_idx}"), "Swap", false, 36.0).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::Swap {
+                                block_idx: b_idx,
+                                slot_idx: s_idx,
+                            };
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        },
+                    ),
+                );
+            card = card.child(row_el);
+        }
+        plan_rows = plan_rows.child(card);
+    }
+
+    // Warm-up & Stretch toggles (budgeted inside total duration)
+    let toggles = row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            keycap(
+                "toggle_warmup",
+                if s.include_warmup { "Warm-up ON" } else { "Warm-up OFF" },
+                s.include_warmup,
+                44.0,
+            )
+            .grow(1.0)
+            .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_warmup(now_ms, tx)),
+        )
+        .child(
+            keycap(
+                "toggle_stretch",
+                if s.include_stretch { "Stretch ON" } else { "Stretch OFF" },
+                s.include_stretch,
+                44.0,
+            )
+            .grow(1.0)
+            .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_stretch(now_ms, tx)),
+        );
+
+    // 3x2 Split Override keycap grid
+    let mut split_row_1 = row().w_full().gap(6.0);
+    let mut split_row_2 = row().w_full().gap(6.0);
+    for (idx, &(kind, key, label)) in SPLIT_GRID.iter().enumerate() {
+        let active = s.plan.chosen_split == kind;
+        let btn = keycap(key, label, active, 44.0)
+            .grow(1.0)
+            .on_press(move |st: &mut State, tx: &mut Tx| st.set_split(kind, now_ms, tx));
+        if idx < 3 {
+            split_row_1 = split_row_1.child(btn);
+        } else {
+            split_row_2 = split_row_2.child(btn);
+        }
+    }
+
+    // Duration selector row
+    let mut dur_row = row().w_full().gap(6.0);
+    for mins in DURATIONS {
+        let active = s.target_duration_min == mins;
+        dur_row = dur_row.child(
+            keycap(format!("dur_{mins}"), format!("{mins}m"), active, 42.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.set_duration(mins, now_ms, tx)),
+        );
+    }
+
+    // Scrollable middle region
+    let scroll_body = col()
+        .key("today_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(hero_header)
+        .child(gauges)
+        .child(
+            text("TODAY'S PLAN")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(plan_rows)
+        .child(toggles)
+        .child(
+            text("OVERRIDE SPLIT")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(split_row_1)
+        .child(split_row_2)
+        .child(
+            text("TIME BUDGET")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(dur_row)
+        .child(
+            text("Exercise data by RepDB (repdb.co)")
+                .font(mono(11.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        );
+
+    let cta_label = if s.plan.blocks.is_empty() {
+        "ADD EQUIPMENT TO START".to_string()
+    } else {
+        format!(
+            "START {}  —  ~{} MIN",
+            split_label(s.plan.chosen_split).to_uppercase(),
+            s.plan.estimated_duration_min
+        )
+    };
+    let start_btn = primary_cta("start_workout_btn", cta_label, s.plan.blocks.is_empty())
+        .on_press(move |st: &mut State, tx: &mut Tx| st.start_workout(now_ms, tx));
+
+    col()
+        .key("today_screen")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(top_bar)
+        .child(scroll_body)
+        .child(
+            el().w_full()
+                .pt(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .fill(Color::srgb(BG_RECESS))
+                .child(start_btn),
+        )
+}
