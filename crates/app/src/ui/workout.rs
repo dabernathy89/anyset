@@ -147,16 +147,19 @@ fn up_next_dock(s: &State, active: &ActiveWorkout) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(primary_line)
                         .font(sans(14.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
                 )
                 .child(
                     text(secondary_line)
                         .font(sans(12.0, 400.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
                 ),
         )
         .child(
@@ -351,7 +354,9 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
             text(ex_name)
                 .font(sans(22.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY))
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
         )
         .child(
             row()
@@ -1039,6 +1044,11 @@ pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
                     .font(mono(11.0, 500.0))
                     .color(Color::srgb(TEXT_MUTED)),
                 ),
+        )
+        .child(
+            keycap("share_openset_btn", "SHARE OPENSET v1 JSON", false, 52.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| st.share_openset_json("share_openset_btn", tx)),
         )
         .child(
             primary_cta("summary_done_btn", "DONE — BACK TO TODAY", false)

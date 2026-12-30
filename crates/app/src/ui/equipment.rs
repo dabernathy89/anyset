@@ -1,13 +1,13 @@
-//! Per-Location Equipment Manager — typed load caps (per-hand dumbbells, barbell plates,
-//! 2:1 cable stacks) and weighted, stackable resistance bands (weights explicit, color optional).
+//! Per-Location Equipment & Gyms Manager — unlimited custom locations,
+//! add/remove equipment, typed load caps, and independent weighted-band settings.
 
 use anyset_domain::EquipmentConstraint;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
-use crate::app::{State, equipment_label, format_lb};
+use crate::app::{Overlay, State, equipment_label, format_lb};
 use crate::theme::{
-    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, STATE_READY,
-    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, keycap, mono, sans,
+    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, STATE_FATIGUED,
+    STATE_READY, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, sans,
 };
 
 pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
@@ -22,6 +22,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         .h(48.0)
         .justify_between()
         .items_center()
+        .gap(6.0)
         .pb(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
         .child(
@@ -30,24 +31,50 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
             }),
         )
         .child(
-            text(format!("{loc_name} Equipment"))
-                .font(sans(17.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            header_keycap("eq_manage_locs_btn", format!("{loc_name} ▾")).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::LocationPicker;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
+        )
+        .child(
+            header_keycap("eq_add_gear_btn", "+ Gear").on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::AddEquipment;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
         );
 
-    // Location switcher strip
-    let mut loc_tabs = row().w_full().gap(6.0);
+    // Horizontally scrollable location bar (scales cleanly to unlimited locations + "+ New")
+    let mut loc_strip = row()
+        .key("eq_loc_strip")
+        .w_full()
+        .h(44.0)
+        .gap(6.0)
+        .items_center()
+        .scroll_x();
+
     for loc in &s.locations {
         let id = loc.id.clone();
         let active = loc.id == s.active_location_id;
-        loc_tabs = loc_tabs.child(
-            keycap(format!("eq_loc_{}", loc.id), loc.name.clone(), active, 42.0)
-                .grow(1.0)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
+        loc_strip = loc_strip.child(
+            keycap(format!("eq_loc_{}", loc.id), loc.name.clone(), active, 40.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
                     st.select_location(&id, now_ms, tx);
-                }),
+                },
+            ),
         );
     }
+    loc_strip = loc_strip.child(
+        keycap("eq_new_loc_btn", "+ New Gym", false, 40.0).on_press(
+            |st: &mut State, tx: &mut Tx| {
+                st.overlay = Overlay::NewLocation;
+                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+            },
+        ),
+    );
 
     let mut list = col()
         .key("eq_scroll")
@@ -57,11 +84,50 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         .gap(10.0)
         .scroll(ScrollSpec::default());
 
+    if s.location_equipment.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .px(14.0)
+                .py(18.0)
+                .gap(10.0)
+                .radius(8.0)
+                .fill(Color::srgb(BG_SLAB))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .child(
+                    text(format!("No equipment added to {loc_name} yet."))
+                        .font(sans(16.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text("Add dumbbells, barbells, cable stacks, weighted bands, or Hyrox stations — Anyset will adapt every workout to what is here.")
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    primary_cta("eq_empty_add_btn", "+ ADD EQUIPMENT", false).on_press(
+                        |st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::AddEquipment;
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        },
+                    ),
+                ),
+        );
+    }
+
     for eq in &s.location_equipment {
         let eq_id = eq.equipment_id.clone();
+        let eq_id_rm = eq_id.clone();
         let eq_id_dec = eq_id.clone();
         let eq_id_inc = eq_id.clone();
+        let eq_id_aux = eq_id.clone();
         let title = equipment_label(&eq.equipment_id);
+
+        let subtitle = eq.notes.clone().unwrap_or_else(|| {
+            eq.constraint.load_model_tag().replace('_', " ")
+        });
 
         let mut card = col()
             .key(format!("eq_card_{}", eq.equipment_id))
@@ -76,33 +142,61 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 row()
                     .w_full()
                     .justify_between()
-                    .items_center()
+                    .items_start()
+                    .gap(8.0)
                     .child(
+                        // grow(1.0) + min_w(0.0) + wrap() guarantees zero horizontal clipping
                         col()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .gap(2.0)
                             .child(
                                 text(title)
                                     .font(sans(16.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY)),
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
                             )
                             .child(
-                                text(eq.notes.clone().unwrap_or_else(|| {
-                                    eq.constraint.load_model_tag().replace('_', " ")
-                                }))
-                                .font(sans(12.0, 400.0))
-                                .color(Color::srgb(TEXT_SECONDARY)),
+                                text(subtitle)
+                                    .font(sans(12.0, 400.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .wrap(),
                             ),
                     )
                     .child(
-                        keycap(
-                            format!("eq_toggle_{}", eq.equipment_id),
-                            if eq.available { "ACTIVE" } else { "OFF" },
-                            eq.available,
-                            38.0,
-                        )
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.toggle_equipment(&eq_id, now_ms, tx);
-                        }),
+                        row()
+                            .gap(6.0)
+                            .child(
+                                keycap(
+                                    format!("eq_toggle_{}", eq.equipment_id),
+                                    if eq.available { "On" } else { "Off" },
+                                    eq.available,
+                                    36.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.toggle_equipment(&eq_id, now_ms, tx);
+                                }),
+                            )
+                            .child(
+                                el().key(format!("eq_remove_{}", eq.equipment_id))
+                                    .role("button")
+                                    .label(format!("Remove {title}"))
+                                    .focusable(true)
+                                    .h(36.0)
+                                    .px(10.0)
+                                    .radius(6.0)
+                                    .fill(Color::srgb(BG_RECESS))
+                                    .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
+                                    .center()
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.remove_equipment_from_location(&eq_id_rm, now_ms, tx);
+                                    })
+                                    .child(
+                                        text("×")
+                                            .font(mono(16.0, 700.0))
+                                            .color(Color::srgb(STATE_FATIGUED)),
+                                    ),
+                            ),
                     ),
             );
 
@@ -117,25 +211,31 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
             } => {
                 let cap_summary = if *per_hand {
                     format!(
-                        "{}–{} lb each ({} lb total pair) · {} lb step",
+                        "{}–{} lb each ({} lb pair) · {} lb step",
                         format_lb(*min_lb),
                         format_lb(*max_lb),
                         format_lb(*max_lb * 2.0),
                         format_lb(*increment_lb)
                     )
                 } else {
-                    format!("{}–{} lb max", format_lb(*min_lb), format_lb(*max_lb))
+                    format!(
+                        "{}–{} lb · {} lb step",
+                        format_lb(*min_lb),
+                        format_lb(*max_lb),
+                        format_lb(*increment_lb)
+                    )
                 };
                 card = card
                     .child(
                         text(cap_summary)
                             .font(mono(12.0, 700.0))
-                            .color(Color::srgb(SAFETY_ORANGE)),
+                            .color(Color::srgb(SAFETY_ORANGE))
+                            .wrap(),
                     )
                     .child(
                         row()
                             .w_full()
-                            .gap(8.0)
+                            .gap(6.0)
                             .items_center()
                             .child(
                                 keycap(format!("cap_dec_{}", eq.equipment_id), "−5 lb", false, 44.0)
@@ -145,8 +245,10 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     }),
                             )
                             .child(
-                                el().grow(1.2)
+                                el().grow(1.3)
+                                    .min_w(0.0)
                                     .h(44.0)
+                                    .px(6.0)
                                     .radius(6.0)
                                     .fill(Color::srgb(BG_RECESS))
                                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
@@ -157,7 +259,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                             format_lb(*max_lb),
                                             if *per_hand { " ea" } else { "" }
                                         ))
-                                        .font(mono(14.0, 700.0))
+                                        .font(mono(13.0, 700.0))
                                         .color(Color::srgb(TEXT_PRIMARY)),
                                     ),
                             )
@@ -177,21 +279,55 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 add_on_pin_lb,
                 pulley_ratio,
             } => {
-                let ratio_str = match pulley_ratio {
-                    anyset_domain::PulleyRatio::OneToOne => "1:1 pulley",
-                    anyset_domain::PulleyRatio::TwoToOne => "2:1 pulley (felt = 50% pin)",
+                let ratio_label = match pulley_ratio {
+                    anyset_domain::PulleyRatio::OneToOne => "Pulley: 1:1",
+                    anyset_domain::PulleyRatio::TwoToOne => "Pulley: 2:1 (half felt)",
                 };
-                card = card.child(
-                    text(format!(
-                        "Stack {}–{} lb · {} lb step · pin +{} lb · {ratio_str}",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(*increment_lb),
-                        format_lb(add_on_pin_lb.unwrap_or(0.0))
-                    ))
-                    .font(mono(12.0, 500.0))
-                    .color(Color::srgb(STATE_READY)),
-                );
+                card = card
+                    .child(
+                        text(format!(
+                            "Stack {}–{} lb · {} lb step · +{} lb pin",
+                            format_lb(*min_lb),
+                            format_lb(*max_lb),
+                            format_lb(*increment_lb),
+                            format_lb(add_on_pin_lb.unwrap_or(0.0))
+                        ))
+                        .font(mono(12.0, 500.0))
+                        .color(Color::srgb(STATE_READY))
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                keycap(format!("stack_dec_{}", eq.equipment_id), "−10 lb", false, 40.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_stack_cap(&eq_id_dec, -10.0, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                keycap(format!("stack_inc_{}", eq.equipment_id), "+10 lb", false, 40.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_stack_cap(&eq_id_inc, 10.0, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                keycap(
+                                    format!("stack_pulley_{}", eq.equipment_id),
+                                    ratio_label,
+                                    *pulley_ratio == anyset_domain::PulleyRatio::TwoToOne,
+                                    40.0,
+                                )
+                                .grow(1.6)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.toggle_stack_pulley(&eq_id_aux, now_ms, tx);
+                                }),
+                            ),
+                    );
             }
             EquipmentConstraint::PlateLoaded {
                 bar_weight_lb,
@@ -199,16 +335,52 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 smallest_plate_pair_lb,
                 ..
             } => {
-                card = card.child(
-                    text(format!(
-                        "Bar {} lb · Max {} lb · Min pair {} lb",
-                        format_lb(*bar_weight_lb),
-                        format_lb(max_total_lb.unwrap_or(500.0)),
-                        format_lb(*smallest_plate_pair_lb)
-                    ))
-                    .font(mono(12.0, 500.0))
-                    .color(Color::srgb(TEXT_SECONDARY)),
-                );
+                let max_lb = max_total_lb.unwrap_or(405.0);
+                card = card
+                    .child(
+                        text(format!(
+                            "Bar {} lb · Max {} lb · Min pair {} lb",
+                            format_lb(*bar_weight_lb),
+                            format_lb(max_lb),
+                            format_lb(*smallest_plate_pair_lb)
+                        ))
+                        .font(mono(12.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                keycap(format!("plate_dec_{}", eq.equipment_id), "−25 lb", false, 40.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_plate_max(&eq_id_dec, -25.0, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                el().grow(1.2)
+                                    .min_w(0.0)
+                                    .h(40.0)
+                                    .radius(6.0)
+                                    .fill(Color::srgb(BG_RECESS))
+                                    .center()
+                                    .child(
+                                        text(format!("MAX {} lb", format_lb(max_lb)))
+                                            .font(mono(13.0, 700.0))
+                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                    ),
+                            )
+                            .child(
+                                keycap(format!("plate_inc_{}", eq.equipment_id), "+25 lb", false, 40.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_plate_max(&eq_id_inc, 25.0, now_ms, tx);
+                                    }),
+                            ),
+                    );
             }
             EquipmentConstraint::ResistanceBands {
                 bands,
@@ -218,12 +390,13 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 let max_stack = eq.constraint.max_setting_lb().unwrap_or(0.0);
                 card = card.child(
                     text(format!(
-                        "{} bands · Max stack {} lb · Weight-first (color optional)",
+                        "{} bands · Max stack {} lb",
                         bands.len(),
                         format_lb(max_stack)
                     ))
                     .font(mono(12.0, 700.0))
-                    .color(Color::srgb(STATE_READY)),
+                    .color(Color::srgb(STATE_READY))
+                    .wrap(),
                 );
 
                 for b in bands {
@@ -243,6 +416,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .w_full()
                             .px(10.0)
                             .py(8.0)
+                            .gap(8.0)
                             .radius(6.0)
                             .fill(Color::srgb(BG_RECESS))
                             .justify_between()
@@ -253,7 +427,10 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     format_lb(b.effective_lb)
                                 ))
                                 .font(mono(13.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
                             )
                             .child(
                                 keycap(format!("band_rm_{}", b.id), "Remove", false, 34.0).on_press(
@@ -265,7 +442,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                     );
                 }
 
-                // Add new weighted band row + stacking toggle
+                // Add new weighted band row
                 card = card
                     .child(
                         row()
@@ -279,6 +456,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             )
                             .child(
                                 el().grow(1.0)
+                                    .min_w(0.0)
                                     .h(42.0)
                                     .radius(6.0)
                                     .fill(Color::srgb(BG_RECESS))
@@ -302,21 +480,43 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                 ),
                             ),
                     )
+                    // TWO SEPARATE, INDEPENDENT TOGGLE KEYCAPS (no longer 1 button for 2 settings!)
                     .child(
-                        keycap(
-                            "band_stack_toggle",
-                            format!(
-                                "Band Stacking: {} · Cap Boost: {}",
-                                if *allow_stacking { "ON" } else { "OFF" },
-                                if uses.cap_boost { "ON" } else { "OFF" }
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                keycap(
+                                    "band_stack_toggle",
+                                    if *allow_stacking {
+                                        "Stacking: ON"
+                                    } else {
+                                        "Stacking: OFF"
+                                    },
+                                    *allow_stacking,
+                                    42.0,
+                                )
+                                .grow(1.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.toggle_band_stacking(now_ms, tx);
+                                }),
+                            )
+                            .child(
+                                keycap(
+                                    "band_cap_boost_toggle",
+                                    if uses.cap_boost {
+                                        "Cap Boost: ON"
+                                    } else {
+                                        "Cap Boost: OFF"
+                                    },
+                                    uses.cap_boost,
+                                    42.0,
+                                )
+                                .grow(1.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.toggle_band_cap_boost(now_ms, tx);
+                                }),
                             ),
-                            *allow_stacking,
-                            40.0,
-                        )
-                        .w_full()
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.toggle_band_stacking(now_ms, tx);
-                        }),
                     );
             }
             EquipmentConstraint::Station { .. } => {}
@@ -325,14 +525,29 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         list = list.child(card);
     }
 
+    // Persistent "+ Add Equipment" button at bottom of list when non-empty
+    if !s.location_equipment.is_empty() {
+        list = list.child(
+            keycap("eq_bottom_add_btn", "+ Add Equipment to This Gym", false, 48.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::AddEquipment;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }),
+        );
+    }
+
     col()
         .key("equipment_screen")
+        .on_escape(move |st: &mut State, tx: &mut Tx| {
+            st.close_equipment_manager(now_ms, tx);
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
         .gap(10.0)
         .fill(Color::srgb(BG_CANVAS))
         .child(top_bar)
-        .child(loc_tabs)
+        .child(loc_strip)
         .child(list)
 }

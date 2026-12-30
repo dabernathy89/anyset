@@ -8,3 +8,5 @@ anyset-domain = { path = "../domain" }
 anyset-storage = { path = "../storage" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

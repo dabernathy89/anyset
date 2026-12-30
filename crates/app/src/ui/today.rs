@@ -28,11 +28,20 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or("Home Gym");
     let eq_count = s.available_equipment_count();
 
+    let pending = s.pending_outbox_count();
+    let sync_label = match &s.sync_status {
+        crate::app::SyncStatus::Syncing => "Sync…".to_string(),
+        crate::app::SyncStatus::Synced { .. } if pending == 0 => "Sync ✓".to_string(),
+        _ if pending > 0 => format!("Sync ({pending})"),
+        _ => "Sync".to_string(),
+    };
+
     let top_bar = row()
         .w_full()
         .h(48.0)
         .justify_between()
         .items_center()
+        .gap(6.0)
         .pb(8.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
         .child(
@@ -44,9 +53,19 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             ),
         )
         .child(
-            header_keycap("equipment_btn", format!("Equipment ({eq_count})")).on_press(
-                |st: &mut State, tx: &mut Tx| st.open_equipment_manager(tx),
-            ),
+            row()
+                .gap(6.0)
+                .child(
+                    header_keycap("equipment_btn", format!("Gear ({eq_count})")).on_press(
+                        |st: &mut State, tx: &mut Tx| st.open_equipment_manager(tx),
+                    ),
+                )
+                .child(header_keycap("sync_settings_btn", sync_label).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.overlay = Overlay::Settings;
+                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                    },
+                )),
         );
 
     let is_overridden = s.plan.chosen_split != s.plan.recommended_split;
@@ -171,11 +190,13 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text(format!("{prefix}{name}"))
                                 .font(sans(15.0, 600.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
                         )
                         .child(
                             text(cap_note.unwrap_or(target))
@@ -184,7 +205,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     SAFETY_ORANGE
                                 } else {
                                     TEXT_SECONDARY
-                                })),
+                                }))
+                                .wrap(),
                         ),
                 )
                 .child(

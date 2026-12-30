@@ -173,39 +173,72 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
 
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
 
-    // Greedily pick diverse movement patterns up to the time budget
+    // Scale exercise count and per-muscle cap cleanly with the selected time budget
+    let max_exercises: usize = match req.target_duration_min {
+        0..=24 => 3,
+        25..=37 => 5,
+        38..=52 => 7,
+        53..=67 => 9,
+        _ => 11,
+    };
+    let max_per_muscle: usize = match req.target_duration_min {
+        0..=37 => 2,
+        38..=59 => 3,
+        _ => 4,
+    };
+    let base_sets_for = |ex: &ExerciseSpec| -> u8 {
+        let s = adjusted_sets_for_fatigue(ex, req.recovery);
+        if req.target_duration_min <= 24 {
+            s.min(2)
+        } else if req.target_duration_min <= 34 {
+            s.min(3)
+        } else {
+            s
+        }
+    };
+
+    // Two-pass greedy selection:
+    // Pass 1 guarantees movement-pattern diversity first (never stalls on 2-3 pattern splits like Lower/Push).
+    // Pass 2 fills remaining time budget with complementary variations & accessories.
     let mut chosen: Vec<&ExerciseSpec> = Vec::new();
+    let mut chosen_ids: HashSet<&str> = HashSet::new();
     let mut used_patterns = HashSet::new();
     let mut muscle_hits: HashMap<MuscleGroup, usize> = HashMap::new();
     let mut used_min = 0.0f32;
 
-    for (ex, _) in &candidates {
-        if used_patterns.contains(&ex.pattern) && chosen.len() < 4 {
-            continue;
-        }
-        let primary_overused = ex
-            .primary_muscles()
-            .any(|m| muscle_hits.get(&m).copied().unwrap_or(0) >= 2);
-        if primary_overused {
-            continue;
-        }
-
-        let sets = adjusted_sets_for_fatigue(ex, req.recovery);
-        let cost = estimate_block_min(sets, 1, ex.default_rest_sec);
-        if used_min + cost <= work_budget + 1.5 || chosen.is_empty() {
-            used_min += cost;
-            used_patterns.insert(ex.pattern);
-            for m in ex.primary_muscles() {
-                *muscle_hits.entry(m).or_insert(0) += 1;
+    for pass in 0..2 {
+        for (ex, _) in &candidates {
+            if chosen.len() >= max_exercises {
+                break;
             }
-            chosen.push(*ex);
-        }
-        if chosen.len() >= 6 {
-            break;
+            if chosen_ids.contains(ex.id.as_str()) {
+                continue;
+            }
+            if pass == 0 && used_patterns.contains(&ex.pattern) {
+                continue;
+            }
+            let primary_overused = ex
+                .primary_muscles()
+                .any(|m| muscle_hits.get(&m).copied().unwrap_or(0) >= max_per_muscle);
+            if primary_overused {
+                continue;
+            }
+
+            let sets = base_sets_for(ex);
+            let cost = estimate_block_min(sets, 1, ex.default_rest_sec);
+            if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
+                used_min += cost;
+                used_patterns.insert(ex.pattern);
+                chosen_ids.insert(ex.id.as_str());
+                for m in ex.primary_muscles() {
+                    *muscle_hits.entry(m).or_insert(0) += 1;
+                }
+                chosen.push(*ex);
+            }
         }
     }
 
-    // Build prescribed blocks (pairing an antagonist superset if enabled and tight on time)
+    // Build prescribed blocks (pairing an antagonist superset if enabled)
     let mut blocks: Vec<PlannedBlock> = Vec::new();
     let mut paired = vec![false; chosen.len()];
     let mut superset_idx = 0usize;
@@ -216,7 +249,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
         let ex_a = chosen[idx];
         let presc_a = prescribe_for_history(catalog, ex_a, req.location_equipment, req.history);
-        let sets_a = adjusted_sets_for_fatigue(ex_a, req.recovery);
+        let sets_a = base_sets_for(ex_a);
 
         // Pair antagonist superset for slots after the primary opener when allowed
         let partner = if req.allow_supersets && idx > 0 {
@@ -258,6 +291,54 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
     }
 
+    // Fine-tune block set counts so the planned workout actually hits the selected time budget:
+    // - If under budget (e.g. 60m/75m or sparse gym), add sets up to 5 on compounds/blocks.
+    // - If over budget (e.g. tight 20m), trim sets down to 2 starting from trailing accessories.
+    let total_work_min = |blks: &[PlannedBlock]| -> f32 {
+        blks.iter()
+            .map(|b| estimate_block_min(b.sets, b.exercises.len(), b.rest_between_sets_sec))
+            .sum()
+    };
+
+    if !blocks.is_empty() {
+        let mut safety = 0usize;
+        while total_work_min(&blocks) + 2.5 < work_budget && safety < 24 {
+            safety += 1;
+            let current_min = total_work_min(&blocks);
+            let mut grew = false;
+            for b in &mut blocks {
+                if b.sets < 5 {
+                    let delta = estimate_block_min(b.sets + 1, b.exercises.len(), b.rest_between_sets_sec)
+                        - estimate_block_min(b.sets, b.exercises.len(), b.rest_between_sets_sec);
+                    if current_min + delta <= work_budget + 2.0 {
+                        b.sets += 1;
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        let mut shrink_safety = 0usize;
+        while total_work_min(&blocks) > work_budget + 2.0 && shrink_safety < 24 {
+            shrink_safety += 1;
+            let mut trimmed = false;
+            for b in blocks.iter_mut().rev() {
+                if b.sets > 2 {
+                    b.sets -= 1;
+                    trimmed = true;
+                    break;
+                }
+            }
+            if !trimmed {
+                break;
+            }
+        }
+    }
+
     // Warm-up ramp for first working exercise
     let warmup_ramp = if req.include_warmup {
         blocks
@@ -293,10 +374,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         Vec::new()
     };
 
-    let work_est: f32 = blocks
-        .iter()
-        .map(|b| estimate_block_min(b.sets, b.exercises.len(), b.rest_between_sets_sec))
-        .sum();
+    let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min + stretch_min).ceil() as u16;
 
     PlannedWorkout {

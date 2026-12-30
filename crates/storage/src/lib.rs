@@ -203,6 +203,43 @@ impl LocalStore {
         Ok(op)
     }
 
+    pub fn delete_location(&mut self, location_id: &str, now: i64) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(&serde_json::json!({ "id": location_id }))?;
+        let op = SyncOp::new(&self.client_id, "location", "delete", payload_json, now);
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM locations WHERE id = ?1", params![location_id])?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn delete_location_equipment(
+        &mut self,
+        location_id: &str,
+        equipment_id: &str,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "location_id": location_id,
+            "equipment_id": equipment_id,
+        }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "location_equipment",
+            "delete",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM location_equipment WHERE location_id = ?1 AND equipment_id = ?2",
+            params![location_id, equipment_id],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
     pub fn upsert_location_equipment(
         &mut self,
         eq: &LocationEquipment,
@@ -740,15 +777,27 @@ impl LocalStore {
     }
 
     pub fn last_synced_seq(&self) -> Result<i64, StorageError> {
-        let val: Option<String> = self
-            .conn
+        let val = self.get_setting("last_seq")?;
+        Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.conn
             .query_row(
-                "SELECT value FROM sync_state WHERE key = 'last_seq'",
-                [],
+                "SELECT value FROM sync_state WHERE key = ?1",
+                params![key],
                 |row| row.get(0),
             )
-            .optional()?;
-        Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
     }
 }
 

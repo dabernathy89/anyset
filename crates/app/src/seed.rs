@@ -14,9 +14,270 @@ use anyset_storage::LocalStore;
 pub const HOME_LOC_ID: &str = "loc-home";
 pub const GYM_LOC_ID: &str = "loc-gym";
 
-/// Loads the compiled 708-exercise RepDB SQLite seed when available on disk,
-/// falling back cleanly to a curated built-in RepDB subset when running in an
-/// isolated mobile sandbox before first asset extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationPreset {
+    Empty,
+    HomeBasics,
+    HotelTravel,
+    Commercial,
+    HyroxBox,
+}
+
+impl LocationPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Empty,
+        Self::HomeBasics,
+        Self::HotelTravel,
+        Self::Commercial,
+        Self::HyroxBox,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::HomeBasics => "Home Basics",
+            Self::HotelTravel => "Hotel / Travel",
+            Self::Commercial => "Commercial",
+            Self::HyroxBox => "Hyrox Box",
+        }
+    }
+
+    pub fn kind_tag(self) -> &'static str {
+        match self {
+            Self::Empty => "custom",
+            Self::HomeBasics => "home",
+            Self::HotelTravel => "travel",
+            Self::Commercial => "commercial",
+            Self::HyroxBox => "hyrox",
+        }
+    }
+
+    pub fn default_equipment_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Empty => &[],
+            Self::HomeBasics => &["dumbbell_pair", "adjustable_bench", "pullup_bar", "resistance_bands"],
+            Self::HotelTravel => &["dumbbell_pair", "adjustable_bench", "cable_stack", "treadmill"],
+            Self::Commercial => &[
+                "dumbbell_pair",
+                "olympic_barbell",
+                "adjustable_bench",
+                "power_rack",
+                "cable_stack",
+                "lat_pulldown",
+                "leg_press",
+                "pullup_bar",
+            ],
+            Self::HyroxBox => &[
+                "dumbbell_pair",
+                "kettlebells",
+                "sled_turf",
+                "ski_erg",
+                "rower",
+                "wall_ball",
+                "sandbag",
+                "plyo_box",
+            ],
+        }
+    }
+}
+
+pub struct EquipmentTemplate {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub summary: &'static str,
+}
+
+pub const EQUIPMENT_CATALOG: &[EquipmentTemplate] = &[
+    EquipmentTemplate { id: "dumbbell_pair", name: "Dumbbells", category: "Free Weights", summary: "Paired dumbbells (per-hand cap)" },
+    EquipmentTemplate { id: "olympic_barbell", name: "Barbell & Plates", category: "Free Weights", summary: "45 lb bar + plate pairs" },
+    EquipmentTemplate { id: "ez_curl_bar", name: "EZ Curl Bar", category: "Free Weights", summary: "25 lb curl bar + plates" },
+    EquipmentTemplate { id: "kettlebells", name: "Kettlebells", category: "Free Weights", summary: "Single/pair kettlebells" },
+    EquipmentTemplate { id: "trap_bar", name: "Trap / Hex Bar", category: "Free Weights", summary: "45 lb hex bar + plates" },
+    EquipmentTemplate { id: "adjustable_bench", name: "Adjustable Bench", category: "Benches & Racks", summary: "Flat / incline / upright" },
+    EquipmentTemplate { id: "power_rack", name: "Power Rack", category: "Benches & Racks", summary: "Squat rack / safeties" },
+    EquipmentTemplate { id: "pullup_bar", name: "Pull-Up Bar", category: "Benches & Racks", summary: "Bodyweight or weighted" },
+    EquipmentTemplate { id: "dip_station", name: "Dip Station", category: "Benches & Racks", summary: "Parallel bars" },
+    EquipmentTemplate { id: "cable_stack", name: "Cable Stack", category: "Cables & Machines", summary: "1:1 or 2:1 pulley stack" },
+    EquipmentTemplate { id: "lat_pulldown", name: "Lat Pulldown", category: "Cables & Machines", summary: "Overhead cable stack" },
+    EquipmentTemplate { id: "seated_cable_row", name: "Seated Cable Row", category: "Cables & Machines", summary: "Low-row cable stack" },
+    EquipmentTemplate { id: "leg_press", name: "Leg Press", category: "Cables & Machines", summary: "Plate-loaded sled" },
+    EquipmentTemplate { id: "leg_extension", name: "Leg Extension", category: "Cables & Machines", summary: "Selectorized quad machine" },
+    EquipmentTemplate { id: "leg_curl", name: "Leg Curl", category: "Cables & Machines", summary: "Selectorized hamstring machine" },
+    EquipmentTemplate { id: "resistance_bands", name: "Weighted Bands", category: "Bands", summary: "Stackable lb-rated bands" },
+    EquipmentTemplate { id: "sled_turf", name: "Hyrox Sled Turf", category: "Hyrox & Conditioning", summary: "Push / pull sled lane" },
+    EquipmentTemplate { id: "ski_erg", name: "SkiErg", category: "Hyrox & Conditioning", summary: "Concept2 SkiErg" },
+    EquipmentTemplate { id: "rower", name: "RowErg", category: "Hyrox & Conditioning", summary: "Concept2 Rower" },
+    EquipmentTemplate { id: "wall_ball", name: "Wall Balls", category: "Hyrox & Conditioning", summary: "10 / 14 / 20 lb balls" },
+    EquipmentTemplate { id: "sandbag", name: "Sandbag", category: "Hyrox & Conditioning", summary: "Hyrox lunge sandbag" },
+    EquipmentTemplate { id: "plyo_box", name: "Plyo Box", category: "Hyrox & Conditioning", summary: "20 / 24 / 30 in box" },
+    EquipmentTemplate { id: "air_bike", name: "Air Bike", category: "Hyrox & Conditioning", summary: "Assault / Echo bike" },
+    EquipmentTemplate { id: "treadmill", name: "Treadmill", category: "Hyrox & Conditioning", summary: "Intervals & Hyrox runs" },
+];
+
+pub fn default_equipment_item(
+    location_id: &str,
+    equipment_id: &str,
+    now_sec: i64,
+) -> LocationEquipment {
+    let (constraint, notes) = match equipment_id {
+        "dumbbell_pair" => (
+            EquipmentConstraint::FreeWeight {
+                per_hand: true,
+                min_lb: 5.0,
+                max_lb: 55.0,
+                increment_lb: 5.0,
+                discrete_lb: None,
+            },
+            Some("Per-hand weight cap".into()),
+        ),
+        "kettlebells" => (
+            EquipmentConstraint::FreeWeight {
+                per_hand: false,
+                min_lb: 15.0,
+                max_lb: 70.0,
+                increment_lb: 5.0,
+                discrete_lb: None,
+            },
+            Some("Single kettlebell cap".into()),
+        ),
+        "wall_ball" => (
+            EquipmentConstraint::FreeWeight {
+                per_hand: false,
+                min_lb: 10.0,
+                max_lb: 20.0,
+                increment_lb: 2.0,
+                discrete_lb: Some(vec![10.0, 14.0, 20.0]),
+            },
+            Some("10 / 14 / 20 lb".into()),
+        ),
+        "sandbag" => (
+            EquipmentConstraint::FreeWeight {
+                per_hand: false,
+                min_lb: 22.0,
+                max_lb: 66.0,
+                increment_lb: 11.0,
+                discrete_lb: None,
+            },
+            Some("Hyrox lunge sandbag".into()),
+        ),
+        "olympic_barbell" | "trap_bar" => (
+            EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 45.0,
+                max_total_lb: Some(405.0),
+                smallest_plate_pair_lb: 5.0,
+                plate_pairs: Some(vec![(45.0, 4), (25.0, 2), (10.0, 2), (5.0, 2), (2.5, 2)]),
+            },
+            Some("45 lb bar + plates".into()),
+        ),
+        "ez_curl_bar" => (
+            EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 25.0,
+                max_total_lb: Some(185.0),
+                smallest_plate_pair_lb: 5.0,
+                plate_pairs: Some(vec![(25.0, 2), (10.0, 2), (5.0, 2), (2.5, 2)]),
+            },
+            Some("25 lb bar + plates".into()),
+        ),
+        "leg_press" => (
+            EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 90.0,
+                max_total_lb: Some(720.0),
+                smallest_plate_pair_lb: 10.0,
+                plate_pairs: Some(vec![(45.0, 6), (25.0, 2), (10.0, 2)]),
+            },
+            Some("Plate-loaded sled".into()),
+        ),
+        "sled_turf" => (
+            EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 90.0,
+                max_total_lb: Some(500.0),
+                smallest_plate_pair_lb: 10.0,
+                plate_pairs: Some(vec![(45.0, 4), (25.0, 2), (10.0, 2)]),
+            },
+            Some("Turf push/pull lane".into()),
+        ),
+        "cable_stack" => (
+            EquipmentConstraint::SelectorizedStack {
+                min_lb: 10.0,
+                max_lb: 200.0,
+                increment_lb: 10.0,
+                add_on_pin_lb: Some(5.0),
+                pulley_ratio: PulleyRatio::TwoToOne,
+            },
+            Some("Functional trainer".into()),
+        ),
+        "lat_pulldown" | "seated_cable_row" | "leg_extension" | "leg_curl" => (
+            EquipmentConstraint::SelectorizedStack {
+                min_lb: 20.0,
+                max_lb: 220.0,
+                increment_lb: 10.0,
+                add_on_pin_lb: Some(5.0),
+                pulley_ratio: PulleyRatio::OneToOne,
+            },
+            Some("Selectorized stack".into()),
+        ),
+        "resistance_bands" => (
+            EquipmentConstraint::ResistanceBands {
+                bands: vec![
+                    BandSpec {
+                        id: format!("band-{}", uuid::Uuid::now_v7()),
+                        effective_lb: 15.0,
+                        min_lb: Some(10.0),
+                        max_lb: Some(25.0),
+                        color_tag: None,
+                        count: 1,
+                    },
+                    BandSpec {
+                        id: format!("band-{}", uuid::Uuid::now_v7()),
+                        effective_lb: 35.0,
+                        min_lb: Some(25.0),
+                        max_lb: Some(50.0),
+                        color_tag: None,
+                        count: 1,
+                    },
+                ],
+                allow_stacking: true,
+                uses: BandUses {
+                    standalone: true,
+                    assistance: true,
+                    cap_boost: true,
+                },
+            },
+            Some("Lb-rated bands".into()),
+        ),
+        "pullup_bar" | "dip_station" => (
+            EquipmentConstraint::Station {
+                supports_added_weight: true,
+                max_added_weight_lb: Some(90.0),
+            },
+            Some("Bodyweight / weighted".into()),
+        ),
+        _ => (
+            EquipmentConstraint::Station {
+                supports_added_weight: false,
+                max_added_weight_lb: None,
+            },
+            None,
+        ),
+    };
+
+    LocationEquipment {
+        location_id: location_id.to_string(),
+        equipment_id: equipment_id.to_string(),
+        available: true,
+        constraint,
+        custom_photo_uri: None,
+        notes,
+        updated_at: now_sec,
+    }
+}
+
+#[cfg(has_bundled_catalog)]
+const BUNDLED_CATALOG_SQLITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.sqlite"));
+
+/// Loads the full 708-exercise RepDB SQLite seed (bundled directly into the APK
+/// or read from disk), falling back to a curated subset only on unseeded builds.
 pub fn load_catalog() -> ExerciseCatalog {
     let candidates = [
         PathBuf::from("data/generated/catalog.sqlite"),
@@ -31,7 +292,45 @@ pub fn load_catalog() -> ExerciseCatalog {
             }
         }
     }
+
+    #[cfg(has_bundled_catalog)]
+    {
+        if let Some(target_path) = writable_catalog_path() {
+            let needs_write = std::fs::metadata(&target_path)
+                .map(|m| m.len() as usize != BUNDLED_CATALOG_SQLITE.len())
+                .unwrap_or(true);
+            if needs_write {
+                if let Some(parent) = target_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&target_path, BUNDLED_CATALOG_SQLITE);
+            }
+            if let Ok(cat) = ExerciseCatalog::from_sqlite(&target_path) {
+                if !cat.is_empty() {
+                    return cat;
+                }
+            }
+        }
+    }
+
     ExerciseCatalog::from_specs(builtin_repdb_specs())
+}
+
+#[cfg(has_bundled_catalog)]
+fn writable_catalog_path() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        for dir in [
+            "/data/user/0/app.anyset.android/files",
+            "/data/data/app.anyset.android/files",
+        ] {
+            let p = PathBuf::from(dir);
+            if p.exists() || std::fs::create_dir_all(&p).is_ok() {
+                return Some(p.join("catalog.sqlite"));
+            }
+        }
+    }
+    Some(std::env::temp_dir().join("anyset_bundled_catalog.sqlite"))
 }
 
 /// Ensures first-run Home Gym, Commercial Gym, standard muscle targets, and sample

@@ -2,6 +2,7 @@
 //! `anyset-storage`, and `anyset-openset` into Anomaly Rune.
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyset_catalog::ExerciseCatalog;
@@ -17,10 +18,16 @@ use anyset_engine::{
 };
 use anyset_openset::export_workout;
 use anyset_storage::LocalStore;
-use rune::{AppSpec, Haptic, HapticOutcome, ImpactStrength, Tx};
+use anyset_sync::{
+    SyncClient, SyncConfig, SyncError, SyncResponse, build_sync_request, commit_sync_response,
+};
+use rune::{AppSpec, Haptic, HapticOutcome, ImpactStrength, Share, TextEdit, Tx, Waker};
 use uuid::Uuid;
 
-use crate::seed::{HOME_LOC_ID, ensure_seeded, load_catalog};
+use crate::seed::{
+    EQUIPMENT_CATALOG, HOME_LOC_ID, LocationPreset, default_equipment_item, ensure_seeded,
+    load_catalog,
+};
 use crate::view;
 
 pub const CTA_LOCK_MS: i64 = 600;
@@ -46,10 +53,26 @@ pub enum WorkoutPhase {
 pub enum Overlay {
     None,
     LocationPicker,
+    NewLocation,
+    AddEquipment,
     Info { exercise_id: String, block_idx: usize, slot_idx: usize },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
     RirHelp,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStatus {
+    Idle,
+    Syncing,
+    Synced { pushed: usize, pulled: usize, seq: i64 },
+    Error(String),
+}
+
+pub struct SyncJobOutcome {
+    pub sent_ids: Vec<String>,
+    pub result: Result<SyncResponse, SyncError>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,10 +152,20 @@ pub struct State {
     pub plan: PlannedWorkout,
     // Active workout (when in Warmup / Workout / Stretch / Summary)
     pub active: Option<ActiveWorkout>,
-    // Equipment manager band-adder scratch value
+    // Equipment manager & custom location scratch inputs
     pub new_band_lb: u16,
+    pub new_location_name: TextEdit,
+    pub new_location_preset: LocationPreset,
     // Clock anchor used when initializing outside a view frame
     pub now_ms: i64,
+    // Phase 3: Persistent storage label, background Cloudflare Worker sync & OpenSet share status
+    pub db_label: String,
+    pub sync_config: SyncConfig,
+    pub sync_status: SyncStatus,
+    pub waker: Option<Waker>,
+    pub sync_rx: Option<mpsc::Receiver<SyncJobOutcome>>,
+    pub last_openset_export: Option<String>,
+    pub share_feedback: Option<String>,
 }
 
 fn system_now_ms() -> i64 {
@@ -146,6 +179,18 @@ fn default_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ANYSET_DB_PATH") {
         return Some(PathBuf::from(p));
     }
+    #[cfg(target_os = "android")]
+    {
+        for dir in [
+            "/data/user/0/app.anyset.android/files",
+            "/data/data/app.anyset.android/files",
+        ] {
+            let p = PathBuf::from(dir);
+            if p.exists() || std::fs::create_dir_all(&p).is_ok() {
+                return Some(p.join("anyset.sqlite"));
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let dir = PathBuf::from(home).join(".local/share/anyset");
         if std::fs::create_dir_all(&dir).is_ok() {
@@ -158,20 +203,59 @@ fn default_db_path() -> Option<PathBuf> {
 impl State {
     pub fn new_live() -> Self {
         let now_ms = system_now_ms();
-        let store = default_db_path()
-            .and_then(|p| LocalStore::open(&p, "android-primary").ok())
-            .unwrap_or_else(|| LocalStore::open_in_memory("android-primary").expect("sqlite memory"));
-        Self::from_store(load_catalog(), store, now_ms)
+        let (store, db_label) = match default_db_path() {
+            Some(p) => match LocalStore::open(&p, "android-primary") {
+                Ok(s) => (s, format!("SQLite ({})", p.display())),
+                Err(_) => (
+                    LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                    "In-memory fallback".into(),
+                ),
+            },
+            None => (
+                LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                "In-memory fallback".into(),
+            ),
+        };
+        Self::from_store_with_label(load_catalog(), store, now_ms, db_label)
     }
 
     pub fn new_in_memory(now_ms: i64) -> Self {
         let store = LocalStore::open_in_memory("test-device").expect("sqlite memory");
-        Self::from_store(load_catalog(), store, now_ms)
+        Self::from_store_with_label(load_catalog(), store, now_ms, "In-memory test".into())
     }
 
-    pub fn from_store(catalog: ExerciseCatalog, mut store: LocalStore, now_ms: i64) -> Self {
+    pub fn from_store_with_label(
+        catalog: ExerciseCatalog,
+        mut store: LocalStore,
+        now_ms: i64,
+        db_label: String,
+    ) -> Self {
         let now_sec = now_ms / 1000;
         ensure_seeded(&mut store, now_sec);
+
+        let base_url = store
+            .get_setting("sync_url")
+            .ok()
+            .flatten()
+            .or_else(|| std::env::var("ANYSET_API_URL").ok())
+            .unwrap_or_default();
+        let user_id = store
+            .get_setting("sync_user_id")
+            .ok()
+            .flatten()
+            .or_else(|| std::env::var("ANYSET_USER_ID").ok())
+            .unwrap_or_else(|| "default-user".into());
+        let auth_token = store
+            .get_setting("sync_auth_token")
+            .ok()
+            .flatten()
+            .or_else(|| std::env::var("ANYSET_AUTH_TOKEN").ok())
+            .filter(|s| !s.trim().is_empty());
+
+        let mut sync_config = SyncConfig::new(base_url, user_id);
+        if let Some(tok) = auth_token {
+            sync_config = sync_config.with_auth_token(tok);
+        }
 
         let locations = store.list_locations().unwrap_or_default();
         let active_location_id = locations
@@ -222,8 +306,154 @@ impl State {
             plan,
             active: None,
             new_band_lb: 25,
+            new_location_name: TextEdit::default(),
+            new_location_preset: LocationPreset::HomeBasics,
             now_ms,
+            db_label,
+            sync_config,
+            sync_status: SyncStatus::Idle,
+            waker: None,
+            sync_rx: None,
+            last_openset_export: None,
+            share_feedback: None,
         }
+    }
+
+    pub fn pending_outbox_count(&self) -> usize {
+        self.store.pending_outbox(500).map(|v| v.len()).unwrap_or(0)
+    }
+
+    pub fn last_synced_seq(&self) -> i64 {
+        self.store.last_synced_seq().unwrap_or(0)
+    }
+
+    pub fn configure_sync(&mut self, cfg: SyncConfig) {
+        let _ = self.store.set_setting("sync_url", &cfg.base_url);
+        let _ = self.store.set_setting("sync_user_id", &cfg.user_id);
+        let _ = self
+            .store
+            .set_setting("sync_auth_token", cfg.auth_token.as_deref().unwrap_or(""));
+        self.sync_config = cfg;
+    }
+
+    /// Launches a non-blocking background sync pass against Cloudflare `UserLiftingDO`.
+    pub fn trigger_sync(&mut self, tx: &mut Tx) {
+        if matches!(self.sync_status, SyncStatus::Syncing) {
+            return;
+        }
+        if !self.sync_config.is_configured() {
+            self.sync_status = SyncStatus::Error(
+                "No Worker URL configured yet (local SQLite outbox stays safely queued)".into(),
+            );
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        let req = match build_sync_request(&self.store, self.sync_config.batch_limit) {
+            Ok(r) => r,
+            Err(e) => {
+                self.sync_status = SyncStatus::Error(e.to_string());
+                return;
+            }
+        };
+        let sent_ids: Vec<String> = req.ops.iter().map(|o| o.op_id.clone()).collect();
+        let client = SyncClient::new(self.sync_config.clone());
+        let (sender, receiver) = mpsc::channel();
+        let waker = self.waker.clone();
+
+        self.sync_status = SyncStatus::Syncing;
+        self.sync_rx = Some(receiver);
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+
+        std::thread::spawn(move || {
+            let result = client.post_sync_with_backoff(&req, 3);
+            let _ = sender.send(SyncJobOutcome { sent_ids, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Polls any completed background sync job on the UI thread and projects remote ops cleanly.
+    pub fn poll_background_sync(&mut self, now_ms: i64) -> bool {
+        let outcome = match self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            Some(o) => o,
+            None => return false,
+        };
+        self.sync_rx = None;
+
+        match outcome.result {
+            Ok(resp) => match commit_sync_response(&mut self.store, &outcome.sent_ids, &resp) {
+                Ok(apply_res) => {
+                    self.sync_status = SyncStatus::Synced {
+                        pushed: outcome.sent_ids.len(),
+                        pulled: apply_res.applied_count,
+                        seq: apply_res.latest_seq,
+                    };
+                    if apply_res.applied_count > 0 && self.active.is_none() {
+                        self.recompute_plan(now_ms);
+                    }
+                }
+                Err(e) => {
+                    self.sync_status = SyncStatus::Error(format!("SQLite apply failed: {e}"));
+                }
+            },
+            Err(e) => {
+                self.sync_status = SyncStatus::Error(e.to_string());
+            }
+        }
+        true
+    }
+
+    /// Shares the latest OpenSet v1 JSON workout via Android's native Share Sheet (`Intent.createChooser`).
+    pub fn share_openset_json(&mut self, anchor_key: &'static str, tx: &mut Tx) {
+        let json = self
+            .active
+            .as_ref()
+            .and_then(|a| a.openset_preview.clone())
+            .or_else(|| self.last_openset_export.clone())
+            .or_else(|| {
+                // Export most recent completed session from SQLite if none in memory
+                let sessions = self.store.list_workout_sessions().ok()?;
+                let latest = sessions.first()?;
+                let blocks = self.store.list_exercise_blocks(&latest.id).ok()?;
+                let mut sets = Vec::new();
+                for b in &blocks {
+                    if let Ok(mut bs) = self.store.list_sets_for_block(&b.id) {
+                        sets.append(&mut bs);
+                    }
+                }
+                let doc = export_workout(
+                    &latest.id,
+                    split_label(latest.chosen_split),
+                    Some(&latest.location_id),
+                    &blocks,
+                    &sets,
+                );
+                serde_json::to_string_pretty(&doc).ok()
+            });
+
+        let Some(payload) = json else {
+            self.share_feedback = Some("Log a workout first to export OpenSet v1 JSON.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        };
+
+        self.last_openset_export = Some(payload.clone());
+        self.share_feedback = Some(format!("Opened share sheet ({} B OpenSet v1 JSON)", payload.len()));
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        tx.share(
+            Share::new()
+                .title("Anyset Workout (OpenSet v1)")
+                .text(payload),
+            anchor_key,
+            |st: &mut State, res, _| {
+                st.share_feedback = match res {
+                    Ok(Some(target)) => Some(format!("Shared OpenSet v1 JSON to {target}")),
+                    Ok(None) => Some("OpenSet v1 JSON share sheet closed".into()),
+                    Err(e) => Some(format!("Share error: {e:?}")),
+                };
+            },
+        );
     }
 
     pub fn active_location(&self) -> Option<&Location> {
@@ -418,6 +648,144 @@ impl State {
                 *allow_stacking = !*allow_stacking;
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_band_cap_boost(&mut self, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == "resistance_bands")
+        {
+            if let EquipmentConstraint::ResistanceBands { uses, .. } = &mut eq.constraint {
+                uses.cap_boost = !uses.cap_boost;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_plate_max(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::PlateLoaded {
+                bar_weight_lb,
+                max_total_lb,
+                ..
+            } = &mut eq.constraint
+            {
+                let cur = max_total_lb.unwrap_or(405.0);
+                *max_total_lb = Some((cur + delta_lb).clamp((*bar_weight_lb).max(45.0), 1200.0));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_stack_cap(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::SelectorizedStack { min_lb, max_lb, .. } = &mut eq.constraint {
+                *max_lb = (*max_lb + delta_lb).clamp((*min_lb).max(20.0), 500.0);
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_stack_pulley(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::SelectorizedStack { pulley_ratio, .. } = &mut eq.constraint {
+                *pulley_ratio = match pulley_ratio {
+                    anyset_domain::PulleyRatio::OneToOne => anyset_domain::PulleyRatio::TwoToOne,
+                    anyset_domain::PulleyRatio::TwoToOne => anyset_domain::PulleyRatio::OneToOne,
+                };
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn add_equipment_to_location(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        let item = default_equipment_item(&self.active_location_id, equipment_id, now_sec);
+        let _ = self.store.upsert_location_equipment(&item);
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn remove_equipment_from_location(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        let _ = self
+            .store
+            .delete_location_equipment(&self.active_location_id, equipment_id, now_sec);
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn create_custom_location(&mut self, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        let raw_name = self.new_location_name.text.trim().to_string();
+        let name = if raw_name.is_empty() {
+            format!("Gym {}", self.locations.len() + 1)
+        } else {
+            raw_name
+        };
+        let loc_id = format!("loc-{}", Uuid::now_v7());
+        let loc = Location {
+            id: loc_id.clone(),
+            name,
+            kind: self.new_location_preset.kind_tag().into(),
+            is_default: false,
+            updated_at: now_sec,
+        };
+        let _ = self.store.upsert_location(&loc);
+        for &eq_id in self.new_location_preset.default_equipment_ids() {
+            let item = default_equipment_item(&loc_id, eq_id, now_sec);
+            let _ = self.store.upsert_location_equipment(&item);
+        }
+        self.active_location_id = loc_id;
+        self.new_location_name = TextEdit::default();
+        self.overlay = Overlay::None;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn delete_location_by_id(&mut self, location_id: &str, now_ms: i64, tx: &mut Tx) {
+        if self.locations.len() <= 1 {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        let now_sec = now_ms / 1000;
+        let _ = self.store.delete_location(location_id, now_sec);
+        if self.active_location_id == location_id {
+            if let Some(fallback) = self.locations.iter().find(|l| l.id != location_id) {
+                self.active_location_id = fallback.id.clone();
             }
         }
         self.recompute_plan(now_ms);
@@ -919,9 +1287,13 @@ impl State {
                 &active.all_session_sets,
             );
             active.openset_preview = serde_json::to_string_pretty(&doc).ok();
+            self.last_openset_export = active.openset_preview.clone();
         }
         self.overlay = Overlay::None;
         self.screen = Screen::Summary;
+        if self.sync_config.is_configured() {
+            self.trigger_sync(tx);
+        }
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
@@ -1061,21 +1433,11 @@ pub fn split_label(split: SplitKind) -> &'static str {
 }
 
 pub fn equipment_label(id: &str) -> &'static str {
-    match id {
-        "dumbbell_pair" => "Dumbbells",
-        "olympic_barbell" => "Barbell & Plates",
-        "adjustable_bench" => "Adjustable Bench",
-        "power_rack" => "Power Rack",
-        "pullup_bar" => "Pull-Up Bar",
-        "resistance_bands" => "Weighted Bands",
-        "cable_stack" => "Cable Stack",
-        "lat_pulldown" => "Lat Pulldown",
-        "sled_turf" => "Hyrox Sled Turf",
-        "ski_erg" => "SkiErg",
-        "rower" => "RowErg",
-        "wall_ball" => "Wall Balls",
-        _ => "Equipment",
-    }
+    EQUIPMENT_CATALOG
+        .iter()
+        .find(|t| t.id == id)
+        .map(|t| t.name)
+        .unwrap_or("Equipment")
 }
 
 pub fn load_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
@@ -1121,6 +1483,10 @@ pub fn start() {
                 s.start_workout(now, &mut tx);
             }),
         ],
+        setup: Some(|s, waker| {
+            s.waker = Some(waker);
+        }),
+        poll: Some(|s, _t, _tx| s.poll_background_sync(system_now_ms())),
         ..AppSpec::new("Anyset", (412.0, 915.0), State::new_live, view::view)
     });
 }
@@ -1296,6 +1662,147 @@ mod tests {
     }
 
     #[test]
+    fn custom_locations_add_remove_gear_independent_band_toggles_and_no_overflow() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "equipment_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+
+        // Verify Dumbbell toggle button stays strictly inside the 412 dp viewport (no overflow!)
+        let (dx, _dy) = rt.find("eq_toggle_dumbbell_pair").expect("dumbbell toggle present");
+        assert!(dx < 395.0, "dumbbell toggle overflowed right edge: x={dx}");
+
+        // Band Stacking and Cap Boost are independent toggles
+        tap(&mut rt, "band_stack_toggle", 0.2);
+        let band_after_stack = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "resistance_bands")
+            .unwrap();
+        if let EquipmentConstraint::ResistanceBands { allow_stacking, uses, .. } = band_after_stack.constraint {
+            assert!(!allow_stacking);
+            assert!(uses.cap_boost, "toggling stacking must not toggle cap_boost");
+        } else {
+            panic!("expected bands");
+        }
+
+        tap(&mut rt, "band_cap_boost_toggle", 0.3);
+        let band_after_boost = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "resistance_bands")
+            .unwrap();
+        if let EquipmentConstraint::ResistanceBands { allow_stacking, uses, .. } = band_after_boost.constraint {
+            assert!(!allow_stacking);
+            assert!(!uses.cap_boost);
+        }
+
+        // Create a 3rd custom location ("Hotel Gym") with Empty preset
+        tap(&mut rt, "eq_new_loc_btn", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::NewLocation);
+        rt.state.new_location_name = TextEdit::new("Hotel Gym");
+        rt.frame(0.45);
+        tap(&mut rt, "preset_Empty", 0.5);
+        tap(&mut rt, "create_location_confirm_btn", 0.6);
+
+        assert_eq!(rt.state.locations.len(), 3);
+        assert_eq!(rt.state.active_location().unwrap().name, "Hotel Gym");
+        assert_eq!(rt.state.location_equipment.len(), 0);
+
+        // Add Kettlebells via "+ Add Equipment" modal, then remove them
+        tap(&mut rt, "eq_empty_add_btn", 0.7);
+        assert_eq!(rt.state.overlay, Overlay::AddEquipment);
+        tap(&mut rt, "add_eq_btn_kettlebells", 0.8);
+        tap(&mut rt, "overlay_close_btn", 0.9);
+        assert_eq!(rt.state.location_equipment.len(), 1);
+        assert_eq!(rt.state.location_equipment[0].equipment_id, "kettlebells");
+
+        tap(&mut rt, "eq_remove_kettlebells", 1.0);
+        assert_eq!(rt.state.location_equipment.len(), 0);
+
+        // Android Back (Key::Escape) dismisses an open modal first, then navigates Equipment -> Today
+        tap(&mut rt, "eq_manage_locs_btn", 1.1);
+        assert_eq!(rt.state.overlay, Overlay::LocationPicker);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(1.2);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+
+        rt.key(rune::Key::Escape.into());
+        rt.frame(1.3);
+        assert_eq!(rt.state.screen, Screen::Today);
+    }
+
+    #[test]
+    fn time_budget_buttons_scale_lower_body_workout_duration_across_20_to_75_min() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Bundled full RepDB catalog is loaded (708 exercises)
+        assert_eq!(rt.state.catalog.len(), 708);
+
+        // Select Lower Body at Home Gym (exact scenario reported by user)
+        rt.state.set_split(SplitKind::Lower, base_ms, &mut Tx::default());
+        rt.frame(0.1);
+        assert_eq!(rt.state.plan.chosen_split, SplitKind::Lower);
+
+        // Scroll Today down to bring TIME BUDGET buttons into viewport, then verify 20m..75m
+        rt.wheel(200.0, 400.0, -900.0);
+        rt.frame(0.15);
+
+        let mut prev_est = 0u16;
+        for (idx, mins) in [20u16, 30, 45, 60, 75].into_iter().enumerate() {
+            rt.wheel(200.0, 400.0, -900.0);
+            rt.frame(0.18 + idx as f64 * 0.1);
+            tap(&mut rt, &format!("dur_{mins}"), 0.2 + idx as f64 * 0.1);
+            assert_eq!(
+                rt.state.target_duration_min, mins,
+                "dur_{mins} button did not update target_duration_min"
+            );
+            let est = rt.state.plan.estimated_duration_min;
+            assert!(
+                est + 7 >= mins && est <= mins + 5,
+                "for {mins}m budget on Lower Body, got ~{est}m ({} blocks)",
+                rt.state.plan.blocks.len()
+            );
+            assert!(
+                est > prev_est,
+                "expected duration to grow monotonically: prev={prev_est}m, {mins}m -> {est}m"
+            );
+            prev_est = est;
+        }
+    }
+
+    #[test]
     fn stretch_and_short_pause_myo_rep_flows_work_headlessly() {
         let base_ms: i64 = 1_798_500_000_000;
         let env = Env {
@@ -1351,5 +1858,94 @@ mod tests {
             tap(&mut rt, "next_stretch_btn", 3.0 + (step as f64) * 0.1);
         }
         assert_eq!(rt.state.screen, Screen::Summary);
+    }
+
+    #[test]
+    fn settings_background_sync_drains_outbox_over_http_without_blocking_ui() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw_bytes = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut content_len: Option<usize> = None;
+            let mut body_offset: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw_bytes.extend_from_slice(&chunk[..n]);
+                if body_offset.is_none() {
+                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                        body_offset = Some(pos + 4);
+                    }
+                }
+                if let (Some(off), Some(cl)) = (body_offset, content_len) {
+                    if raw_bytes.len() >= off + cl {
+                        break;
+                    }
+                }
+            }
+            let body = &raw_bytes[body_offset.unwrap()..];
+            let req: anyset_sync::SyncRequest = serde_json::from_slice(body).unwrap();
+            let count = req.ops.len();
+            let resp_body = serde_json::to_string(&SyncResponse {
+                accepted_count: count,
+                deduped_count: 0,
+                latest_seq: count as i64,
+                new_ops: req.ops,
+            })
+            .unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut st = State::new_in_memory(base_ms);
+        st.configure_sync(SyncConfig::new(format!("http://{addr}"), "daniel"));
+        assert!(st.pending_outbox_count() > 0);
+
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Open Sync & Export sheet and tap SYNC OUTBOX NOW
+        tap(&mut rt, "sync_settings_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        tap(&mut rt, "settings_sync_now_btn", 0.2);
+        assert_eq!(rt.state.sync_status, SyncStatus::Syncing);
+
+        // Poll until background thread finishes (fast loopback)
+        for _ in 0..40 {
+            if rt.state.poll_background_sync(base_ms + 500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        srv.join().unwrap();
+
+        assert!(matches!(rt.state.sync_status, SyncStatus::Synced { .. }));
+        assert_eq!(rt.state.pending_outbox_count(), 0);
+        assert!(rt.state.last_synced_seq() > 0);
     }
 }
