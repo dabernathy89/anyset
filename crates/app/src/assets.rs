@@ -360,13 +360,30 @@ pub fn equipment_asset_key(equipment_id: &str) -> Option<&'static str> {
         "pullup_bar" => Some("images/equipment/pull-up-bar.webp"),
         "dip_station" => Some("images/equipment/dip-station.webp"),
         "preacher_bench" => Some("images/equipment/preacher-curl-machine.webp"),
-        "cable_stack" | "seated_cable_row" => Some("images/equipment/cable.webp"),
+        "back_extension" => Some("images/equipment/back-extension-machine.webp"),
+        "cable_stack" => Some("images/equipment/cable.webp"),
         "lat_pulldown" => Some("images/equipment/lat-pulldown-machine.webp"),
+        "seated_cable_row" => Some("images/equipment/seated-row-machine.webp"),
         "leg_press" => Some("images/equipment/leg-press.webp"),
+        "hack_squat" => Some("images/equipment/hack-squat.webp"),
         "leg_extension" => Some("images/equipment/leg-extension.webp"),
         "leg_curl" => Some("images/equipment/leg-curl.webp"),
+        "chest_press_machine" => Some("images/equipment/chest-press-machine.webp"),
+        "pec_deck" => Some("images/equipment/pec-deck.webp"),
+        "calf_raise_machine" => Some("images/equipment/standing-calf-raise-machine.webp"),
+        "selectorized_machine" => Some("images/equipment/shoulder-press-machine.webp"),
+        "plate_loaded_machine" => Some("images/equipment/plate-loaded-dip-machine.webp"),
         "resistance_bands" => Some("images/equipment/resistance-band.webp"),
         "suspension_trainer" => Some("images/equipment/suspension-trainer.webp"),
+        "sled_turf" => Some("images/equipment/sled.webp"),
+        "ski_erg" => Some("images/equipment/ski-erg.webp"),
+        "rower" => Some("images/equipment/rower.webp"),
+        "wall_ball" => Some("images/equipment/wall-ball.webp"),
+        "sandbag" => Some("images/equipment/sandbag.webp"),
+        "plyo_box" => Some("images/equipment/plyo-box.webp"),
+        "air_bike" => Some("images/equipment/air-bike.webp"),
+        "treadmill" => Some("images/equipment/treadmill.webp"),
+        "accessories" => Some("images/equipment/ab-wheel.webp"),
         _ => None,
     }
 }
@@ -527,10 +544,50 @@ mod tests {
             assert!(icon.error().is_none());
         }
 
-        // Hyrox stations without RepDB equipment WebPs gracefully return None + fallback badge
-        for hyrox_id in ["sled_turf", "ski_erg", "rower"] {
-            assert!(loader.equipment_image(hyrox_id, 44.0, 2.0).is_none());
-            assert!(!equipment_fallback_code(hyrox_id).is_empty());
+        // Equipment without a RepDB photo (e.g. power_rack) gracefully returns None + fallback badge
+        assert!(loader.equipment_image("power_rack", 44.0, 2.0).is_none());
+        assert_eq!(equipment_fallback_code("power_rack"), "RACK");
+
+        // When the full 708-exercise RepDB dataset is present, verify 100% exercise & Hyrox coverage
+        if loader.bundled_count() >= 1200 {
+            let bw_squat = catalog
+                .get("bodyweight-squat")
+                .expect("bodyweight-squat present");
+            let bw_start = loader
+                .exercise_start_image(Some(bw_squat), "bodyweight-squat", 180.0, 2.0)
+                .expect("bundled bodyweight-squat start illustration");
+            let bw_peak = loader
+                .exercise_peak_image(Some(bw_squat), "bodyweight-squat", 180.0, 2.0)
+                .expect("bundled bodyweight-squat peak illustration");
+            assert_eq!(bw_start.wait().expect("decode bodyweight-squat start"), [360, 360]);
+            assert_eq!(bw_peak.wait().expect("decode bodyweight-squat peak"), [360, 360]);
+
+            for hyrox_id in [
+                "sled_turf",
+                "ski_erg",
+                "rower",
+                "wall_ball",
+                "sandbag",
+                "plyo_box",
+                "air_bike",
+                "treadmill",
+                "seated_cable_row",
+            ] {
+                let icon = loader
+                    .equipment_image(hyrox_id, 44.0, 2.0)
+                    .unwrap_or_else(|| panic!("expected full-pack equipment icon for {hyrox_id}"));
+                assert_eq!(icon.wait().expect("decode hyrox equipment WebP"), [88, 88]);
+            }
+
+            let missing: Vec<&str> = catalog
+                .all()
+                .filter(|spec| loader.resolve_exercise_start_key(Some(spec), &spec.id).is_none())
+                .map(|spec| spec.id.as_str())
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "expected all 708 RepDB exercises to resolve bundled illustrations, missing: {missing:?}"
+            );
         }
 
         // Raw WebP header sanity check

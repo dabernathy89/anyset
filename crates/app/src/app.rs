@@ -2716,7 +2716,7 @@ mod tests {
             .expect("dumbbell toggle stays visible alongside icon faceplate");
         assert!(dx < 395.0, "dumbbell toggle overflowed right edge: x={dx}");
 
-        // 4) Add Equipment sheet: bundled icons + graceful Warm Bone fallback for Hyrox stations
+        // 4) Add Equipment sheet: bundled icons + graceful Warm Bone fallback for unmapped stations
         tap(&mut rt, "eq_add_gear_btn", 0.5);
         assert_eq!(rt.state.overlay, Overlay::AddEquipment);
         if has_bundle {
@@ -2724,10 +2724,16 @@ mod tests {
         } else {
             assert!(rt.find("add_eq_icon_olympic_barbell_fallback").is_some());
         }
-        // Scroll down to Hyrox & Conditioning items (sled_turf has no RepDB equipment WebP -> fallback)
+        // power_rack has no RepDB equipment photo -> renders Warm Bone RACK fallback badge
+        assert!(rt.find("add_eq_icon_power_rack_fallback").is_some());
+        // Scroll down to Hyrox & Conditioning items (sled_turf renders WebP when full pack is bundled)
         rt.wheel(200.0, 400.0, -1400.0);
         rt.frame(0.55);
-        assert!(rt.find("add_eq_icon_sled_turf_fallback").is_some());
+        if rt.state.assets.equipment_image("sled_turf", 42.0, 2.0).is_some() {
+            assert!(rt.find("add_eq_icon_sled_turf_img").is_some());
+        } else {
+            assert!(rt.find("add_eq_icon_sled_turf_fallback").is_some());
+        }
         rt.key(rune::Key::Escape.into());
         rt.frame(0.6);
         assert_eq!(rt.state.overlay, Overlay::None);
