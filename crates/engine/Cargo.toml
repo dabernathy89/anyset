@@ -1,0 +1,12 @@
+[package]
+name = "anyset-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyset-domain = { path = "../domain" }
+anyset-catalog = { path = "../catalog" }
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,0 +1,1262 @@
+//! Local-first SQLite persistence, atomic outbox queue, and idempotent remote op projection
+//! matching Cloudflare `UserLiftingDO` schema and payload contracts.
+
+use std::path::Path;
+
+use anyset_domain::{
+    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExecutionMode, Location, LocationEquipment,
+    MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession, WorkoutSet,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid op payload for {entity_type}: {reason}")]
+    InvalidPayload { entity_type: String, reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyRemoteResult {
+    pub applied_count: usize,
+    pub deduped_count: usize,
+    pub latest_seq: i64,
+}
+
+pub struct LocalStore {
+    conn: Connection,
+    client_id: String,
+}
+
+impl LocalStore {
+    pub fn open(path: &Path, client_id: impl Into<String>) -> Result<Self, StorageError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let store = Self {
+            conn,
+            client_id: client_id.into(),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory(client_id: impl Into<String>) -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let store = Self {
+            conn,
+            client_id: client_id.into(),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    fn init_schema(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS locations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS location_equipment (
+                location_id TEXT NOT NULL REFERENCES locations(id) ON DELETE CASCADE,
+                equipment_id TEXT NOT NULL,
+                available INTEGER NOT NULL DEFAULT 1,
+                load_model TEXT NOT NULL,
+                constraint_json TEXT NOT NULL,
+                custom_photo_uri TEXT,
+                notes TEXT,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (location_id, equipment_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS muscle_targets (
+                muscle_id TEXT PRIMARY KEY,
+                weekly_min_sets REAL NOT NULL,
+                weekly_target_sets REAL NOT NULL,
+                priority_weight REAL NOT NULL DEFAULT 1.0,
+                recovery_hours REAL NOT NULL DEFAULT 48.0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workout_sessions (
+                id TEXT PRIMARY KEY,
+                location_id TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                target_duration_min INTEGER NOT NULL,
+                recommended_split TEXT NOT NULL,
+                chosen_split TEXT NOT NULL,
+                include_warmup INTEGER NOT NULL DEFAULT 1,
+                include_stretch INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS exercise_blocks (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                block_order INTEGER NOT NULL,
+                execution_mode TEXT NOT NULL,
+                group_label TEXT,
+                group_slot INTEGER,
+                transition_sec INTEGER,
+                planned_exercise_id TEXT NOT NULL,
+                cap_adaptation_json TEXT,
+                tempo_cue TEXT,
+                burst_target_count INTEGER,
+                block_time_cap_sec INTEGER,
+                rest_between_sets_sec INTEGER NOT NULL,
+                intra_set_rest_sec INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS workout_sets (
+                id TEXT PRIMARY KEY,
+                block_id TEXT NOT NULL,
+                exercise_id TEXT NOT NULL,
+                set_index INTEGER NOT NULL,
+                set_kind TEXT NOT NULL,
+                target_weight_lb REAL,
+                target_reps_min INTEGER,
+                target_reps_max INTEGER,
+                target_rir REAL,
+                actual_weight_lb REAL,
+                actual_reps INTEGER,
+                actual_rir REAL,
+                target_distance_m REAL,
+                target_duration_sec REAL,
+                target_pace_sec_per_km REAL,
+                actual_distance_m REAL,
+                actual_duration_sec REAL,
+                actual_pace_sec_per_km REAL,
+                actual_watts REAL,
+                actual_calories REAL,
+                actual_rpe REAL,
+                actual_rest_sec INTEGER,
+                completed_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS local_outbox (
+                local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                op_id TEXT UNIQUE NOT NULL,
+                client_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                synced INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS applied_ops (
+                op_id TEXT PRIMARY KEY,
+                applied_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_blocks_session ON exercise_blocks(session_id);
+            CREATE INDEX IF NOT EXISTS idx_sets_block ON workout_sets(block_id);
+            CREATE INDEX IF NOT EXISTS idx_sets_exercise ON workout_sets(exercise_id);
+            CREATE INDEX IF NOT EXISTS idx_sets_completed ON workout_sets(completed_at);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_location(&mut self, loc: &Location) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(loc)?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "location",
+            "upsert",
+            payload_json,
+            loc.updated_at,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO locations (id, name, kind, is_default, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                loc.id,
+                loc.name,
+                loc.kind,
+                if loc.is_default { 1 } else { 0 },
+                loc.updated_at
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn upsert_location_equipment(
+        &mut self,
+        eq: &LocationEquipment,
+    ) -> Result<SyncOp, StorageError> {
+        let constraint_json = serde_json::to_string(&eq.constraint)?;
+        let load_model = eq.constraint.load_model_tag();
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "location_id": eq.location_id,
+            "equipment_id": eq.equipment_id,
+            "available": eq.available,
+            "load_model": load_model,
+            "constraint_json": constraint_json,
+            "custom_photo_uri": eq.custom_photo_uri,
+            "notes": eq.notes,
+            "updated_at": eq.updated_at,
+        }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "location_equipment",
+            "upsert",
+            payload_json,
+            eq.updated_at,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO location_equipment
+             (location_id, equipment_id, available, load_model, constraint_json, custom_photo_uri, notes, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                eq.location_id,
+                eq.equipment_id,
+                if eq.available { 1 } else { 0 },
+                load_model,
+                constraint_json,
+                eq.custom_photo_uri,
+                eq.notes,
+                eq.updated_at,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn upsert_muscle_target(&mut self, target: &MuscleTarget) -> Result<SyncOp, StorageError> {
+        let muscle_id = enum_to_snake(&target.muscle)?;
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "muscle_id": muscle_id,
+            "weekly_min_sets": target.weekly_min_sets,
+            "weekly_target_sets": target.weekly_target_sets,
+            "priority_weight": target.priority_weight,
+            "recovery_hours": target.recovery_hours,
+            "updated_at": target.updated_at,
+        }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "muscle_target",
+            "upsert",
+            payload_json,
+            target.updated_at,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO muscle_targets
+             (muscle_id, weekly_min_sets, weekly_target_sets, priority_weight, recovery_hours, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                muscle_id,
+                target.weekly_min_sets,
+                target.weekly_target_sets,
+                target.priority_weight,
+                target.recovery_hours,
+                target.updated_at,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn upsert_workout_session(
+        &mut self,
+        session: &WorkoutSession,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(session)?;
+        let rec_split = enum_to_snake(&session.recommended_split)?;
+        let chosen_split = enum_to_snake(&session.chosen_split)?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "workout_session",
+            "upsert",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO workout_sessions
+             (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                session.id,
+                session.location_id,
+                session.started_at,
+                session.ended_at,
+                session.target_duration_min,
+                rec_split,
+                chosen_split,
+                if session.include_warmup { 1 } else { 0 },
+                if session.include_stretch { 1 } else { 0 },
+                session.status,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn upsert_exercise_block(
+        &mut self,
+        block: &ExerciseBlock,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let execution_mode = enum_to_snake(&block.execution_mode)?;
+        let cap_adaptation_json = match &block.cap_adaptation {
+            Some(c) => Some(serde_json::to_string(c)?),
+            None => None,
+        };
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "id": block.id,
+            "session_id": block.session_id,
+            "block_order": block.block_order,
+            "execution_mode": execution_mode,
+            "group_label": block.group_label,
+            "group_slot": block.group_slot,
+            "transition_sec": block.transition_sec,
+            "planned_exercise_id": block.planned_exercise_id,
+            "cap_adaptation_json": cap_adaptation_json,
+            "tempo_cue": block.tempo_cue,
+            "burst_target_count": block.burst_target_count,
+            "block_time_cap_sec": block.block_time_cap_sec,
+            "rest_between_sets_sec": block.rest_between_sets_sec,
+            "intra_set_rest_sec": block.intra_set_rest_sec,
+        }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "exercise_block",
+            "upsert",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO exercise_blocks
+             (id, session_id, block_order, execution_mode, group_label, group_slot, transition_sec, planned_exercise_id, cap_adaptation_json, tempo_cue, burst_target_count, block_time_cap_sec, rest_between_sets_sec, intra_set_rest_sec)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                block.id,
+                block.session_id,
+                block.block_order,
+                execution_mode,
+                block.group_label,
+                block.group_slot,
+                block.transition_sec,
+                block.planned_exercise_id,
+                cap_adaptation_json,
+                block.tempo_cue,
+                block.burst_target_count,
+                block.block_time_cap_sec,
+                block.rest_between_sets_sec,
+                block.intra_set_rest_sec,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn upsert_workout_set(
+        &mut self,
+        set: &WorkoutSet,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(set)?;
+        let set_kind = enum_to_snake(&set.set_kind)?;
+        let op = SyncOp::new(&self.client_id, "workout_set", "upsert", payload_json, now);
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO workout_sets
+             (id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            params![
+                set.id,
+                set.block_id,
+                set.exercise_id,
+                set.set_index,
+                set_kind,
+                set.target_weight_lb,
+                set.target_reps_min,
+                set.target_reps_max,
+                set.target_rir,
+                set.actual_weight_lb,
+                set.actual_reps,
+                set.actual_rir,
+                set.target_distance_m,
+                set.target_duration_sec,
+                set.target_pace_sec_per_km,
+                set.actual_distance_m,
+                set.actual_duration_sec,
+                set.actual_pace_sec_per_km,
+                set.actual_watts,
+                set.actual_calories,
+                set.actual_rpe,
+                set.actual_rest_sec,
+                set.completed_at,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
+    /// into local SQLite without re-enqueuing them into `local_outbox`.
+    pub fn apply_remote_ops(
+        &mut self,
+        ops: &[SyncOp],
+        latest_seq: i64,
+    ) -> Result<ApplyRemoteResult, StorageError> {
+        let tx = self.conn.transaction()?;
+        let mut applied_count = 0usize;
+        let mut deduped_count = 0usize;
+
+        for op in ops {
+            let already_applied: Option<String> = tx
+                .query_row(
+                    "SELECT op_id FROM applied_ops WHERE op_id = ?1",
+                    params![op.op_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if already_applied.is_some() {
+                deduped_count += 1;
+                continue;
+            }
+
+            // Also mark any matching local outbox entry as synced if echoed back from server
+            tx.execute(
+                "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
+                params![op.op_id],
+            )?;
+
+            project_remote_op(&tx, op)?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO applied_ops (op_id, applied_at) VALUES (?1, ?2)",
+                params![op.op_id, op.created_at],
+            )?;
+            applied_count += 1;
+        }
+
+        let current_seq: i64 = tx
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = 'last_seq'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        let next_seq = current_seq.max(latest_seq);
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', ?1)",
+            params![next_seq.to_string()],
+        )?;
+        tx.commit()?;
+
+        Ok(ApplyRemoteResult {
+            applied_count,
+            deduped_count,
+            latest_seq: next_seq,
+        })
+    }
+
+    pub fn list_locations(&self) -> Result<Vec<Location>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, kind, is_default, updated_at FROM locations ORDER BY is_default DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Location {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                is_default: row.get::<_, i64>(3)? != 0,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_location_equipment(
+        &self,
+        location_id: &str,
+    ) -> Result<Vec<LocationEquipment>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT location_id, equipment_id, available, constraint_json, custom_photo_uri, notes, updated_at
+             FROM location_equipment
+             WHERE location_id = ?1
+             ORDER BY equipment_id",
+        )?;
+        let rows = stmt.query_map(params![location_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (location_id, equipment_id, available, cjson, custom_photo_uri, notes, updated_at) =
+                r?;
+            let constraint: EquipmentConstraint = serde_json::from_str(&cjson)?;
+            out.push(LocationEquipment {
+                location_id,
+                equipment_id,
+                available,
+                constraint,
+                custom_photo_uri,
+                notes,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_muscle_targets(&self) -> Result<Vec<MuscleTarget>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT muscle_id, weekly_min_sets, weekly_target_sets, priority_weight, recovery_hours, updated_at
+             FROM muscle_targets
+             ORDER BY muscle_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f32>(1)?,
+                row.get::<_, f32>(2)?,
+                row.get::<_, f32>(3)?,
+                row.get::<_, f32>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (mid, min_s, tgt_s, pw, rh, upd) = r?;
+            let muscle: MuscleGroup = serde_json::from_str(&format!("\"{mid}\""))?;
+            out.push(MuscleTarget {
+                muscle,
+                weekly_min_sets: min_s,
+                weekly_target_sets: tgt_s,
+                priority_weight: pw,
+                recovery_hours: rh,
+                updated_at: upd,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_workout_sessions(&self) -> Result<Vec<WorkoutSession>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status
+             FROM workout_sessions
+             ORDER BY started_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let rec: String = row.get(5)?;
+            let chosen: String = row.get(6)?;
+            Ok(WorkoutSession {
+                id: row.get(0)?,
+                location_id: row.get(1)?,
+                started_at: row.get(2)?,
+                ended_at: row.get(3)?,
+                target_duration_min: row.get(4)?,
+                recommended_split: serde_json::from_str(&format!("\"{rec}\""))
+                    .unwrap_or(SplitKind::FullBody),
+                chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
+                    .unwrap_or(SplitKind::FullBody),
+                include_warmup: row.get::<_, i64>(7)? != 0,
+                include_stretch: row.get::<_, i64>(8)? != 0,
+                status: row.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_exercise_blocks(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ExerciseBlock>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, block_order, execution_mode, group_label, group_slot, transition_sec, planned_exercise_id, cap_adaptation_json, tempo_cue, burst_target_count, block_time_cap_sec, rest_between_sets_sec, intra_set_rest_sec
+             FROM exercise_blocks
+             WHERE session_id = ?1
+             ORDER BY block_order ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u16>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<u8>>(5)?,
+                row.get::<_, Option<u16>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<u8>>(10)?,
+                row.get::<_, Option<u32>>(11)?,
+                row.get::<_, u16>(12)?,
+                row.get::<_, Option<u16>>(13)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (
+                id,
+                session_id,
+                block_order,
+                mode_str,
+                group_label,
+                group_slot,
+                transition_sec,
+                planned_exercise_id,
+                cap_json,
+                tempo_cue,
+                burst_target_count,
+                block_time_cap_sec,
+                rest_between_sets_sec,
+                intra_set_rest_sec,
+            ) = r?;
+            let execution_mode = serde_json::from_str::<ExecutionMode>(&format!("\"{mode_str}\""))
+                .unwrap_or(ExecutionMode::Sequential);
+            let cap_adaptation = match cap_json {
+                Some(raw) => Some(serde_json::from_str::<CapAdaptation>(&raw)?),
+                None => None,
+            };
+            out.push(ExerciseBlock {
+                id,
+                session_id,
+                block_order,
+                execution_mode,
+                group_label,
+                group_slot,
+                transition_sec,
+                planned_exercise_id,
+                cap_adaptation,
+                tempo_cue,
+                burst_target_count,
+                block_time_cap_sec,
+                rest_between_sets_sec,
+                intra_set_rest_sec,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_sets_for_block(&self, block_id: &str) -> Result<Vec<WorkoutSet>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
+             FROM workout_sets
+             WHERE block_id = ?1
+             ORDER BY set_index ASC",
+        )?;
+        let rows = stmt.query_map(params![block_id], map_workout_set_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_sets_since(&self, since_epoch_sec: i64) -> Result<Vec<WorkoutSet>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
+             FROM workout_sets
+             WHERE completed_at >= ?1
+             ORDER BY completed_at ASC",
+        )?;
+        let rows = stmt.query_map(params![since_epoch_sec], map_workout_set_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn pending_outbox(&self, limit: usize) -> Result<Vec<SyncOp>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, client_id, entity_type, action, payload_json, created_at
+             FROM local_outbox
+             WHERE synced = 0
+             ORDER BY local_seq ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(SyncOp {
+                op_id: row.get(0)?,
+                client_id: row.get(1)?,
+                entity_type: row.get(2)?,
+                action: row.get(3)?,
+                payload_json: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn mark_outbox_synced(
+        &mut self,
+        op_ids: &[String],
+        latest_seq: i64,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        for id in op_ids {
+            tx.execute(
+                "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', ?1)",
+            params![latest_seq.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn last_synced_seq(&self) -> Result<i64, StorageError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = 'last_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    }
+}
+
+fn enum_to_snake<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
+    let v = serde_json::to_value(val)?;
+    Ok(v.as_str().unwrap_or_default().to_string())
+}
+
+fn map_workout_set_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSet, rusqlite::Error> {
+    let kind_str: String = row.get(4)?;
+    let set_kind = serde_json::from_str::<SetKind>(&format!("\"{kind_str}\""))
+        .unwrap_or(SetKind::Working);
+    Ok(WorkoutSet {
+        id: row.get(0)?,
+        block_id: row.get(1)?,
+        exercise_id: row.get(2)?,
+        set_index: row.get(3)?,
+        set_kind,
+        target_weight_lb: row.get(5)?,
+        target_reps_min: row.get(6)?,
+        target_reps_max: row.get(7)?,
+        target_rir: row.get(8)?,
+        actual_weight_lb: row.get(9)?,
+        actual_reps: row.get(10)?,
+        actual_rir: row.get(11)?,
+        target_distance_m: row.get(12)?,
+        target_duration_sec: row.get(13)?,
+        target_pace_sec_per_km: row.get(14)?,
+        actual_distance_m: row.get(15)?,
+        actual_duration_sec: row.get(16)?,
+        actual_pace_sec_per_km: row.get(17)?,
+        actual_watts: row.get(18)?,
+        actual_calories: row.get(19)?,
+        actual_rpe: row.get(20)?,
+        actual_rest_sec: row.get(21)?,
+        completed_at: row.get(22)?,
+    })
+}
+
+fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), StorageError> {
+    let p: serde_json::Value = serde_json::from_str(&op.payload_json)?;
+    let req_str = |k: &str| -> Result<String, StorageError> {
+        p.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| StorageError::InvalidPayload {
+                entity_type: op.entity_type.clone(),
+                reason: format!("missing string field `{k}`"),
+            })
+    };
+
+    match op.entity_type.as_str() {
+        "location" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM locations WHERE id = ?1", params![id])?;
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO locations (id, name, kind, is_default, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    req_str("name")?,
+                    p.get("kind").and_then(|v| v.as_str()).unwrap_or("custom"),
+                    if p.get("is_default").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                    p.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at),
+                ],
+            )?;
+        }
+        "location_equipment" => {
+            let location_id = req_str("location_id")?;
+            let equipment_id = req_str("equipment_id")?;
+            if op.action == "delete" {
+                tx.execute(
+                    "DELETE FROM location_equipment WHERE location_id = ?1 AND equipment_id = ?2",
+                    params![location_id, equipment_id],
+                )?;
+                return Ok(());
+            }
+            let constraint_json = match p.get("constraint_json").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => serde_json::to_string(p.get("constraint").unwrap_or(&serde_json::json!({})))?,
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO location_equipment
+                 (location_id, equipment_id, available, load_model, constraint_json, custom_photo_uri, notes, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    location_id,
+                    equipment_id,
+                    if p.get("available").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 },
+                    p.get("load_model").and_then(|v| v.as_str()).unwrap_or("station"),
+                    constraint_json,
+                    p.get("custom_photo_uri").and_then(|v| v.as_str()),
+                    p.get("notes").and_then(|v| v.as_str()),
+                    p.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at),
+                ],
+            )?;
+        }
+        "muscle_target" => {
+            let muscle_id = p
+                .get("muscle_id")
+                .or_else(|| p.get("muscle"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| StorageError::InvalidPayload {
+                    entity_type: op.entity_type.clone(),
+                    reason: "missing `muscle_id`".into(),
+                })?;
+            if op.action == "delete" {
+                tx.execute(
+                    "DELETE FROM muscle_targets WHERE muscle_id = ?1",
+                    params![muscle_id],
+                )?;
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO muscle_targets
+                 (muscle_id, weekly_min_sets, weekly_target_sets, priority_weight, recovery_hours, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    muscle_id,
+                    p.get("weekly_min_sets").and_then(|v| v.as_f64()).unwrap_or(6.0),
+                    p.get("weekly_target_sets").and_then(|v| v.as_f64()).unwrap_or(12.0),
+                    p.get("priority_weight").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                    p.get("recovery_hours").and_then(|v| v.as_f64()).unwrap_or(48.0),
+                    p.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at),
+                ],
+            )?;
+        }
+        "workout_session" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM workout_sessions WHERE id = ?1", params![id])?;
+                return Ok(());
+            }
+            let rec = p
+                .get("recommended_split")
+                .and_then(|v| v.as_str())
+                .unwrap_or("full_body");
+            let chosen = p
+                .get("chosen_split")
+                .and_then(|v| v.as_str())
+                .unwrap_or(rec);
+            tx.execute(
+                "INSERT OR REPLACE INTO workout_sessions
+                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    req_str("location_id")?,
+                    p.get("started_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at),
+                    p.get("ended_at").and_then(|v| v.as_i64()),
+                    p.get("target_duration_min").and_then(|v| v.as_i64()).unwrap_or(45),
+                    rec,
+                    chosen,
+                    if p.get("include_warmup").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 },
+                    if p.get("include_stretch").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                    p.get("status").and_then(|v| v.as_str()).unwrap_or("active"),
+                ],
+            )?;
+        }
+        "exercise_block" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM exercise_blocks WHERE id = ?1", params![id])?;
+                return Ok(());
+            }
+            let cap_json = match p.get("cap_adaptation_json").and_then(|v| v.as_str()) {
+                Some(s) => Some(s.to_string()),
+                None => match p.get("cap_adaptation") {
+                    Some(v) if !v.is_null() => Some(serde_json::to_string(v)?),
+                    _ => None,
+                },
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO exercise_blocks
+                 (id, session_id, block_order, execution_mode, group_label, group_slot, transition_sec, planned_exercise_id, cap_adaptation_json, tempo_cue, burst_target_count, block_time_cap_sec, rest_between_sets_sec, intra_set_rest_sec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    id,
+                    req_str("session_id")?,
+                    p.get("block_order").and_then(|v| v.as_i64()).unwrap_or(0),
+                    p.get("execution_mode").and_then(|v| v.as_str()).unwrap_or("sequential"),
+                    p.get("group_label").and_then(|v| v.as_str()),
+                    p.get("group_slot").and_then(|v| v.as_i64()),
+                    p.get("transition_sec").and_then(|v| v.as_i64()),
+                    req_str("planned_exercise_id")?,
+                    cap_json,
+                    p.get("tempo_cue").and_then(|v| v.as_str()),
+                    p.get("burst_target_count").and_then(|v| v.as_i64()),
+                    p.get("block_time_cap_sec").and_then(|v| v.as_i64()),
+                    p.get("rest_between_sets_sec").and_then(|v| v.as_i64()).unwrap_or(90),
+                    p.get("intra_set_rest_sec").and_then(|v| v.as_i64()),
+                ],
+            )?;
+        }
+        "workout_set" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM workout_sets WHERE id = ?1", params![id])?;
+                return Ok(());
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO workout_sets
+                 (id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                params![
+                    id,
+                    req_str("block_id")?,
+                    req_str("exercise_id")?,
+                    p.get("set_index").and_then(|v| v.as_i64()).unwrap_or(0),
+                    p.get("set_kind").and_then(|v| v.as_str()).unwrap_or("working"),
+                    p.get("target_weight_lb").and_then(|v| v.as_f64()),
+                    p.get("target_reps_min").and_then(|v| v.as_i64()),
+                    p.get("target_reps_max").and_then(|v| v.as_i64()),
+                    p.get("target_rir").and_then(|v| v.as_f64()),
+                    p.get("actual_weight_lb").and_then(|v| v.as_f64()),
+                    p.get("actual_reps").and_then(|v| v.as_i64()),
+                    p.get("actual_rir").and_then(|v| v.as_f64()),
+                    p.get("target_distance_m").and_then(|v| v.as_f64()),
+                    p.get("target_duration_sec").and_then(|v| v.as_f64()),
+                    p.get("target_pace_sec_per_km").and_then(|v| v.as_f64()),
+                    p.get("actual_distance_m").and_then(|v| v.as_f64()),
+                    p.get("actual_duration_sec").and_then(|v| v.as_f64()),
+                    p.get("actual_pace_sec_per_km").and_then(|v| v.as_f64()),
+                    p.get("actual_watts").and_then(|v| v.as_f64()),
+                    p.get("actual_calories").and_then(|v| v.as_f64()),
+                    p.get("actual_rpe").and_then(|v| v.as_f64()),
+                    p.get("actual_rest_sec").and_then(|v| v.as_i64()),
+                    p.get("completed_at").and_then(|v| v.as_i64()),
+                ],
+            )?;
+        }
+        other => {
+            return Err(StorageError::InvalidPayload {
+                entity_type: other.to_string(),
+                reason: "unknown entity_type".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn insert_outbox(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "INSERT INTO local_outbox (op_id, client_id, entity_type, action, payload_json, created_at, synced)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        params![
+            op.op_id,
+            op.client_id,
+            op.entity_type,
+            op.action,
+            op.payload_json,
+            op.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyset_domain::{BandSpec, BandUses, CapStrategy};
+
+    #[test]
+    fn atomic_writes_populate_domain_tables_and_outbox_in_sync() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        let loc = Location {
+            id: "loc-home".into(),
+            name: "Home Gym".into(),
+            kind: "home".into(),
+            is_default: true,
+            updated_at: 1000,
+        };
+        let op1 = store.upsert_location(&loc).unwrap();
+
+        let bands = LocationEquipment {
+            location_id: "loc-home".into(),
+            equipment_id: "resistance_bands".into(),
+            available: true,
+            constraint: EquipmentConstraint::ResistanceBands {
+                bands: vec![BandSpec {
+                    id: "b1".into(),
+                    effective_lb: 35.0,
+                    min_lb: Some(25.0),
+                    max_lb: Some(50.0),
+                    color_tag: None,
+                    count: 1,
+                }],
+                allow_stacking: true,
+                uses: BandUses {
+                    standalone: true,
+                    assistance: true,
+                    cap_boost: true,
+                },
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1001,
+        };
+        let op2 = store.upsert_location_equipment(&bands).unwrap();
+
+        let set = WorkoutSet {
+            id: "set-1".into(),
+            block_id: "blk-1".into(),
+            exercise_id: "dumbbell-floor-press".into(),
+            set_index: 1,
+            set_kind: SetKind::Working,
+            target_weight_lb: Some(110.0),
+            target_reps_min: Some(10),
+            target_reps_max: Some(12),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(110.0),
+            actual_reps: Some(12),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: Some(120),
+            completed_at: Some(1050),
+        };
+        let op3 = store.upsert_workout_set(&set, 1050).unwrap();
+
+        let pending = store.pending_outbox(50).unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].op_id, op1.op_id);
+        assert_eq!(pending[1].op_id, op2.op_id);
+        assert_eq!(pending[2].op_id, op3.op_id);
+
+        let eq = store.list_location_equipment("loc-home").unwrap();
+        assert_eq!(eq.len(), 1);
+        assert_eq!(eq[0].constraint.available_settings_lb(), vec![35.0]);
+
+        let sets = store.list_sets_since(1000).unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].exercise_id, "dumbbell-floor-press");
+
+        store
+            .mark_outbox_synced(&[op1.op_id, op2.op_id, op3.op_id], 3)
+            .unwrap();
+        assert_eq!(store.pending_outbox(50).unwrap().len(), 0);
+        assert_eq!(store.last_synced_seq().unwrap(), 3);
+    }
+
+    #[test]
+    fn two_device_sync_round_trip_is_lossless_and_idempotent() {
+        let mut device_a = LocalStore::open_in_memory("pixel-9").unwrap();
+        let mut device_b = LocalStore::open_in_memory("pixel-tablet").unwrap();
+
+        device_a
+            .upsert_location(&Location {
+                id: "loc-home".into(),
+                name: "Home Gym".into(),
+                kind: "home".into(),
+                is_default: true,
+                updated_at: 2000,
+            })
+            .unwrap();
+
+        device_a
+            .upsert_location_equipment(&LocationEquipment {
+                location_id: "loc-home".into(),
+                equipment_id: "dumbbell_pair".into(),
+                available: true,
+                constraint: EquipmentConstraint::FreeWeight {
+                    per_hand: true,
+                    min_lb: 5.0,
+                    max_lb: 55.0,
+                    increment_lb: 5.0,
+                    discrete_lb: None,
+                },
+                custom_photo_uri: None,
+                notes: Some("55 lb cap per hand".into()),
+                updated_at: 2001,
+            })
+            .unwrap();
+
+        device_a
+            .upsert_muscle_target(&MuscleTarget::standard(MuscleGroup::Chest, 2002))
+            .unwrap();
+
+        device_a
+            .upsert_workout_session(
+                &WorkoutSession {
+                    id: "sess-1".into(),
+                    location_id: "loc-home".into(),
+                    started_at: 2010,
+                    ended_at: None,
+                    target_duration_min: 45,
+                    recommended_split: SplitKind::Lower,
+                    chosen_split: SplitKind::FullBody,
+                    include_warmup: true,
+                    include_stretch: true,
+                    status: "active".into(),
+                },
+                2010,
+            )
+            .unwrap();
+
+        device_a
+            .upsert_exercise_block(
+                &ExerciseBlock {
+                    id: "blk-1".into(),
+                    session_id: "sess-1".into(),
+                    block_order: 0,
+                    execution_mode: ExecutionMode::Sequential,
+                    group_label: None,
+                    group_slot: None,
+                    transition_sec: None,
+                    planned_exercise_id: "db-bench-press".into(),
+                    cap_adaptation: Some(CapAdaptation {
+                        uncapped_setting_lb: 67.5,
+                        capped_setting_lb: 55.0,
+                        baseline_reps: (8, 12),
+                        adapted_reps: (15, 17),
+                        strategy: CapStrategy::RepExpand,
+                        suggested_variation_id: Some("single-arm-dumbbell-bench-press".into()),
+                    }),
+                    tempo_cue: None,
+                    burst_target_count: None,
+                    block_time_cap_sec: None,
+                    rest_between_sets_sec: 120,
+                    intra_set_rest_sec: None,
+                },
+                2011,
+            )
+            .unwrap();
+
+        // Mid-block swap: set 0 is DB bench press, set 1 is DB floor press
+        for (idx, ex) in [(0u16, "db-bench-press"), (1u16, "dumbbell-floor-press")] {
+            device_a
+                .upsert_workout_set(
+                    &WorkoutSet {
+                        id: format!("set-{idx}"),
+                        block_id: "blk-1".into(),
+                        exercise_id: ex.into(),
+                        set_index: idx,
+                        set_kind: SetKind::Working,
+                        target_weight_lb: Some(110.0),
+                        target_reps_min: Some(15),
+                        target_reps_max: Some(17),
+                        target_rir: Some(2.0),
+                        actual_weight_lb: Some(110.0),
+                        actual_reps: Some(16),
+                        actual_rir: Some(2.0),
+                        target_distance_m: None,
+                        target_duration_sec: None,
+                        target_pace_sec_per_km: None,
+                        actual_distance_m: None,
+                        actual_duration_sec: None,
+                        actual_pace_sec_per_km: None,
+                        actual_watts: None,
+                        actual_calories: None,
+                        actual_rpe: None,
+                        actual_rest_sec: Some(120),
+                        completed_at: Some(2050 + idx as i64 * 150),
+                    },
+                    2050 + idx as i64 * 150,
+                )
+                .unwrap();
+        }
+
+        let ops = device_a.pending_outbox(100).unwrap();
+        assert_eq!(ops.len(), 7);
+
+        // Device B applies all ops from server
+        let res1 = device_b.apply_remote_ops(&ops, 7).unwrap();
+        assert_eq!(res1.applied_count, 7);
+        assert_eq!(res1.deduped_count, 0);
+        assert_eq!(res1.latest_seq, 7);
+        assert_eq!(device_b.pending_outbox(100).unwrap().len(), 0);
+
+        // Verify full state parity on Device B
+        assert_eq!(device_b.list_locations().unwrap().len(), 1);
+        assert_eq!(
+            device_b.list_location_equipment("loc-home").unwrap()[0]
+                .constraint
+                .max_setting_lb(),
+            Some(55.0)
+        );
+        assert_eq!(device_b.list_muscle_targets().unwrap().len(), 1);
+        let sessions = device_b.list_workout_sessions().unwrap();
+        assert_eq!(sessions[0].recommended_split, SplitKind::Lower);
+        assert_eq!(sessions[0].chosen_split, SplitKind::FullBody);
+
+        let blocks = device_b.list_exercise_blocks("sess-1").unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].cap_adaptation.as_ref().unwrap().adapted_reps,
+            (15, 17)
+        );
+
+        let sets = device_b.list_sets_for_block("blk-1").unwrap();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].exercise_id, "db-bench-press");
+        assert_eq!(sets[1].exercise_id, "dumbbell-floor-press");
+
+        // Replaying the same ops on Device B is strictly idempotent
+        let res2 = device_b.apply_remote_ops(&ops, 7).unwrap();
+        assert_eq!(res2.applied_count, 0);
+        assert_eq!(res2.deduped_count, 7);
+        assert_eq!(device_b.last_synced_seq().unwrap(), 7);
+    }
+}

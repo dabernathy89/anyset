@@ -1,0 +1,232 @@
+import { env, exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import {
+  CANONICAL_EQUIPMENT,
+  DECISION_MODEL,
+  buildEquipmentDecisionQuestions,
+  runGymEquipmentScan,
+  type DecisionsRunner,
+} from "../src/gemini-decisions";
+import { createWorkerHandler } from "../src/index";
+import type { SnapshotResponse, SyncResponse } from "../src/schema";
+
+describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
+  it("responds to /health", async () => {
+    const res = await exports.default.fetch(new Request("https://anyset.local/health"));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; service: string };
+    expect(body.ok).toBe(true);
+    expect(body.service).toBe("anyset-api");
+  });
+
+  it("persists locations, weighted bands, and mid-block swaps idempotently in DO SQLite", async () => {
+    const userHeader = { "x-anyset-user-id": "user-sync-test", "content-type": "application/json" };
+    const now = Date.now();
+
+    const ops = [
+      {
+        op_id: "op-loc-home",
+        client_id: "pixel-9",
+        entity_type: "location",
+        action: "upsert",
+        created_at: now,
+        payload: { id: "loc-home", name: "Home Gym", kind: "home", is_default: true },
+      },
+      {
+        op_id: "op-eq-bands",
+        client_id: "pixel-9",
+        entity_type: "location_equipment",
+        action: "upsert",
+        created_at: now + 1,
+        payload: {
+          location_id: "loc-home",
+          equipment_id: "resistance_bands",
+          available: true,
+          load_model: "resistance_bands",
+          constraint: {
+            allow_stacking: true,
+            uses: { standalone: true, assistance: true, cap_boost: true },
+            bands: [
+              { id: "b1", effective_lb: 15, color_tag: "red", count: 2 },
+              { id: "b2", effective_lb: 35, color_tag: null, count: 1 },
+            ],
+          },
+        },
+      },
+      {
+        op_id: "op-set-1-press",
+        client_id: "pixel-9",
+        entity_type: "workout_set",
+        action: "upsert",
+        created_at: now + 2,
+        payload: {
+          id: "set-1",
+          block_id: "blk-1",
+          exercise_id: "db-bench-press",
+          set_index: 0,
+          set_kind: "working",
+          actual_weight_lb: 110,
+          actual_reps: 16,
+          actual_rir: 2,
+          completed_at: now + 2,
+        },
+      },
+      {
+        op_id: "op-set-2-swapped-floor",
+        client_id: "pixel-9",
+        entity_type: "workout_set",
+        action: "upsert",
+        created_at: now + 3,
+        payload: {
+          id: "set-2",
+          block_id: "blk-1",
+          exercise_id: "dumbbell-floor-press",
+          set_index: 1,
+          set_kind: "working",
+          actual_weight_lb: 110,
+          actual_reps: 12,
+          actual_rir: 2,
+          completed_at: now + 3,
+        },
+      },
+    ];
+
+    // 1. Initial sync from Phone 1
+    const res1 = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: userHeader,
+        body: JSON.stringify({ client_id: "pixel-9", last_seq: 0, ops }),
+      }),
+    );
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as SyncResponse;
+    expect(body1.accepted_count).toBe(4);
+    expect(body1.deduped_count).toBe(0);
+    expect(body1.latest_seq).toBe(4);
+    expect(body1.new_ops).toHaveLength(4);
+
+    // 2. Retry same batch (simulates flaky gym Wi-Fi) -> 100% deduplicated
+    const resRetry = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: userHeader,
+        body: JSON.stringify({ client_id: "pixel-9", last_seq: 4, ops }),
+      }),
+    );
+    const bodyRetry = (await resRetry.json()) as SyncResponse;
+    expect(bodyRetry.accepted_count).toBe(0);
+    expect(bodyRetry.deduped_count).toBe(4);
+    expect(bodyRetry.new_ops).toHaveLength(0);
+
+    // 3. Snapshot check verifies materialized DO SQLite tables
+    const snapRes = await exports.default.fetch(
+      new Request("https://anyset.local/snapshot", { headers: userHeader }),
+    );
+    const snap = (await snapRes.json()) as SnapshotResponse;
+    expect(snap.latest_seq).toBe(4);
+    expect(snap.locations).toHaveLength(1);
+    expect(snap.location_equipment).toHaveLength(1);
+    expect(snap.workout_sets).toHaveLength(2);
+    expect(snap.workout_sets[0]?.exercise_id).toBe("db-bench-press");
+    expect(snap.workout_sets[1]?.exercise_id).toBe("dumbbell-floor-press");
+  });
+
+  it("isolates Durable Object instances per user", async () => {
+    const stubA = env.USER_LIFTING_DO.getByName("user-iso-a");
+    const stubB = env.USER_LIFTING_DO.getByName("user-iso-b");
+
+    await stubA.syncOps({
+      client_id: "phone-a",
+      last_seq: 0,
+      ops: [
+        {
+          op_id: "op-a-1",
+          client_id: "phone-a",
+          entity_type: "location",
+          action: "upsert",
+          created_at: 1000,
+          payload_json: JSON.stringify({ id: "loc-a", name: "Garage A", kind: "home" }),
+        },
+      ],
+    });
+
+    const snapA = await stubA.getSnapshot();
+    const snapB = await stubB.getSnapshot();
+    expect(snapA.locations).toHaveLength(1);
+    expect(snapB.locations).toHaveLength(0);
+  });
+});
+
+describe("Gemini Decision 2 gym equipment scanner", () => {
+  it("builds batched noul + choice questions including Hyrox equipment", () => {
+    const q = buildEquipmentDecisionQuestions();
+    expect(Object.keys(q).length).toBe(CANONICAL_EQUIPMENT.length + 2);
+    expect(q.has_dumbbell_pair?.type).toBe("noul");
+    expect(q.has_ski_erg?.type).toBe("noul");
+    expect(q.has_sled_turf?.type).toBe("noul");
+    expect(q.has_resistance_bands?.type).toBe("noul");
+    expect(q.dumbbell_max_tier?.type).toBe("choice");
+    expect(q.gym_environment_class?.type).toBe("choice");
+  });
+
+  it("routes calibrated probabilities into auto_added / verify / not_seen tiers and prefills dumbbell cap", async () => {
+    const mockRunner: DecisionsRunner = {
+      async create(params) {
+        expect(params.model).toBe(DECISION_MODEL);
+        expect(params.input.length).toBe(2); // instruction text + 1 image frame
+        return {
+          answers: {
+            has_dumbbell_pair: { type: "noul", noul: 0.96, confidence: 0.96 },
+            has_adjustable_bench: { type: "noul", noul: 0.91, confidence: 0.91 },
+            has_resistance_bands: { type: "noul", noul: 0.62, confidence: 0.62 },
+            has_ski_erg: { type: "noul", noul: 0.04, confidence: 0.96 },
+            dumbbell_max_tier: {
+              type: "choice",
+              choice: "up_to_55lb",
+              confidence: 0.78,
+              probabilities: { up_to_55lb: 0.78, up_to_80lb: 0.16, uncertain: 0.06 },
+            },
+            gym_environment_class: {
+              type: "choice",
+              choice: "home_minimal",
+              confidence: 0.93,
+              probabilities: { home_minimal: 0.93, hotel_apartment: 0.05, commercial_full: 0.02 },
+            },
+          },
+        };
+      },
+    };
+
+    const result = await runGymEquipmentScan(
+      [{ mime_type: "image/jpeg", data_base64: "ZmFrZQ==" }],
+      mockRunner,
+    );
+
+    expect(result.auto_added.map((x) => x.equipment_id)).toEqual([
+      "dumbbell_pair",
+      "adjustable_bench",
+    ]);
+    expect(result.verify.map((x) => x.equipment_id)).toEqual(["resistance_bands"]);
+    expect(result.dumbbell_cap?.estimated_max_per_hand_lb).toBe(55);
+    expect(result.dumbbell_cap?.prefill).toBe(true);
+    expect(result.environment_class?.choice).toBe("home_minimal");
+
+    // Also verify HTTP route wiring through createWorkerHandler
+    const handler = createWorkerHandler({ decisionsRunner: mockRunner });
+    const httpRes = await handler.fetch(
+      new Request("https://anyset.local/vision/scan", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          location_id: "loc-home",
+          frames: [{ mime_type: "image/jpeg", data_base64: "ZmFrZQ==" }],
+        }),
+      }),
+      env,
+    );
+    expect(httpRes.status).toBe(200);
+    const httpBody = (await httpRes.json()) as { auto_added: Array<{ equipment_id: string }> };
+    expect(httpBody.auto_added).toHaveLength(2);
+  });
+});

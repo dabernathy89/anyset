@@ -1,0 +1,14 @@
+[package]
+name = "anyset-app"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+anyset-domain = { path = "../domain" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69" }

@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/openset",
+    "crates/catalog",
+    "crates/engine",
+    "crates/storage",
+    "crates/sync",
+    "crates/vision_bridge",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+uuid = { version = "1", features = ["v7", "serde"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+proptest = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true

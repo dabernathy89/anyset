@@ -1,0 +1,26 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Cloudflare
+node_modules/
+cloudflare/.wrangler/
+cloudflare/.dev.vars
+cloudflare/dist/
+cloudflare/worker-configuration.d.ts
+
+# Android / Build
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Local env & OS
+.env
+.env.local
+.DS_Store
+
+# Raw large downloaded source dumps & generated SQLite seeds (keep curated manifests/licenses tracked)
+data/sources/repdb/exercises.json
+data/sources/repdb/images/
+data/generated/

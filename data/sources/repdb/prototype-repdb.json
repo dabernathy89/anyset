@@ -1,0 +1,1350 @@
+{
+  "exercises": {
+    "press": {
+      "rid": "db-bench-press",
+      "name": "Dumbbell Bench Press",
+      "desc": "A compound chest exercise using dumbbells, allowing a greater range of motion than the barbell bench press.",
+      "primary": [
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Lie on a flat bench holding a dumbbell in each hand at chest level.",
+        "Press the dumbbells up until your arms are fully extended.",
+        "Lower them slowly back to the start.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep wrists neutral throughout.",
+        "Squeeze your chest at the top of the movement."
+      ],
+      "imgs": {
+        "start": "images/flat/db-bench-press-start.webp",
+        "peak": "images/flat/db-bench-press-peak.webp"
+      }
+    },
+    "incline": {
+      "rid": "incline-db-press",
+      "name": "Incline Dumbbell Press",
+      "desc": "An incline pressing movement emphasizing the upper chest.",
+      "primary": [
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Set bench to 30-degree incline and sit back with dumbbells at shoulder level.",
+        "Press dumbbells up and together until arms are fully extended.",
+        "Lower dumbbells back to shoulder level with control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your wrists stacked directly over your elbows.",
+        "Press up without banging the dumbbells together at the top.",
+        "Keep your shoulder blades pulled back against the bench."
+      ],
+      "imgs": {
+        "start": "images/flat/incline-db-press-start.webp",
+        "peak": "images/flat/incline-db-press-peak.webp"
+      }
+    },
+    "floor": {
+      "rid": "dumbbell-floor-press",
+      "name": "Dumbbell Floor Press",
+      "desc": "A dumbbell press performed lying on the floor, restricting the range of motion for joint-friendly pressing.",
+      "primary": [
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Lie on the floor with a dumbbell in each hand at chest level.",
+        "Press the dumbbells upward until arms are extended.",
+        "Lower under control until elbows touch the floor.",
+        "Repeat."
+      ],
+      "tips": [
+        "The floor limits shoulder strain at the bottom.",
+        "Keep wrists stacked over elbows."
+      ],
+      "imgs": {
+        "start": "images/flat/dumbbell-floor-press-start.webp",
+        "peak": "images/flat/dumbbell-floor-press-peak.webp"
+      }
+    },
+    "single": {
+      "rid": "single-arm-dumbbell-bench-press",
+      "name": "Single Arm Dumbbell Bench Press",
+      "desc": "A flat-bench press performed with one dumbbell at a time. The unilateral load trains the chest, shoulder and triceps while the trunk works to keep the body from rotating off the bench.",
+      "primary": [
+        "Pectoralis Major",
+        "Triceps Brachii"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Obliques",
+        "Serratus Anterior"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Lie back on a flat bench with the feet planted on the floor and a dumbbell held at chest level in one hand.",
+        "Rest the free hand on your stomach or hold it out to the side for balance.",
+        "Press the dumbbell up over the chest until the arm is straight.",
+        "Pause briefly at the top without letting the body roll toward the pressing arm.",
+        "Lower the dumbbell slowly to the side of the chest.",
+        "Complete the repetitions on one side, then switch arms."
+      ],
+      "tips": [
+        "Squeeze the glutes and keep the shoulder blades pinned to the bench to resist rotation.",
+        "Lower to the side of the chest, with the elbow about 45 degrees from the body.",
+        "Use a weight you can hold level without twisting; add load only when both sides match."
+      ],
+      "imgs": {
+        "start": "images/flat/single-arm-dumbbell-bench-press-start.webp",
+        "peak": "images/flat/single-arm-dumbbell-bench-press-peak.webp"
+      }
+    },
+    "dipex": {
+      "rid": "dips",
+      "name": "Chest Dips",
+      "desc": "A compound bodyweight exercise targeting the lower chest and triceps.",
+      "primary": [
+        "Pectoralis Major",
+        "Triceps Brachii"
+      ],
+      "secondary": [
+        "Anterior Deltoid"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dip_station",
+      "steps": [
+        "Grip parallel dip bars and lift yourself to the top position with arms locked.",
+        "Lean your torso forward slightly.",
+        "Lower your body by bending your elbows until shoulders are below elbows.",
+        "Press back up to the starting position.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your shoulders pulled down away from your ears.",
+        "Bend your knees and cross your ankles to minimize swinging.",
+        "Stop the descent if you feel pinching in your shoulders."
+      ],
+      "imgs": {
+        "start": "images/flat/dips-start.webp",
+        "peak": "images/flat/dips-peak.webp"
+      }
+    },
+    "bandpush": {
+      "rid": "banded-push-up",
+      "name": "Banded Push-Up",
+      "desc": "A push-up with a resistance band stretched across your upper back and held under your hands. The band adds resistance that grows as you press up, so the top of the movement becomes the hardest part. It trains the chest, the front of the shoulders and the triceps.",
+      "primary": [
+        "Pectoralis Major",
+        "Triceps Brachii"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Serratus Anterior"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "resistance_band",
+      "steps": [
+        "Place a resistance band across your upper back, just below your neck, and hold each end under the palm of the same hand on the floor.",
+        "Start in a high plank with your hands slightly wider than your shoulders and your body in a straight line from head to heels.",
+        "Lower your chest toward the floor by bending your elbows, keeping them at about 45 degrees to your body.",
+        "Press the floor away and straighten your arms against the pull of the band until you are back in the plank.",
+        "Keep your core tight and your hips level during the whole repetition.",
+        "Complete the planned repetitions, or drop to your knees if you cannot keep your body in one line."
+      ],
+      "tips": [
+        "Start with a lighter band; its tension grows toward the top of the press, where a push-up is already hardest.",
+        "Keep the band across your shoulder blades and off your neck.",
+        "Do not let your hips sag or lift; your body should move as one plank."
+      ],
+      "imgs": {
+        "start": "images/flat/banded-push-up-start.webp",
+        "peak": "images/flat/banded-push-up-peak.webp"
+      }
+    },
+    "smithpress": {
+      "rid": "smith-machine-bench-press",
+      "name": "Smith Machine Bench Press",
+      "desc": "A bench press variation in the Smith machine, where the guided bar path adds stability for the chest.",
+      "primary": [
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Triceps Brachii"
+      ],
+      "difficulty": "beginner",
+      "equipment": "smith_machine",
+      "steps": [
+        "Lie on a flat bench set inside a Smith machine.",
+        "Grip the bar slightly wider than shoulder-width and unrack it.",
+        "Lower the bar under control to your mid-chest.",
+        "Pause briefly without bouncing.",
+        "Press the bar back up until your arms are fully extended.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Align the bench so the bar lands at mid-chest, not the neck.",
+        "Keep your shoulder blades pulled back and down against the bench.",
+        "Keep your feet planted and your glutes on the bench."
+      ],
+      "imgs": {
+        "start": "images/flat/smith-machine-bench-press-start.webp",
+        "peak": "images/flat/smith-machine-bench-press-peak.webp"
+      }
+    },
+    "shoulder": {
+      "rid": "seated-db-press",
+      "name": "Seated Dumbbell Shoulder Press",
+      "desc": "A seated pressing movement for the shoulders using dumbbells.",
+      "primary": [
+        "Anterior Deltoid",
+        "Lateral Deltoid"
+      ],
+      "secondary": [
+        "Trapezius",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Sit on a bench with back support, holding dumbbells at shoulder height.",
+        "Press the dumbbells overhead until arms are fully extended.",
+        "Lower the dumbbells back to shoulder level.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your lower back against the pad instead of arching excessively.",
+        "Avoid clanging the dumbbells together at the top.",
+        "Keep your forearms vertical under the dumbbells throughout the press."
+      ],
+      "imgs": {
+        "start": "images/flat/seated-db-press-start.webp",
+        "peak": "images/flat/seated-db-press-peak.webp"
+      }
+    },
+    "arnold": {
+      "rid": "arnold-press",
+      "name": "Arnold Press",
+      "desc": "An overhead press variation rotating the palms from facing the body to facing forward, working the front and side deltoids.",
+      "primary": [
+        "Anterior Deltoid",
+        "Lateral Deltoid"
+      ],
+      "secondary": [
+        "Serratus Anterior",
+        "Trapezius",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Hold a pair of dumbbells at shoulder height with palms facing you.",
+        "Press the dumbbells overhead while rotating your palms to face forward.",
+        "Fully extend your arms at the top without locking the elbows.",
+        "Reverse the motion and rotate back to the start.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Time the palm rotation evenly throughout the press, not all at once.",
+        "Avoid arching your lower back as the weight goes overhead.",
+        "Use a lighter load than a standard press to control the rotation."
+      ],
+      "imgs": {
+        "start": "images/flat/arnold-press-start.webp",
+        "peak": "images/flat/arnold-press-peak.webp"
+      }
+    },
+    "landminepress": {
+      "rid": "landmine-press",
+      "name": "Landmine Press",
+      "desc": "A two-handed shoulder press using one end of a barbell anchored in a landmine attachment, allowing a natural arc that is easier on the shoulder joint.",
+      "primary": [
+        "Anterior Deltoid",
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Serratus Anterior",
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "barbell",
+      "steps": [
+        "Load one end of a barbell into a landmine attachment and load the other end with a plate.",
+        "Stand in a staggered or square stance and cup the sleeve end of the barbell in both hands at chest height.",
+        "Brace your core and press the bar forward and upward along its natural arc.",
+        "Fully extend your arms without locking the elbows, then lower the bar back under control.",
+        "Keep both hands on the bar throughout and repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Keep your torso upright and avoid leaning excessively into the press.",
+        "The angled path makes it more shoulder-friendly than a strict overhead press.",
+        "Use a push-press leg drive for heavier loads."
+      ],
+      "imgs": {
+        "start": "images/flat/landmine-press-start.webp",
+        "peak": "images/flat/landmine-press-peak.webp"
+      }
+    },
+    "row": {
+      "rid": "chest-supported-db-row",
+      "name": "Chest-Supported Dumbbell Row",
+      "desc": "A dumbbell row with chest support to eliminate lower back strain and isolate the back muscles.",
+      "primary": [
+        "Latissimus Dorsi",
+        "Rhomboids"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Posterior Deltoid"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Lie face-down on an incline bench with dumbbells hanging beneath.",
+        "Row the dumbbells up to your sides.",
+        "Squeeze at the top, then lower.",
+        "Repeat."
+      ],
+      "tips": [
+        "The chest support eliminates back fatigue.",
+        "Focus on squeezing the shoulder blades together."
+      ],
+      "imgs": {
+        "start": "images/flat/chest-supported-db-row-start.webp",
+        "peak": "images/flat/chest-supported-db-row-peak.webp"
+      }
+    },
+    "onearm": {
+      "rid": "single-arm-db-row",
+      "name": "Single-Arm Dumbbell Row",
+      "desc": "A unilateral back exercise using a dumbbell for balanced development.",
+      "primary": [
+        "Latissimus Dorsi",
+        "Rhomboids"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Posterior Deltoid"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Place one knee and hand on a bench for support.",
+        "Hold a dumbbell in the other hand with arm extended.",
+        "Pull the dumbbell up toward your hip, squeezing your shoulder blade.",
+        "Lower the dumbbell with control.",
+        "Repeat on both sides."
+      ],
+      "tips": [
+        "Avoid rotating the torso to hoist the weight higher.",
+        "Let your arm extend fully at the bottom for a complete stretch.",
+        "Keep your back flat from head to hips throughout the set."
+      ],
+      "imgs": {
+        "start": "images/flat/single-arm-db-row-start.webp",
+        "peak": "images/flat/single-arm-db-row-peak.webp"
+      }
+    },
+    "cablerow": {
+      "rid": "seated-cable-row",
+      "name": "Seated Cable Row",
+      "desc": "A back exercise performed on a cable row machine, pulling a handle toward the torso while seated.",
+      "primary": [
+        "Latissimus Dorsi",
+        "Rhomboids"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Erector Spinae",
+        "Posterior Deltoid"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "cable",
+      "steps": [
+        "Sit at the cable row station and place your feet on the footrests.",
+        "Grip the handle and sit upright with a slight forward lean.",
+        "Drive your elbows back and pull the handle toward your lower abdomen.",
+        "Squeeze your shoulder blades together at the end of the pull.",
+        "Extend your arms under control back to the starting position.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Keep your torso upright with minimal rocking.",
+        "Drive your elbows straight back, not out to the sides.",
+        "Squeeze your shoulder blades together at the end of the pull."
+      ],
+      "imgs": {
+        "start": "images/flat/seated-cable-row-start.webp",
+        "peak": "images/flat/seated-cable-row-peak.webp"
+      }
+    },
+    "bandrow": {
+      "rid": "banded-standing-row",
+      "name": "Banded Standing Row",
+      "desc": "A standing row with a resistance band anchored in front of you at about chest height. You pull your elbows back toward your ribs and squeeze your shoulder blades together, then return slowly. It trains the muscles of the upper back and the rear of the shoulders without gym equipment.",
+      "primary": [
+        "Latissimus Dorsi",
+        "Rhomboids"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Posterior Deltoid",
+        "Trapezius"
+      ],
+      "difficulty": "beginner",
+      "equipment": "resistance_band",
+      "steps": [
+        "Anchor a resistance band at about chest height, stand facing it with one end in each hand, and step back until the band is under light tension.",
+        "Stand tall with your feet hip-width apart and your knees slightly bent, with your arms stretched out in front of you.",
+        "Pull your elbows back along your sides and bring your hands toward your lower ribs.",
+        "Squeeze your shoulder blades together at the end of the pull without shrugging.",
+        "Slowly stretch your arms forward again, resisting the band.",
+        "Complete the planned repetitions."
+      ],
+      "tips": [
+        "Lead with your elbows and keep your shoulders down, away from your ears.",
+        "Keep your trunk still; if you lean back to finish the pull, use a lighter band or step closer to the anchor.",
+        "Control the return; the slow release is half of the exercise."
+      ],
+      "imgs": {
+        "start": "images/flat/banded-standing-row-start.webp",
+        "peak": "images/flat/banded-standing-row-peak.webp"
+      }
+    },
+    "pulldown": {
+      "rid": "lat-pulldown",
+      "name": "Lat Pulldown",
+      "desc": "A cable machine exercise targeting the latissimus dorsi.",
+      "primary": [
+        "Latissimus Dorsi"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Posterior Deltoid",
+        "Rhomboids"
+      ],
+      "difficulty": "beginner",
+      "equipment": "cable",
+      "steps": [
+        "Sit at the lat pulldown machine with thighs secured under the pads.",
+        "Grip the wide bar with an overhand grip.",
+        "Pull the bar down to your upper chest, squeezing your lats.",
+        "Slowly return the bar to the starting position.",
+        "Repeat."
+      ],
+      "tips": [
+        "Drive your elbows down and back rather than pulling with your hands.",
+        "Avoid leaning far back or using momentum to move the weight.",
+        "Keep your chest lifted and shoulders down away from your ears."
+      ],
+      "imgs": {
+        "start": "images/flat/lat-pulldown-start.webp",
+        "peak": "images/flat/lat-pulldown-peak.webp"
+      }
+    },
+    "pullupex": {
+      "rid": "pull-up",
+      "name": "Pull-Up",
+      "desc": "A bodyweight compound pull targeting the lats and biceps.",
+      "primary": [
+        "Latissimus Dorsi"
+      ],
+      "secondary": [
+        "Biceps Brachii",
+        "Posterior Deltoid",
+        "Rhomboids"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "pull_up_bar",
+      "steps": [
+        "Hang from a bar with an overhand grip, slightly wider than shoulder-width.",
+        "Pull yourself up until your chin is over the bar.",
+        "Lower yourself under control to a dead hang.",
+        "Repeat."
+      ],
+      "tips": [
+        "Avoid swinging or kipping.",
+        "Engage your lats by pulling your elbows down."
+      ],
+      "imgs": {
+        "start": "images/flat/pull-up-start.webp",
+        "peak": "images/flat/pull-up-peak.webp"
+      }
+    },
+    "pullover": {
+      "rid": "db-pullover",
+      "name": "Dumbbell Pullover",
+      "desc": "A compound movement targeting the lats and chest with a stretching motion.",
+      "primary": [
+        "Latissimus Dorsi",
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Triceps Brachii"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Lie on a flat bench with a dumbbell held above your chest, arms extended.",
+        "Lower the dumbbell behind your head in an arc, keeping slight bend in elbows.",
+        "Stretch until you feel tension in your lats and chest.",
+        "Pull the dumbbell back to the starting position.",
+        "Repeat."
+      ],
+      "tips": [
+        "Cup one end of the dumbbell with both hands for a secure grip.",
+        "Avoid excessive arching in your lower back during the stretch.",
+        "Lower only as far as your shoulder mobility comfortably allows."
+      ],
+      "imgs": {
+        "start": "images/flat/db-pullover-start.webp",
+        "peak": "images/flat/db-pullover-peak.webp"
+      }
+    },
+    "lateral": {
+      "rid": "lateral-raise",
+      "name": "Dumbbell Lateral Raise",
+      "desc": "An isolation movement targeting the lateral deltoid for shoulder width.",
+      "primary": [
+        "Lateral Deltoid"
+      ],
+      "secondary": [
+        "Anterior Deltoid"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand holding dumbbells at your sides.",
+        "Raise the dumbbells out to the sides until arms are parallel to the floor.",
+        "Lower under control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Slight bend in the elbows.",
+        "Lead with your elbows, not your hands."
+      ],
+      "imgs": {
+        "start": "images/flat/lateral-raise-start.webp",
+        "peak": "images/flat/lateral-raise-peak.webp"
+      }
+    },
+    "cablelat": {
+      "rid": "cable-lateral-raise",
+      "name": "Cable Lateral Raise",
+      "desc": "A unilateral lateral raise on the cable, providing constant tension on the side delt.",
+      "primary": [
+        "Lateral Deltoid"
+      ],
+      "secondary": [
+        "Anterior Deltoid",
+        "Trapezius"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "cable",
+      "steps": [
+        "Stand sideways to a low pulley and grip the handle with the hand farther from the machine.",
+        "Keep a soft bend in the elbow and let the cable run across the front of your body.",
+        "Raise the arm out to the side until parallel to the floor.",
+        "Lower under control. Complete reps per side, then switch.",
+        "Maintain tension \u2014 do not let the weight rest at the bottom."
+      ],
+      "tips": [
+        "Lead with the elbow, not the hand.",
+        "Pause briefly at the top, do not swing.",
+        "Use a lighter load than for dumbbell \u2014 cable tension is constant."
+      ],
+      "imgs": {
+        "start": "images/flat/cable-lateral-raise-start.webp",
+        "peak": "images/flat/cable-lateral-raise-peak.webp"
+      }
+    },
+    "rear": {
+      "rid": "dumbbell-reverse-fly",
+      "name": "Dumbbell Reverse Fly",
+      "desc": "A hinged isolation exercise raising dumbbells out to the sides, targeting the rear deltoids and upper back.",
+      "primary": [
+        "Posterior Deltoid"
+      ],
+      "secondary": [
+        "Rhomboids",
+        "Trapezius"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Hinge forward at the hips holding dumbbells with arms hanging down.",
+        "Keep your back flat and knees slightly bent.",
+        "Raise the dumbbells out to the sides until level with your shoulders.",
+        "Squeeze your shoulder blades together at the top.",
+        "Lower the dumbbells back with control.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Use a light weight so the rear delts do the work, not momentum.",
+        "Squeeze your shoulder blades together at the top.",
+        "Keep a soft, fixed bend in your elbows throughout."
+      ],
+      "imgs": {
+        "start": "images/flat/dumbbell-reverse-fly-start.webp",
+        "peak": "images/flat/dumbbell-reverse-fly-peak.webp"
+      }
+    },
+    "facepull": {
+      "rid": "face-pull",
+      "name": "Cable Face Pull",
+      "desc": "A cable exercise targeting the rear deltoids and external rotators.",
+      "primary": [
+        "Posterior Deltoid",
+        "Rhomboids"
+      ],
+      "secondary": [
+        "Trapezius"
+      ],
+      "difficulty": "beginner",
+      "equipment": "cable",
+      "steps": [
+        "Attach a rope to a high cable pulley.",
+        "Pull the rope toward your face, separating the ends.",
+        "Squeeze your rear deltoids and external rotators.",
+        "Return to the starting position with control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your elbows high, roughly in line with your shoulders.",
+        "Choose a light weight and prioritize control over load.",
+        "Avoid leaning back or shrugging your shoulders as you pull."
+      ],
+      "imgs": {
+        "start": "images/flat/face-pull-start.webp",
+        "peak": "images/flat/face-pull-peak.webp"
+      }
+    },
+    "curl": {
+      "rid": "incline-db-curl",
+      "name": "Incline Dumbbell Curl",
+      "desc": "A bicep curl on an incline bench for a deeper stretch of the long head.",
+      "primary": [
+        "Biceps Brachii"
+      ],
+      "secondary": [
+        "Brachialis"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Sit on an incline bench set to 45 degrees, holding dumbbells at your sides.",
+        "Let your arms hang straight down with palms forward.",
+        "Curl the dumbbells up toward your shoulders.",
+        "Lower with control to full extension.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your head and shoulders against the bench throughout.",
+        "Don't let your elbows drift forward as you curl.",
+        "Avoid shrugging your shoulders forward as you lift the weight."
+      ],
+      "imgs": {
+        "start": "images/flat/incline-db-curl-start.webp",
+        "peak": "images/flat/incline-db-curl-peak.webp"
+      }
+    },
+    "hammer": {
+      "rid": "hammer-curl",
+      "name": "Dumbbell Hammer Curl",
+      "desc": "A bicep curl variation with a neutral grip targeting the brachioradialis.",
+      "primary": [
+        "Biceps Brachii",
+        "Brachialis"
+      ],
+      "secondary": [
+        "Forearm Flexors"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand holding dumbbells at your sides with palms facing each other.",
+        "Curl the weights up while keeping your palms facing inward.",
+        "Squeeze at the top, then lower under control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your elbows pinned to your sides throughout.",
+        "Keep your wrists straight and rigid throughout the curl.",
+        "Avoid leaning back or swinging the weights up."
+      ],
+      "imgs": {
+        "start": "images/flat/hammer-curl-start.webp",
+        "peak": "images/flat/hammer-curl-peak.webp"
+      }
+    },
+    "ezcurl": {
+      "rid": "ez-bar-curl",
+      "name": "EZ-Bar Curl",
+      "desc": "An isolation exercise targeting the biceps using an EZ-bar, which reduces wrist strain compared to a straight barbell.",
+      "primary": [
+        "Biceps Brachii"
+      ],
+      "secondary": [
+        "Brachialis",
+        "Brachioradialis"
+      ],
+      "difficulty": "beginner",
+      "equipment": "ez_bar",
+      "steps": [
+        "Stand holding an EZ-bar with an underhand grip on the angled portions.",
+        "Curl the bar up toward your shoulders, keeping your elbows pinned.",
+        "Squeeze at the top, then lower under control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Use the inner or outer grip to vary emphasis.",
+        "Keep your wrists neutral on the angled grips."
+      ],
+      "imgs": {
+        "start": "images/flat/ez-bar-curl-start.webp",
+        "peak": "images/flat/ez-bar-curl-peak.webp"
+      }
+    },
+    "preachercurl": {
+      "rid": "db-preacher-curl",
+      "name": "Dumbbell Preacher Curl",
+      "desc": "A biceps isolation curl performed with a dumbbell in each hand and the upper arms supported on a preacher bench. The pad locks the elbows in place, so the biceps do the work with almost no swing.",
+      "primary": [
+        "Biceps Brachii"
+      ],
+      "secondary": [
+        "Brachialis",
+        "Brachioradialis"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Adjust the seat so the armpits rest against the top of the pad and the upper arms lie flat along it.",
+        "Hold a dumbbell in each hand with an underhand grip and let the arms hang down along the pad.",
+        "Curl both dumbbells up toward the shoulders without lifting the elbows off the pad.",
+        "Squeeze the biceps briefly at the top.",
+        "Lower the dumbbells slowly until the arms are almost fully extended, then repeat."
+      ],
+      "tips": [
+        "Stop just short of full extension at the bottom to keep tension on the biceps and protect the elbows.",
+        "Keep the chest against the pad; leaning back lets the shoulders take over.",
+        "Lower the weights slowly; do not let them drop."
+      ],
+      "imgs": {
+        "start": "images/flat/db-preacher-curl-start.webp",
+        "peak": "images/flat/db-preacher-curl-peak.webp"
+      }
+    },
+    "triceps": {
+      "rid": "single-arm-dumbbell-overhead-tricep-extension",
+      "name": "Single-Arm Dumbbell Overhead Tricep Extension",
+      "desc": "A one-arm overhead tricep extension giving a long, unilateral stretch of the long head and training anti-side-bend core stability.",
+      "primary": [
+        "Triceps Brachii"
+      ],
+      "secondary": [
+        "Obliques"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand or sit holding a dumbbell in one hand overhead, arm fully extended.",
+        "The palm faces forward; the other hand can hold your waist or an upright for stability.",
+        "Bend the elbow to lower the dumbbell behind the head in a controlled arc.",
+        "Keep the upper arm vertical and close to the head throughout.",
+        "Extend the elbow to return the dumbbell overhead.",
+        "Complete all reps on one side, then switch."
+      ],
+      "tips": [
+        "Only the forearm moves \u2014 the upper arm stays glued in place.",
+        "Don't let the torso lean to the side; this is also a core exercise."
+      ],
+      "imgs": {
+        "start": "images/flat/single-arm-dumbbell-overhead-tricep-extension-start.webp",
+        "peak": "images/flat/single-arm-dumbbell-overhead-tricep-extension-peak.webp"
+      }
+    },
+    "pushdown": {
+      "rid": "tricep-pushdown",
+      "name": "Cable Tricep Pushdown",
+      "desc": "An isolation exercise targeting the triceps using a cable machine.",
+      "primary": [
+        "Triceps Brachii"
+      ],
+      "secondary": [],
+      "difficulty": "beginner",
+      "equipment": "cable",
+      "steps": [
+        "Stand facing a cable machine with a straight bar attachment.",
+        "Grip the bar and pin your elbows to your sides.",
+        "Push the bar down until your arms are fully extended.",
+        "Slowly return to the starting position.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your torso upright.",
+        "Only your forearms should move."
+      ],
+      "imgs": {
+        "start": "images/flat/tricep-pushdown-start.webp",
+        "peak": "images/flat/tricep-pushdown-peak.webp"
+      }
+    },
+    "skull": {
+      "rid": "skull-crusher",
+      "name": "Skull Crusher",
+      "desc": "A lying triceps extension using a barbell to isolate the triceps through a full range of motion.",
+      "primary": [
+        "Triceps Brachii"
+      ],
+      "secondary": [],
+      "difficulty": "intermediate",
+      "equipment": "barbell",
+      "steps": [
+        "Lie on a flat bench holding a barbell over your chest with a narrow grip.",
+        "Lower the bar toward your forehead by bending at the elbows.",
+        "Extend your arms back to the start.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep upper arms vertical throughout.",
+        "Lower slowly to protect the elbows."
+      ],
+      "imgs": {
+        "start": "images/flat/skull-crusher-start.webp",
+        "peak": "images/flat/skull-crusher-peak.webp"
+      }
+    },
+    "split": {
+      "rid": "bulgarian-split-squat",
+      "name": "Bulgarian Split Squat",
+      "desc": "A single-leg squat variation with the rear foot elevated.",
+      "primary": [
+        "Gluteus Maximus",
+        "Quadriceps"
+      ],
+      "secondary": [
+        "Hamstrings"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand in front of a bench, place one foot behind you on the bench.",
+        "Hold dumbbells at your sides.",
+        "Lower your body until your front thigh is parallel to the floor.",
+        "Push through your front heel to stand back up.",
+        "Repeat on both sides."
+      ],
+      "tips": [
+        "Keep most of your weight on the front leg.",
+        "Track your front knee over your toes without letting it cave inward.",
+        "Square your hips forward and avoid rotating toward the bench."
+      ],
+      "imgs": {
+        "start": "images/flat/bulgarian-split-squat-start.webp",
+        "peak": "images/flat/bulgarian-split-squat-peak.webp"
+      }
+    },
+    "goblet": {
+      "rid": "db-goblet-squat",
+      "name": "Dumbbell Goblet Squat",
+      "desc": "A beginner-friendly squat with one dumbbell held upright against the chest. The weight in front of you counterbalances your body, so it is easy to sit deep with an upright torso while the quadriceps and glutes do the work.",
+      "primary": [
+        "Gluteus Maximus",
+        "Quadriceps"
+      ],
+      "secondary": [
+        "Adductors",
+        "Hamstrings",
+        "Rectus Abdominis"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand with your feet slightly wider than shoulder-width and your toes turned out a little.",
+        "Hold one dumbbell vertically at your chest, with both hands cupped under the top end and your elbows pointing down.",
+        "Brace your trunk and sit your hips back and down, keeping your chest tall and the dumbbell close to your body.",
+        "Lower until your thighs are at least parallel to the floor, with your knees tracking over your toes and your heels flat.",
+        "Pause briefly in the bottom position, then drive through your whole foot to stand back up.",
+        "Repeat for the planned repetitions without letting the dumbbell drift away from your chest."
+      ],
+      "tips": [
+        "Keep your elbows inside your knees at the bottom; they can lightly press the knees out and help you sit deeper.",
+        "Let the dumbbell stay at the chest rather than sinking toward your stomach, or your back will round to compensate.",
+        "If your heels lift, raise them on a small plate or turn your toes out a little more until you can stay flat."
+      ],
+      "imgs": {
+        "start": "images/flat/db-goblet-squat-start.webp",
+        "peak": "images/flat/db-goblet-squat-peak.webp"
+      }
+    },
+    "squat": {
+      "rid": "squat",
+      "name": "Barbell Back Squat",
+      "desc": "A compound lower-body movement targeting the quadriceps, glutes, and hamstrings.",
+      "primary": [
+        "Gluteus Maximus",
+        "Quadriceps"
+      ],
+      "secondary": [
+        "Erector Spinae",
+        "Hamstrings"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "barbell",
+      "steps": [
+        "Position the bar on your upper traps.",
+        "Unrack and step back, feet shoulder-width apart.",
+        "Brace your core and squat down until thighs are parallel.",
+        "Drive through your heels to stand back up.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your chest up throughout the movement.",
+        "Push your knees out in line with your toes."
+      ],
+      "imgs": {
+        "start": "images/flat/squat-start.webp",
+        "peak": "images/flat/squat-peak.webp"
+      }
+    },
+    "legpress": {
+      "rid": "leg-press",
+      "name": "Leg Press",
+      "desc": "A machine-based compound movement for the quads and glutes.",
+      "primary": [
+        "Gluteus Maximus",
+        "Quadriceps"
+      ],
+      "secondary": [
+        "Hamstrings"
+      ],
+      "difficulty": "beginner",
+      "equipment": "leg_press",
+      "steps": [
+        "Sit in the leg press machine with feet shoulder-width apart on the platform.",
+        "Release the safety catches and lower the platform by bending your knees.",
+        "Push the platform back up until legs are nearly straight.",
+        "Do not lock your knees at the top.",
+        "Repeat."
+      ],
+      "tips": [
+        "Keep your lower back and hips pressed into the seat.",
+        "Lower only as far as you can without your hips tucking under.",
+        "Drive evenly through your whole foot, not just your toes."
+      ],
+      "imgs": {
+        "start": "images/flat/leg-press-start.webp",
+        "peak": "images/flat/leg-press-peak.webp"
+      }
+    },
+    "legext": {
+      "rid": "leg-extension",
+      "name": "Leg Extension",
+      "desc": "An isolation exercise for the quadriceps using a machine.",
+      "primary": [
+        "Quadriceps"
+      ],
+      "secondary": [],
+      "difficulty": "beginner",
+      "equipment": "leg_extension",
+      "steps": [
+        "Sit in the leg extension machine with ankles behind the pad.",
+        "Extend your legs until they are straight.",
+        "Squeeze your quads at the top.",
+        "Lower with control.",
+        "Repeat."
+      ],
+      "tips": [
+        "Adjust the seat so your knees align with the machine's pivot point.",
+        "Keep your back pressed against the pad throughout.",
+        "Avoid swinging the weight up with momentum."
+      ],
+      "imgs": {
+        "start": "images/flat/leg-extension-start.webp",
+        "peak": "images/flat/leg-extension-peak.webp"
+      }
+    },
+    "rdl": {
+      "rid": "dumbbell-romanian-deadlift",
+      "name": "Dumbbell Romanian Deadlift",
+      "desc": "A hip-hinge movement with dumbbells and soft knees, loading the hamstrings and glutes through a controlled stretch.",
+      "primary": [
+        "Gluteus Maximus",
+        "Hamstrings"
+      ],
+      "secondary": [
+        "Erector Spinae",
+        "Forearm Flexors"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand holding dumbbells in front of your thighs with a soft knee bend.",
+        "Hinge at the hips and push your glutes back.",
+        "Lower the dumbbells along your legs until you feel a hamstring stretch.",
+        "Keep your back flat and shoulders pulled back.",
+        "Drive your hips forward to return to standing.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Keep your knee angle constant; the movement is a hinge, not a squat.",
+        "Tuck your chin slightly to keep your spine in one straight line.",
+        "Squeeze your glutes at the top without leaning backward."
+      ],
+      "imgs": {
+        "start": "images/flat/dumbbell-romanian-deadlift-start.webp",
+        "peak": "images/flat/dumbbell-romanian-deadlift-peak.webp"
+      }
+    },
+    "legcurl": {
+      "rid": "seated-leg-curl",
+      "name": "Seated Leg Curl",
+      "desc": "A machine isolation exercise for the hamstrings performed in a seated position, providing consistent tension and reduced hip flexor involvement compared to the lying variant.",
+      "primary": [
+        "Hamstrings"
+      ],
+      "secondary": [
+        "Gastrocnemius"
+      ],
+      "difficulty": "beginner",
+      "equipment": "leg_curl",
+      "steps": [
+        "Adjust the seat back and ankle pad so your knees align with the machine's pivot point.",
+        "Sit upright, place the backs of your ankles on top of the pad, and grip the handles.",
+        "Curl your lower legs down and back under the seat as far as the machine allows.",
+        "Pause at peak contraction, then return the weight slowly to the starting position.",
+        "Repeat for the desired reps."
+      ],
+      "tips": [
+        "Keep your back firmly against the backrest throughout the movement.",
+        "Point toes slightly toward your shins at peak contraction to increase hamstring activation.",
+        "Control the eccentric phase \u2014 do not let the weight pull your legs back quickly."
+      ],
+      "imgs": {
+        "start": "images/flat/seated-leg-curl-start.webp",
+        "peak": "images/flat/seated-leg-curl-peak.webp"
+      }
+    },
+    "kbswing": {
+      "rid": "kettlebell-swing",
+      "name": "Kettlebell Swing",
+      "desc": "An explosive hip-hinge movement using a kettlebell for power and conditioning.",
+      "primary": [
+        "Gluteus Maximus",
+        "Hamstrings"
+      ],
+      "secondary": [
+        "Erector Spinae",
+        "Quadriceps"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "kettlebell",
+      "steps": [
+        "Stand with feet shoulder-width apart, kettlebell on the floor in front.",
+        "Hinge at the hips, grip the kettlebell, and hike it back between your legs.",
+        "Explosively drive your hips forward to swing the kettlebell to chest height.",
+        "Let the kettlebell swing back between your legs.",
+        "Repeat in a fluid motion."
+      ],
+      "tips": [
+        "Power the swing with your hips, not your arms or shoulders.",
+        "Treat it as a hinge, not a squat, with minimal knee bend.",
+        "Finish each rep standing tall with glutes squeezed and core tight."
+      ],
+      "imgs": {
+        "start": "images/flat/kettlebell-swing-start.webp",
+        "peak": "images/flat/kettlebell-swing-peak.webp"
+      }
+    },
+    "thrust": {
+      "rid": "dumbbell-hip-thrust",
+      "name": "Dumbbell Hip Thrust",
+      "desc": "The Dumbbell Hip Thrust is a highly effective compound exercise for building strong glutes and hamstrings, performed by thrusting the hips upwards with a dumbbell across the pelvis.",
+      "primary": [
+        "Gluteus Maximus"
+      ],
+      "secondary": [
+        "Hamstrings",
+        "Quadriceps"
+      ],
+      "difficulty": "beginner",
+      "equipment": "dumbbell",
+      "steps": [
+        "Sit on the floor with your upper back against a bench, knees bent, feet flat, and a dumbbell across your hips.",
+        "Brace your core and drive through your heels, lifting your hips off the floor until your body forms a straight line from shoulders to knees.",
+        "Squeeze your glutes powerfully at the top of the movement, ensuring full hip extension.",
+        "Slowly lower your hips back down to the starting position with control, maintaining tension.",
+        "Repeat for the desired number of repetitions."
+      ],
+      "tips": [
+        "Keep your chin tucked towards your chest to maintain a neutral spine throughout the movement.",
+        "Focus on driving through your heels to maximize glute activation.",
+        "Control the eccentric (lowering) phase to enhance muscle growth.",
+        "Use a pad or towel under the dumbbell for comfort."
+      ],
+      "imgs": {
+        "start": "images/flat/dumbbell-hip-thrust-start.webp",
+        "peak": "images/flat/dumbbell-hip-thrust-peak.webp"
+      }
+    },
+    "calf": {
+      "rid": "dumbbell-calf-raise",
+      "name": "Dumbbell Calf Raise",
+      "desc": "A weighted calf raise holding dumbbells at the sides, done on the floor or on an elevated edge for a fuller stretch.",
+      "primary": [
+        "Gastrocnemius",
+        "Soleus"
+      ],
+      "secondary": [
+        "Forearm Flexors"
+      ],
+      "difficulty": "intermediate",
+      "equipment": "dumbbell",
+      "steps": [
+        "Stand holding a dumbbell in each hand at your sides.",
+        "Set your feet flat on the floor, or place the balls of your feet on a raised surface with heels hanging off for a deeper stretch.",
+        "Press through the balls of your feet to raise your heels as high as possible.",
+        "Squeeze your calves at the top of the movement.",
+        "Lower your heels back to the floor (or below the platform) to stretch the calves.",
+        "Repeat for the desired number of reps."
+      ],
+      "tips": [
+        "Avoid bouncing out of the bottom stretch position.",
+        "Keep your legs straight but not locked throughout.",
+        "Prevent your ankles from rolling outward as you rise."
+      ],
+      "imgs": {
+        "start": "images/flat/dumbbell-calf-raise-start.webp",
+        "peak": "images/flat/dumbbell-calf-raise-peak.webp"
+      }
+    },
+    "singlecalf": {
+      "rid": "single-leg-calf-raise",
+      "name": "Single Leg Calf Raise",
+      "desc": "A unilateral calf raise that loads one calf at a time, exposing strength imbalances side to side.",
+      "primary": [
+        "Gastrocnemius"
+      ],
+      "secondary": [
+        "Soleus"
+      ],
+      "difficulty": "beginner",
+      "equipment": "bodyweight",
+      "steps": [
+        "Stand on one foot on the floor and lift the other foot off the ground, knee bent.",
+        "Keep the arms relaxed at your sides and brace your core to hold your balance.",
+        "Drive up onto the ball of the foot as high as possible.",
+        "Lower the heel back to the floor under control.",
+        "Complete all reps on one side, then switch."
+      ],
+      "tips": [
+        "Pause at the top to maximize the contraction.",
+        "Lower slowly instead of dropping onto the heel.",
+        "Hold a dumbbell on the working side once bodyweight is too easy."
+      ],
+      "imgs": {
+        "start": "images/flat/single-leg-calf-raise-start.webp",
+        "peak": "images/flat/single-leg-calf-raise-peak.webp"
+      }
+    },
+    "doorway": {
+      "rid": "doorway-chest-stretch",
+      "name": "Doorway Chest Stretch",
+      "desc": "An open-arm stretch that lengthens the chest and front shoulders by drawing the arms back.",
+      "primary": [
+        "Pectoralis Major"
+      ],
+      "secondary": [
+        "Anterior Deltoid"
+      ],
+      "difficulty": "beginner",
+      "equipment": "bodyweight",
+      "steps": [
+        "Stand tall and raise your arms into a goalpost position.",
+        "Bend your elbows ninety degrees, forearms vertical.",
+        "Draw your elbows back and squeeze your shoulder blades.",
+        "Hold for 20 to 30 seconds, breathing steadily."
+      ],
+      "tips": [
+        "Keep your ribs down and avoid arching your back.",
+        "Stretch to mild tension, never to pain."
+      ],
+      "imgs": {
+        "main": "images/flat/doorway-chest-stretch-main.webp"
+      }
+    },
+    "triceps_st": {
+      "rid": "overhead-triceps-stretch",
+      "name": "Overhead Triceps Stretch",
+      "desc": "A standing stretch that lengthens the triceps and lat by reaching the hand down the upper back.",
+      "primary": [
+        "Triceps Brachii"
+      ],
+      "secondary": [
+        "Latissimus Dorsi"
+      ],
+      "difficulty": "beginner",
+      "equipment": "bodyweight",
+      "steps": [
+        "Raise one arm overhead and bend the elbow.",
+        "Let your hand drop down behind your head.",
+        "Use the other hand to press the bent elbow back.",
+        "Hold for 20 to 30 seconds, breathing steadily.",
+        "Switch sides and repeat."
+      ],
+      "tips": [
+        "Keep your head upright, do not push it forward.",
+        "Relax and keep breathing throughout."
+      ],
+      "imgs": {
+        "main": "images/flat/overhead-triceps-stretch-main.webp"
+      }
+    },
+    "lat_st": {
+      "rid": "bench-lat-stretch",
+      "name": "Bench Lat Stretch",
+      "desc": "A kneeling stretch with the hands on a bench, sinking the chest toward the floor to lengthen the lats.",
+      "primary": [
+        "Latissimus Dorsi"
+      ],
+      "secondary": [
+        "Posterior Deltoid"
+      ],
+      "difficulty": "beginner",
+      "equipment": "flat_bench",
+      "steps": [
+        "Kneel on the floor in front of a bench.",
+        "Place both hands on top of the bench.",
+        "Sit your hips back and let your chest sink down.",
+        "Hold for 20 to 30 seconds, breathing steadily."
+      ],
+      "tips": [
+        "Keep your arms straight and head between your arms.",
+        "Relax and keep breathing throughout."
+      ],
+      "imgs": {
+        "main": "images/flat/bench-lat-stretch-main.webp"
+      }
+    },
+    "couch": {
+      "rid": "bench-couch-stretch",
+      "name": "Bench Couch Stretch",
+      "desc": "A deep quad and hip-flexor stretch with the rear shin running up the front of a bench.",
+      "primary": [
+        "Hip Flexors",
+        "Quadriceps"
+      ],
+      "secondary": [],
+      "difficulty": "beginner",
+      "equipment": "flat_bench",
+      "steps": [
+        "Kneel with your rear shin against the front of a bench.",
+        "Place the front foot flat on the floor.",
+        "Bring your torso upright until the front of the thigh stretches.",
+        "Hold for 20 to 30 seconds, breathing steadily.",
+        "Switch sides and repeat."
+      ],
+      "tips": [
+        "Squeeze the rear glute to protect your lower back.",
+        "Pad the rear knee on a cushion for comfort."
+      ],
+      "imgs": {
+        "main": "images/flat/bench-couch-stretch-main.webp"
+      }
+    },
+    "ham_st": {
+      "rid": "bench-hamstring-stretch",
+      "name": "Bench Hamstring Stretch",
+      "desc": "A standing stretch with the heel on a bench, hinging forward over the straight raised leg to lengthen the hamstring.",
+      "primary": [
+        "Hamstrings"
+      ],
+      "secondary": [
+        "Erector Spinae"
+      ],
+      "difficulty": "beginner",
+      "equipment": "flat_bench",
+      "steps": [
+        "Place one heel on a bench with that leg straight.",
+        "Stand tall on the supporting leg.",
+        "Hinge forward from the hips over the raised leg.",
+        "Hold for 20 to 30 seconds, breathing steadily.",
+        "Switch sides and repeat."
+      ],
+      "tips": [
+        "Keep your back flat as you fold forward.",
+        "Keep the raised leg straight, toes up."
+      ],
+      "imgs": {
+        "main": "images/flat/bench-hamstring-stretch-main.webp"
+      }
+    },
+    "calf_st": {
+      "rid": "standing-calf-stretch",
+      "name": "Standing Calf Stretch",
+      "desc": "A staggered-stance stretch that lengthens the calf by pressing the rear heel down with the back leg straight.",
+      "primary": [
+        "Gastrocnemius"
+      ],
+      "secondary": [
+        "Soleus"
+      ],
+      "difficulty": "beginner",
+      "equipment": "bodyweight",
+      "steps": [
+        "Step one foot back into a staggered stance.",
+        "Keep the back leg straight and the heel pressed down.",
+        "Bend the front knee and lean your weight forward.",
+        "Hold for 20 to 30 seconds, breathing steadily.",
+        "Switch sides and repeat."
+      ],
+      "tips": [
+        "Keep the rear heel flat and toes pointing forward.",
+        "Bend the rear knee slightly to target the lower calf."
+      ],
+      "imgs": {
+        "main": "images/flat/standing-calf-stretch-main.webp"
+      }
+    }
+  },
+  "equipment": {
+    "db": "images/equipment/dumbbell.webp",
+    "barbell": "images/equipment/barbell.webp",
+    "ez": "images/equipment/ez-bar.webp",
+    "trap": "images/equipment/trap-bar.webp",
+    "kb": "images/equipment/kettlebell.webp",
+    "bench": "images/equipment/flat-bench.webp",
+    "smith": "images/equipment/smith-machine.webp",
+    "pullup": "images/equipment/pull-up-bar.webp",
+    "dip": "images/equipment/dip-station.webp",
+    "preacher": "images/equipment/preacher-curl-machine.webp",
+    "cable": "images/equipment/cable.webp",
+    "cross": "images/equipment/cable.webp",
+    "pulldown": "images/equipment/lat-pulldown-machine.webp",
+    "legpress": "images/equipment/leg-press.webp",
+    "legcurl": "images/equipment/leg-curl.webp",
+    "legext": "images/equipment/leg-extension.webp",
+    "bands": "images/equipment/resistance-band.webp",
+    "susp": "images/equipment/suspension-trainer.webp"
+  }
+}

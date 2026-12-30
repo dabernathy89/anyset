@@ -1,0 +1,111 @@
+# Curated enrichment overrides keyed by RepDB exercise slug.
+# Attaches cap-escalation chains, required support stations (bench/rack),
+# and custom programming parameters on top of RepDB Free Tier.
+
+[exercises."db-bench-press"]
+extra_equipment = ["adjustable_bench"]
+cap_escalation_chain = ["incline-db-press", "single-arm-dumbbell-bench-press", "banded-push-up"]
+default_sets = 4
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+warmup_eligible = true
+
+[exercises."incline-db-press"]
+extra_equipment = ["adjustable_bench"]
+cap_escalation_chain = ["single-arm-dumbbell-bench-press", "banded-push-up"]
+default_sets = 4
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+warmup_eligible = true
+
+[exercises."dumbbell-floor-press"]
+cap_escalation_chain = ["single-arm-dumbbell-bench-press", "banded-push-up"]
+default_sets = 4
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+warmup_eligible = true
+
+[exercises."single-arm-dumbbell-bench-press"]
+extra_equipment = ["adjustable_bench"]
+load_display = "single_implement"
+default_sets = 4
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+
+[exercises."seated-db-press"]
+extra_equipment = ["adjustable_bench"]
+cap_escalation_chain = ["arnold-press"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 10
+default_rest_sec = 90
+warmup_eligible = true
+
+[exercises."chest-supported-db-row"]
+extra_equipment = ["adjustable_bench"]
+cap_escalation_chain = ["single-arm-db-row"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 90
+
+[exercises."single-arm-db-row"]
+extra_equipment = ["adjustable_bench"]
+load_display = "single_implement"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+
+[exercises."bulgarian-split-squat"]
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.25
+warmup_eligible = true
+
+[exercises."dumbbell-romanian-deadlift"]
+cap_escalation_chain = ["one-arm-single-leg-dumbbell-romanian-deadlift"]
+default_sets = 4
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 1.2
+warmup_eligible = true
+
+[exercises."db-goblet-squat"]
+load_display = "single_implement"
+cap_escalation_chain = ["bulgarian-split-squat"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+warmup_eligible = true
+
+[exercises."squat"]
+extra_equipment = ["power_rack"]
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 8
+default_rest_sec = 180
+fatigue_cost = 1.35
+warmup_eligible = true
+
+[exercises."incline-db-curl"]
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+
+[exercises."lateral-raise"]
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60

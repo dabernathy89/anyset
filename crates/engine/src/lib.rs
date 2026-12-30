@@ -1,0 +1,321 @@
+//! Adaptive programming engine: hybrid recovery, time-budget packing,
+//! RIR/RPE double progression, equipment weight-cap adaptation ladder,
+//! and similar-exercise swap ranking.
+
+pub mod planner;
+pub mod prescription;
+pub mod recovery;
+
+pub use planner::{
+    PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, exercise_available, plan_workout,
+    rank_similar_swaps, recommend_split,
+};
+pub use prescription::{
+    PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
+    prescribe_exercise, total_to_display_setting,
+};
+pub use recovery::{
+    MuscleStatus, RecoverySnapshot, best_exercise_e1rm_lb, compute_recovery, estimate_e1rm_epley,
+    projected_reps_at_load, target_load_from_e1rm,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use anyset_catalog::ExerciseCatalog;
+    use anyset_domain::{
+        BandSpec, BandUses, CapStrategy, EquipmentConstraint, LocationEquipment, MuscleGroup,
+        MuscleTarget, PulleyRatio, SetKind, SplitKind, WorkoutSet,
+    };
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn load_real_catalog() -> ExerciseCatalog {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        ExerciseCatalog::from_files(
+            &root.join("data/sources/repdb/exercises.json"),
+            Some(&root.join("data/overrides/enrichment.toml")),
+        )
+        .expect("real RepDB catalog loads")
+    }
+
+    fn home_gym_equipment() -> Vec<LocationEquipment> {
+        vec![
+            LocationEquipment {
+                location_id: "home".into(),
+                equipment_id: "dumbbell_pair".into(),
+                available: true,
+                constraint: EquipmentConstraint::FreeWeight {
+                    per_hand: true,
+                    min_lb: 5.0,
+                    max_lb: 55.0,
+                    increment_lb: 5.0,
+                    discrete_lb: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "home".into(),
+                equipment_id: "adjustable_bench".into(),
+                available: true,
+                constraint: EquipmentConstraint::Station {
+                    supports_added_weight: false,
+                    max_added_weight_lb: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "home".into(),
+                equipment_id: "resistance_bands".into(),
+                available: true,
+                constraint: EquipmentConstraint::ResistanceBands {
+                    bands: vec![
+                        BandSpec {
+                            id: "b1".into(),
+                            effective_lb: 15.0,
+                            min_lb: None,
+                            max_lb: None,
+                            color_tag: Some("red".into()),
+                            count: 2,
+                        },
+                        BandSpec {
+                            id: "b2".into(),
+                            effective_lb: 35.0,
+                            min_lb: Some(25.0),
+                            max_lb: Some(50.0),
+                            color_tag: None,
+                            count: 1,
+                        },
+                    ],
+                    allow_stacking: true,
+                    uses: BandUses {
+                        standalone: true,
+                        assistance: true,
+                        cap_boost: true,
+                    },
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn home_gym_55lb_dumbbell_cap_adapts_chest_press_and_drops_90pct_ramp() {
+        let cat = load_real_catalog();
+        let home = home_gym_equipment();
+        let press = cat.get("db-bench-press").unwrap();
+
+        // Commercial baseline: 65 lb each (130 total) x 10 @ 2 RIR -> e1RM = 182 lb
+        let e1rm = estimate_e1rm_epley(130.0, 10, 2.0);
+        assert!((e1rm - 182.0).abs() < 0.01);
+
+        let p = prescribe_exercise(&cat, press, &home, e1rm, 2.0);
+        assert_eq!(p.display_setting_lb, 55.0);
+        assert_eq!(p.total_load_lb, 110.0);
+        assert!(p.reps_min >= 15 && p.reps_max <= 18);
+        assert_eq!(p.suggested_band_boost_lb, Some(15.0));
+
+        let cap = p.cap_adaptation.expect("must report cap adaptation");
+        assert_eq!(cap.strategy, CapStrategy::RepExpand);
+        assert_eq!(cap.baseline_reps, (8, 12));
+
+        // Warm-up ramp drops the 90% set because working reps >= 15
+        let ramp = calculate_warmup_ramp(p.display_setting_lb, p.reps_min, &home[0].constraint);
+        assert_eq!(ramp.len(), 2);
+        assert_eq!(ramp[0].display_setting_lb, 25.0);
+        assert_eq!(ramp[1].display_setting_lb, 40.0);
+    }
+
+    #[test]
+    fn cable_2_to_1_pulley_and_weighted_band_stacking_work_accurately() {
+        let stack = EquipmentConstraint::SelectorizedStack {
+            min_lb: 10.0,
+            max_lb: 200.0,
+            increment_lb: 10.0,
+            add_on_pin_lb: Some(5.0),
+            pulley_ratio: PulleyRatio::TwoToOne,
+        };
+        let settings = stack.available_settings_lb();
+        assert!(settings.contains(&105.0));
+        // 60 lb effective load on a 2:1 pulley needs 120 lb pin setting
+        assert_eq!(
+            total_to_display_setting(60.0, anyset_domain::LoadDisplayMode::StackSetting, &stack),
+            120.0
+        );
+
+        let bands = &home_gym_equipment()[2].constraint;
+        let band_loads = bands.available_settings_lb();
+        assert!(band_loads.contains(&15.0));
+        assert!(band_loads.contains(&30.0)); // 15 + 15 pair stacked
+        assert!(band_loads.contains(&35.0));
+        assert!(band_loads.contains(&50.0)); // 15 + 35 stacked
+        assert!(band_loads.contains(&65.0)); // 15 + 15 + 35 stacked
+    }
+
+    #[test]
+    fn mid_block_swap_credits_each_set_to_its_own_exercise_and_hyrox_fatigues_legs() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+
+        // Set 1: DB Bench Press, Set 2: swapped mid-block to Dumbbell Floor Press
+        let history = vec![
+            WorkoutSet {
+                id: "s1".into(),
+                block_id: "b1".into(),
+                exercise_id: "db-bench-press".into(),
+                set_index: 0,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(110.0),
+                target_reps_min: Some(15),
+                target_reps_max: Some(17),
+                target_rir: Some(2.0),
+                actual_weight_lb: Some(110.0),
+                actual_reps: Some(16),
+                actual_rir: Some(2.0),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: Some(120),
+                completed_at: Some(now - 7200),
+            },
+            WorkoutSet {
+                id: "s2".into(),
+                block_id: "b1".into(),
+                exercise_id: "dumbbell-floor-press".into(),
+                set_index: 1,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(110.0),
+                target_reps_min: Some(12),
+                target_reps_max: Some(15),
+                target_rir: Some(2.0),
+                actual_weight_lb: Some(110.0),
+                actual_reps: Some(14),
+                actual_rir: Some(2.0),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: Some(120),
+                completed_at: Some(now - 7000),
+            },
+        ];
+
+        let rec = compute_recovery(&cat, &targets, &history, now);
+        assert_eq!(rec.muscles[&MuscleGroup::Chest].weekly_effective_sets, 2.0);
+        // e1RM stays cleanly separated per exercise_id
+        assert!(best_exercise_e1rm_lb("db-bench-press", &history).unwrap() > best_exercise_e1rm_lb("dumbbell-floor-press", &history).unwrap());
+
+        // Plan a 45-min Home Gym workout with an explicit Upper override
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home_gym_equipment(),
+                history: &history,
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: true,
+                include_stretch: true,
+                allow_supersets: true,
+            },
+        );
+        assert_eq!(plan.chosen_split, SplitKind::Upper);
+        assert!(!plan.blocks.is_empty());
+        assert!(!plan.stretch_exercise_ids.is_empty());
+
+        // Similar swaps for DB Chest Press at Home Gym return real RepDB alternatives
+        let swaps = rank_similar_swaps(
+            &cat,
+            cat.get("db-bench-press").unwrap(),
+            true,
+            &home_gym_equipment(),
+            &history,
+            5,
+        );
+        assert!(!swaps.is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn prescribed_load_never_exceeds_location_cap_and_always_matches_valid_increment(
+            max_db in 15.0f32..120.0f32,
+            step in prop_oneof![Just(2.5f32), Just(5.0f32), Just(10.0f32)],
+            e1rm in 60.0f32..360.0f32,
+        ) {
+            let cat = load_real_catalog();
+            let press = cat.get("db-bench-press").unwrap();
+            let constraint = EquipmentConstraint::FreeWeight {
+                per_hand: true,
+                min_lb: 5.0,
+                max_lb: max_db,
+                increment_lb: step,
+                discrete_lb: None,
+            };
+            let eq = vec![
+                LocationEquipment {
+                    location_id: "loc".into(),
+                    equipment_id: "dumbbell_pair".into(),
+                    available: true,
+                    constraint: constraint.clone(),
+                    custom_photo_uri: None,
+                    notes: None,
+                    updated_at: 1,
+                },
+                LocationEquipment {
+                    location_id: "loc".into(),
+                    equipment_id: "adjustable_bench".into(),
+                    available: true,
+                    constraint: EquipmentConstraint::Station {
+                        supports_added_weight: false,
+                        max_added_weight_lb: None,
+                    },
+                    custom_photo_uri: None,
+                    notes: None,
+                    updated_at: 1,
+                },
+            ];
+
+            let p = prescribe_exercise(&cat, press, &eq, e1rm, 2.0);
+            let valid = constraint.available_settings_lb();
+            let max_valid = *valid.last().unwrap();
+
+            prop_assert!(p.display_setting_lb <= max_valid + 1e-3);
+            prop_assert!(
+                valid.iter().any(|&w| (w - p.display_setting_lb).abs() < 1e-3),
+                "prescribed {} not in valid settings {:?}",
+                p.display_setting_lb,
+                valid
+            );
+            prop_assert!(p.reps_min <= p.reps_max);
+            prop_assert!(p.reps_max <= 30);
+        }
+    }
+}

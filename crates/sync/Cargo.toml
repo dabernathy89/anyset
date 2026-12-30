@@ -1,0 +1,10 @@
+[package]
+name = "anyset-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyset-domain = { path = "../domain" }
+anyset-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true

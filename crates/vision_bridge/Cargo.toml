@@ -1,0 +1,8 @@
+[package]
+name = "anyset-vision-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyset-domain = { path = "../domain" }
+serde.workspace = true

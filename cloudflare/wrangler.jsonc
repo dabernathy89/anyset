@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "anyset-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_LIFTING_DO",
+        "class_name": "UserLiftingDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserLiftingDO"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ANYSET_MEDIA",
+      "bucket_name": "anyset-media"
+    }
+  ]
+}

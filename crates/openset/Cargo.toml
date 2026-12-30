@@ -1,0 +1,10 @@
+[package]
+name = "anyset-openset"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyset-domain = { path = "../domain" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
