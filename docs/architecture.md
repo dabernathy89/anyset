@@ -1,6 +1,6 @@
 # Technical & Domain Architecture — Anyset
 
-> Android-first native mobile app built with **Anomaly's Rune** (Rust + `wgpu`), **Cloudflare Durable Objects** (embedded SQLite sync), open-source exercise datasets, and an experimental **On-Device + Gemini Decision 2** gym equipment scanner.
+> Android-first native mobile app built with **Anomaly's Rune** (Rust + `wgpu`), **Cloudflare Durable Objects** (embedded SQLite sync), open-source exercise datasets, and a **Gemini Decision 2** gym equipment scanner.
 
 ---
 
@@ -13,37 +13,35 @@ flowchart TB
         Engine["crates/engine<br/>(Programming, Weight-Cap, Recovery, Timer)"]
         LocalDB["Local SQLite (rusqlite)<br/>(Catalog + Workouts + Outbox)"]
         SyncClient["crates/sync<br/>(Batched Op-Log Push/Pull)"]
-        KotlinShim["Thin Kotlin/JNI Host<br/>(CameraX, Foreground Timer, Haptics, Audio)"]
-        OnDeviceML["Experimental Tier A:<br/>On-Device LiteRT / ONNX Detector"]
+        KotlinShim["Thin Kotlin/JNI Host<br/>(Photo Picker, Foreground Timer, Haptics, Audio)"]
 
         UI <--> Engine
         Engine <--> LocalDB
         LocalDB <--> SyncClient
         UI <--> KotlinShim
-        KotlinShim <--> OnDeviceML
     end
 
     subgraph CF["Cloudflare Edge"]
         Worker["Cloudflare Worker<br/>(Auth, Routing, Vision Proxy)"]
         DO["UserLiftingDO (Durable Object)<br/>(Embedded SQLite + Monotonic op_log)"]
-        R2["Cloudflare R2<br/>(Optional Scan Frames & DB Snapshots)"]
+        R2["Cloudflare R2<br/>(Optional Scan Eval Logs & DB Snapshots)"]
     end
 
     subgraph Gemini["Google Gemini Platform"]
-        DecisionAPI["Experimental Tier B:<br/>Gemini Decisions API (gemini-decision-2)<br/>Zero-Output-Token Multimodal Taxonomy"]
+        DecisionAPI["Gemini Decisions API (gemini-decision-2)<br/>Zero-Output-Token Multimodal Taxonomy"]
     end
 
     SyncClient <-->|"HTTPS / WebSocket<br/>(Idempotent Op Batches)"| Worker
     Worker <--> DO
     Worker <--> R2
-    KotlinShim -->|"Selected Key Frames / Clip"| Worker
+    KotlinShim -->|"Selected Gym Photos"| Worker
     Worker -->|"Batched noul + choice Questions"| DecisionAPI
 ```
 
 ### Architectural Principles
 1. **100% Offline-First Execution:** The workout engine (`crates/engine`), canonical exercise catalog, and user history live locally in Rust + SQLite. Zero network calls are ever needed to start, adapt, override, or log a workout.
 2. **Zero-Boilerplate Cloud State via Durable Objects:** Every user maps deterministically to one `UserLiftingDO` (`env.USER_LIFTING_DO.idFromName(userId)`) with zero-latency embedded SQLite (`ctx.storage.sql`). No external Postgres, no connection poolers, no distributed locks.
-3. **Pure Rust Core for Future iOS Portability:** Only thin hardware shims (CameraX, Foreground Notification rest timer, VibrationEffect, AudioTrack, WakeLock) live in Kotlin; 90%+ of code—UI, programming math, sync, DB—compiles directly for Android today and iOS later.
+3. **Pure Rust Core for Future iOS Portability:** Only thin hardware shims (Photo Picker, Foreground Notification rest timer, VibrationEffect, AudioTrack, WakeLock) live in Kotlin; 90%+ of code—UI, programming math, sync, DB—compiles directly for Android today and iOS later.
 
 ---
 
@@ -61,9 +59,9 @@ lifting-tool/
 │   ├── engine/                      # Pure Rust workout generator, hybrid recovery model, weight-cap solver, Hyrox/interval planner
 │   ├── storage/                     # rusqlite schema, migrations, local outbox queue
 │   ├── sync/                        # HTTP/WS sync loop talking to Cloudflare Worker/DO
-│   ├── vision_bridge/               # Trait interface for Tier A (on-device) & Tier B (Gemini Decision 2)
+│   ├── vision_bridge/               # Worker `/vision/scan` client + Gemini Decision 2 precision/recall eval helpers
 │   └── app/                         # Anomaly Rune UI (Option C: Field Instrument), state store, headless snapshot tests
-├── android/                         # Thin Kotlin host shell (RuneActivity, CameraX, TimerService, Haptics)
+├── android/                         # Thin Kotlin host shell (RuneActivity, TimerService, Haptics)
 ├── cloudflare/
 │   ├── wrangler.toml                # Worker + UserLiftingDO (SQLite) + R2 bucket
 │   └── src/
@@ -86,7 +84,7 @@ Because Rune uses a minimal Kotlin host (`RuneActivity` + `RuneView` backed by `
 | --- | --- | --- |
 | `TimerForegroundService` | `ForegroundService` (`specialUse` / `shortService`), `NotificationCompat`, `AlarmManager` | Keeps inter-set rest timer accurate when screen locks or user switches apps (e.g., Spotify); shows live countdown + `+15s` / `Skip` actions in notification shade. |
 | `HapticsAndAudio` | `VibrationEffect` (Android 12+ primitives), `SoundPool` | Tactile confirmation on set log; distinct double-pulse + soft chime at 10s warning and 0s rest complete (respecting music ducking via `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`). |
-| `GymCameraBridge` | `CameraX` (`Preview`, `ImageAnalysis`, `VideoCapture`) | Captures still photos or short 10s walkaround clips, extracts sharp keyframes (Laplacian variance blur filter), and feeds frames to on-device LiteRT/ONNX or uploads compressed JPEGs to Worker → Gemini Decision 2. |
+| `PhotoPickerBridge` | Android Photo Picker (`PickMultipleVisualMedia`) | Lets the user pick up to 6 gym photos and sends compressed frames via `crates/vision_bridge` to Worker → Gemini Decision 2. |
 | `WakeLockAndPrefs` | `FLAG_KEEP_SCREEN_ON`, `EncryptedSharedPreferences` | Optional keep-screen-on toggle during active workout; secure storage for Cloudflare auth token. |
 
 ### Headless Visual Testing with Rune
@@ -208,14 +206,13 @@ Suppose the lifter's current estimated 1RM on Flat DB Chest Press is `182 lb` to
 
 ## 4. Open-Source Exercise & Equipment Database Strategy
 
-We adopt **`RepDB/exercise-dataset`** (Free Tier) as our **primary catalog & visual asset source**, paired with `MoveKit` for supplemental movement-pattern aliases and CC BY 4.0 Roboflow datasets strictly for on-device ML training:
+We adopt **`RepDB/exercise-dataset`** (Free Tier) as our **primary catalog & visual asset source**, paired with `MoveKit` for supplemental movement-pattern aliases:
 
 | Source | License / Format | Role & Guardrails |
 | --- | --- | --- |
 | **`RepDB/exercise-dataset`** *(Primary)* | **RepDB Free Tier License** — Free for personal & commercial in-app use with visible attribution (*"Exercise data by RepDB (repdb.co)"* in Settings/About + README) | **~708 exercises** (`exercises.json` / `exercises.csv`) covering strength, stretching, and mobility; **uniform 512×512 WebP illustrations** (`<id>-start.webp` + `<id>-peak.webp` for lifts, single image for stretches); plus **companion equipment icons & target muscle heatmaps** in one consistent visual style. **Guardrails:** Do not re-host as a raw public API/dataset and **never use RepDB images to train ML/vision models**. |
 | **`movekit/exercise-database`** *(Supplemental)* | Open JSON/CSV (JSON Schema 2020-12) | Cross-reference for movement pattern tags (`horizontal_push`, `vertical_pull`, `hinge`, `squat`, `carry`) and exercise search aliases. |
-| **User's Own Gym Scan Crops** | User-owned local / private R2 | Optional per-location thumbnail override in Equipment Manager so Home Gym displays *your* actual dumbbells, bench, and bands. |
-| **Roboflow Universe (`FitForge` 100+ classes, `Bangkit Academy`)** | **CC BY 4.0** · Labeled real-world gym photos | Strictly for training & evaluating **Tier A** on-device object detection (YOLO/LiteRT) — completely separate from RepDB UI assets. |
+| **User's Own Gym Scan Photos** | User-owned local / private R2 | Optional per-location thumbnail override in Equipment Manager so Home Gym displays *your* actual dumbbells, bench, and bands. |
 
 > **Why RepDB Free Tier fits here:** Instead of stitching together mismatched photos or navigating `free-exercise-db`'s unclear image copyrights, RepDB gives us 708 exercises, start/peak WebP form visuals, stretch visuals, muscle heatmaps, and equipment graphics in one clean offline bundle—requiring only a clean attribution line in Settings/About and README. (Optionally upgradeable later to RepDB Standard if 1024px / looping WebPs / no-attribution are ever desired.)
 
@@ -231,9 +228,9 @@ Compiled into a read-only bundled SQLite seed (`catalog_v1.sqlite`) + compressed
 
 ---
 
-## 5. Experimental Gym Equipment Vision Pipeline (On-Device + Gemini Decision 2)
+## 5. Gym Equipment Vision Pipeline (Gemini Decision 2)
 
-Mapping a gym by manually tapping 40 checkboxes is tedious. We design a **two-tier experimental pipeline** that lets us benchmark **on-device detection** alongside **Gemini Decision 2** (`gemini-decision-2`), combining the best of both worlds.
+Mapping a gym by manually tapping 30+ checkboxes is tedious. Anyset sends 1–6 user-selected gym photos in a single pass to **Gemini Decision 2** (`gemini-decision-2`) via the Cloudflare Worker `/vision/scan` endpoint for fast, calibrated closed-set equipment detection.
 
 ### 5.1 Canonical Equipment Taxonomy (~56 Equipment IDs)
 Grouped into clean categories (including Hyrox & conditioning gear already present in RepDB!):
@@ -244,14 +241,7 @@ Grouped into clean categories (including Hyrox & conditioning gear already prese
 - **Conditioning, Plyo & Hyrox Stations:** Sled + Turf (empty weight + max plates), SkiErg, RowErg, Air/Assault Bike, Treadmill / Outdoor Track, Wall Ball (exact ball weights e.g. `14 / 20 lb`), Sandbag (exact bag weights e.g. `22 / 44 / 66 lb`), Plyo Box (heights e.g. `20 / 24 / 30 in`), Battle Rope, Jump Rope.
 - **Bands & Accessories:** Resistance Bands (weighted & stackable), Suspension Trainer (TRX), Lifting Straps/Belt, Landmine Attachment.
 
-### 5.2 Tier A — Experimental On-Device Detector (Android)
-- **Runtime:** Android `CameraX` `ImageAnalysis` → **LiteRT (TensorFlow Lite) / ONNX Runtime** (`ort` or Kotlin LiteRT GPU delegate) running a quantized INT8 object detector (`YOLOv11-n` or `YOLO-World` open-vocabulary exported to `.tflite`/`.onnx`).
-- **Role in UX:**
-  1. **Live viewfinder feedback (offline, 15–30 fps):** Draws lightweight bounding boxes on obvious anchors (dumbbells, bench, rack, barbell, cable stack) and nudges the user (*"3 items spotted — pan toward the weight rack to check max weight"*).
-  2. **Keyframe selector:** Picks 4–8 sharp, non-redundant frames maximizing bounding-box diversity so we don't upload blurry video frames.
-  3. **Offline fallback:** If completely offline in a basement gym, pre-checks Tier A detections locally with a badge `On-device scan (verify when online)`.
-
-### 5.3 Tier B — Gemini Decisions API (`gemini-decision-2`) Multimodal Verification
+### 5.2 Gemini Decisions API (`gemini-decision-2`) Single-Pass Classification
 Why **Gemini Decision 2** is a uniquely great fit here:
 - **Zero output tokens, ultra-low latency & cost:** We send the 4–8 keyframes (or short 10s compressed clip) **once** as shared multimodal input and evaluate **~60–80 closed-set questions in a single pass**!
 - **Calibrated probabilities (not hallucinated JSON):** Every equipment item gets a real probability $p \in [0, 1]$ so the UI routes decisions cleanly.
@@ -308,11 +298,11 @@ const result = await genai.decisions.create({
 });
 ```
 
-### 5.4 Confidence-Tiered Confirmation UI & Experiment Harness
+### 5.3 Confidence-Tiered Confirmation UI & Evaluation Harness
 - **Auto-Checked (`p ≥ 0.85`):** Green check, collapsed into "Detected (12)" summary so the user doesn't waste time tapping obvious items.
 - **Quick Confirm (`0.35 ≤ p < 0.85`):** Surfaced prominently in a "Did we spot these?" horizontal chip strip for 1-tap Yes/No.
 - **Weight-Cap Pre-Fill:** If `dumbbell_max_tier` predicts `up_to_55lb` (`p ≥ 0.6`), pre-fills `110 lb total (55 lb/hand)` with a prominent quick-adjust stepper so the lifter confirms exact cap in 1 tap.
-- **Experiment Harness:** Store anonymized scan comparison logs `(tier_a_preds, tier_b_probs, user_confirmed_truth, latency_ms)` locally/in R2 so we can directly measure Tier A vs. Tier B precision/recall and decide which categories can eventually run 100% on-device.
+- **Evaluation Harness:** Optionally store anonymized scan results `(decision_probs, user_confirmed_truth, latency_ms)` locally/in R2 (opt-in, off by default) to measure `gemini-decision-2` precision/recall across gym types and tune probability thresholds.
 
 ---
 
@@ -451,5 +441,5 @@ CREATE TABLE op_log (
 | --- | --- | --- |
 | **Anomaly Rune is pre-release on Android** | Missing high-level mobile widgets (camera view, bottom sheets, system notifications) or API churn. | Pin exact Rune Git rev in `Cargo.toml`; isolate all UI primitives behind `crates/app/src/components/` and keep all domain logic in pure Rust crates (`engine`, `storage`, `sync`) completely decoupled from Rune. |
 | **Background Rest Timer killed by Android Doze / OEM battery savers** | Lifter misses rest end while phone is locked. | Run rest timer via Kotlin `ForegroundService` with monotonic `SystemClock.elapsedRealtime()` end-timestamp (never tick counters in suspended UI thread). |
-| **On-device vision false positives in cluttered gyms** | Cluttered racks confuse lightweight YOLO models. | Make Tier A advisory/framing-only and treat **Gemini Decision 2** (`gemini-decision-2`) calibrated probabilities + user 1-tap confirmation as the authoritative onboarding path. |
+| **Vision false positives in cluttered gyms** | Partial occlusions or background gear in wide gym photos. | Surface **Gemini Decision 2** (`gemini-decision-2`) calibrated probabilities in 3 tiers (`Auto-Added p≥0.85`, `Verify 0.35–0.85`, `Not Seen`) with 1-tap user confirmation before saving. |
 | **Open-source dataset inconsistencies** | Duplicate exercises, missing fractional muscles, or vague equipment names across `free-exercise-db` / `MoveKit`. | Build deterministic compile-time validation tests in `crates/catalog` verifying every exercise maps to valid canonical `equipment_id`s, valid `muscle_id`s, and a valid `load_model`. |

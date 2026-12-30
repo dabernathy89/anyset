@@ -1,6 +1,6 @@
 //! Gym equipment vision bridge talking to Anyset's Cloudflare Worker `/vision/scan`
 //! (`gemini-decision-2` batched `noul` + `choice` zero-output-token pass) plus
-//! Tier A / Tier B precision-recall evaluation helpers.
+//! precision-recall evaluation helpers.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

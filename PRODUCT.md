@@ -48,7 +48,7 @@ The app always has a strong, recovery-aware recommendation ready in one tap, *an
      - **Barbells + Plates:** bar weight, plate inventory or max load + smallest plate increment (including micro-plates).
      - **Cable Stacks / Machines:** min/max, stack step, add-on weight pin, and pulley ratio (`1:1` vs. `2:1`).
      - **Resistance Bands:** explicit **resistance weight ratings** (e.g., `15 lb`, `35 lb`, `65 lb`, or tension range `25–50 lb`) with optional stacking (`15 + 35 = 50 lb`) and color strictly as an optional visual identifier — never color-only pickers.
-   - Rapid onboarding via hybrid vision experiment: on-device fast detection + **Gemini Decision 2** multimodal closed-set verification, feeding directly into the Equipment Manager.
+   - Rapid onboarding via **Gemini Decision 2** multimodal closed-set photo scanning, feeding calibrated detections directly into the Equipment Manager.
 2. **Hybrid-Ready Programming Engine (Strength + Hyrox / Conditioning)**
    - Tracks **local per-muscle recovery & weekly effective sets** (with fractional secondary-muscle credit) alongside **systemic / aerobic fatigue** so conditioning sessions (runs, SkiErg, RowErg, heavy sled pushes, plyometrics) intelligently inform strength recommendations and vice versa.
    - Hybrid **RIR/RPE + weight/rep double progression** for lifting, plus **OpenSet-aligned execution modes** (`sequential`, `superset`, `cluster`, `circuit`, `interval`, `emom`, `amrap`, `for_time`) and multi-axis metrics (`load`, `reps`, `distance`, `duration`, `pace`, `watts`, `calories`) for cardio, plyos, and Hyrox prep.
