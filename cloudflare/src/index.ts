@@ -8,10 +8,10 @@ import { UserLiftingDO } from "./user-lifting-do";
 
 export { UserLiftingDO };
 
-export interface WorkerRuntimeEnv extends Env {
+export type WorkerRuntimeEnv = Omit<Env, "GEMINI_API_KEY"> & {
   GEMINI_API_KEY?: string;
   API_AUTH_TOKEN?: string;
-}
+};
 
 export function createWorkerHandler(deps?: { decisionsRunner?: DecisionsRunner }) {
   return {

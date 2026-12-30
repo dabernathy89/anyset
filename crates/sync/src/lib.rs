@@ -101,6 +101,7 @@ impl SyncClient {
     pub fn new(config: SyncConfig) -> Self {
         let timeout = Duration::from_secs(config.timeout_secs.max(3));
         let agent = ureq::AgentBuilder::new()
+            .user_agent("Anyset/0.1")
             .timeout_connect(timeout)
             .timeout_read(timeout)
             .timeout_write(timeout)
@@ -374,7 +375,7 @@ mod tests {
                     "missing auth header in: {head}"
                 );
                 assert!(
-                    head.to_ascii_lowercase().contains("x-anyset-user-id: daniel"),
+                    head.to_ascii_lowercase().contains("x-anyset-user-id: demo-user"),
                     "missing user id header in: {head}"
                 );
 
@@ -421,7 +422,7 @@ mod tests {
             }
         });
 
-        let cfg = SyncConfig::new(format!("http://{addr}"), "daniel").with_auth_token("secret-tok");
+        let cfg = SyncConfig::new(format!("http://{addr}"), "demo-user").with_auth_token("secret-tok");
         let client = SyncClient::new(cfg);
 
         let mut phone = LocalStore::open_in_memory("pixel-9").unwrap();

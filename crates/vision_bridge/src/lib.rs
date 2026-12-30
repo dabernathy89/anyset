@@ -184,6 +184,7 @@ impl VisionClient {
     ) -> Self {
         let timeout = Duration::from_secs(30);
         let agent = ureq::AgentBuilder::new()
+            .user_agent("Anyset/0.1")
             .timeout_connect(timeout)
             .timeout_read(timeout)
             .timeout_write(timeout)
@@ -374,7 +375,7 @@ mod tests {
             stream.write_all(http.as_bytes()).unwrap();
         });
 
-        let client = VisionClient::new(format!("http://{addr}"), "daniel", Some("tok-1".into()));
+        let client = VisionClient::new(format!("http://{addr}"), "demo-user", Some("tok-1".into()));
         let frame = encode_frame_bytes(&[0xFF, 0xD8, 0xFF, 0xE0], None).unwrap();
         let res = client
             .scan_gym(&VisionScanRequest {

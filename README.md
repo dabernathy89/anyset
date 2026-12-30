@@ -18,6 +18,49 @@ Offline-first native Android strength, hypertrophy, and hybrid/Hyrox training ap
 - `crates/` — Rust workspace (`domain`, `openset`, `catalog`, `engine`, `storage`, `sync`, `vision_bridge`, `app`)
 - `cloudflare/` — Cloudflare Worker + SQLite-backed `UserLiftingDO` + Gemini Decision 2 `/vision/scan` endpoint
 
+## Self-Hosting & Configuration
+
+Anyset contains **no hardcoded personal domains, account IDs, or API keys**. Everything account-specific lives in gitignored local config or Cloudflare Worker secrets:
+
+### 1. Deploy the Cloudflare Worker (`cloudflare/`)
+```bash
+cd cloudflare
+npm install
+npx wrangler r2 bucket create anyset-media
+
+# Option A: Deploy to your default *.workers.dev subdomain
+npm run deploy
+
+# Option B: Deploy to your own custom domain (gitignored local config)
+cp wrangler.local.example.jsonc wrangler.local.jsonc
+# Edit `pattern` and `zone_name` in wrangler.local.jsonc, then:
+npm run deploy:local
+
+# Upload runtime secrets (never committed)
+npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put API_AUTH_TOKEN
+```
+
+### 2. Optional: Pre-fill Your Worker URL in Local Android Builds
+```bash
+cp anyset.local.example.env anyset.local.env
+# Set ANYSET_DEFAULT_API_URL=https://anyset-api.example.com
+```
+You can also leave `anyset.local.env` absent and enter your Worker URL + `API_AUTH_TOKEN` directly inside the app's **Sync & Export** sheet on-device.
+
+### 3. Build & Test
+```bash
+# Rust workspace & headless Rune UI tests
+cargo test --workspace
+
+# Cloudflare Worker + SQLite Durable Object tests
+cd cloudflare && npm test
+
+# Build Android APK (requires Android SDK/NDK + rune-cli)
+source scripts/android-env.sh
+rune android build --release --manifest-path crates/app/Cargo.toml --abi arm64-v8a
+```
+
 ## Attribution
 
 Exercise data by [RepDB](https://repdb.co)

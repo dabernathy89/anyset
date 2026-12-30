@@ -252,7 +252,8 @@ impl State {
     }
 
     pub fn new_in_memory(now_ms: i64) -> Self {
-        let store = LocalStore::open_in_memory("test-device").expect("sqlite memory");
+        let mut store = LocalStore::open_in_memory("test-device").expect("sqlite memory");
+        let _ = store.set_setting("sync_url", "");
         Self::from_store_with_label(load_catalog(), store, now_ms, "In-memory test".into())
     }
 
@@ -270,7 +271,7 @@ impl State {
             .ok()
             .flatten()
             .or_else(|| std::env::var("ANYSET_API_URL").ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| option_env!("ANYSET_DEFAULT_API_URL").unwrap_or("").into());
         let user_id = store
             .get_setting("sync_user_id")
             .ok()
@@ -2077,7 +2078,7 @@ mod tests {
         // Sync config text inputs save directly to SQLite sync_state
         tap(&mut rt, "sync_settings_btn", 0.3);
         rt.state.sync_url_input = TextEdit::new("https://anyset-api.example.workers.dev");
-        rt.state.sync_user_input = TextEdit::new("daniel");
+        rt.state.sync_user_input = TextEdit::new("demo-user");
         rt.frame(0.35);
         tap(&mut rt, "settings_save_config_btn", 0.4);
         assert_eq!(
@@ -2241,7 +2242,7 @@ mod tests {
             scale: 2.0,
         };
         let mut st = State::new_in_memory(base_ms);
-        st.configure_sync(SyncConfig::new(format!("http://{addr}"), "daniel"));
+        st.configure_sync(SyncConfig::new(format!("http://{addr}"), "demo-user"));
         assert!(st.pending_outbox_count() > 0);
 
         let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
