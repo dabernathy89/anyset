@@ -283,21 +283,20 @@ jobs:
             echo "${KOTLIN_DIR}/kotlinc/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Run Rust workspace tests
-        run: cargo test --workspace --locked
-
-      - name: Optional RepDB catalog seed
+      - name: Fetch RepDB Free Tier catalog and illustrations
         env:
           REPDB_EXERCISES_URL: ${{ secrets.REPDB_EXERCISES_URL }}
         run: |
           set -euo pipefail
+          bash scripts/fetch-repdb.sh
           if [ -n "${REPDB_EXERCISES_URL}" ]; then
-            echo "Downloading RepDB exercises feed from configured REPDB_EXERCISES_URL..."
+            echo "Overriding exercises.json from configured REPDB_EXERCISES_URL..."
             curl -fsSL "${REPDB_EXERCISES_URL}" -o data/sources/repdb/exercises.json
-            cargo run --release --locked -p anyset-catalog --bin seed_catalog
-          else
-            echo "REPDB_EXERCISES_URL secret not set; building with built-in catalog fallback."
+            cargo run --locked -p anyset-catalog --bin seed_catalog
           fi
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
       - name: Decode and verify release signing keystore
         env:

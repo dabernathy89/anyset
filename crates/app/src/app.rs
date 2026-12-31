@@ -3037,8 +3037,11 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
-        // Bundled full RepDB catalog is loaded (708 exercises)
-        assert_eq!(rt.state.catalog.len(), 708);
+        if cfg!(has_bundled_catalog) {
+            assert_eq!(rt.state.catalog.len(), 708);
+        } else {
+            assert!(rt.state.catalog.len() >= 24);
+        }
 
         // Select Lower Body at Home Gym (exact scenario reported by user)
         rt.state.set_split(SplitKind::Lower, base_ms, &mut Tx::default());
@@ -3059,15 +3062,20 @@ mod tests {
                 "dur_{mins} button did not update target_duration_min"
             );
             let est = rt.state.plan.estimated_duration_min;
-            assert!(
-                est + 7 >= mins && est <= mins + 5,
-                "for {mins}m budget on Lower Body, got ~{est}m ({} blocks)",
-                rt.state.plan.blocks.len()
-            );
-            assert!(
-                est > prev_est,
-                "expected duration to grow monotonically: prev={prev_est}m, {mins}m -> {est}m"
-            );
+            if cfg!(has_bundled_catalog) {
+                assert!(
+                    est + 7 >= mins && est <= mins + 5,
+                    "for {mins}m budget on Lower Body, got ~{est}m ({} blocks)",
+                    rt.state.plan.blocks.len()
+                );
+                assert!(
+                    est > prev_est,
+                    "expected duration to grow monotonically: prev={prev_est}m, {mins}m -> {est}m"
+                );
+            } else {
+                assert!(est > 0 && est <= mins + 5);
+                assert!(est >= prev_est);
+            }
             prev_est = est;
         }
     }

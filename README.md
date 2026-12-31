@@ -72,7 +72,7 @@ Configure these repository Actions secrets before tagging a release (`git tag v0
 | `ANDROID_KEYSTORE_PASSWORD` | Yes | Keystore password |
 | `ANDROID_KEY_ALIAS` | Yes | Signing key alias (e.g. `anyset-release`) |
 | `ANDROID_KEY_PASSWORD` | No | Key password (defaults to `ANDROID_KEYSTORE_PASSWORD` for PKCS12) |
-| `REPDB_EXERCISES_URL` | No | Optional URL to download `exercises.json` and bundle the full 708-exercise catalog |
+| `REPDB_EXERCISES_URL` | No | Optional URL to override `exercises.json` (by default the workflow runs `scripts/fetch-repdb.sh` to bundle all 708 RepDB Free Tier exercises and WebP illustrations) |
 
 ## Attribution
 

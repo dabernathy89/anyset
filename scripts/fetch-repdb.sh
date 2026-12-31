@@ -23,6 +23,6 @@ cp -r "$TMP_DIR/repdb/images/flat/." "$REPO_ROOT/data/sources/repdb/images/flat/
 cp -r "$TMP_DIR/repdb/images/equipment/." "$REPO_ROOT/data/sources/repdb/images/equipment/"
 
 echo "Rebuilding data/generated/catalog.sqlite..."
-(cd "$REPO_ROOT" && cargo run -p anyset-catalog --bin seed_catalog)
+(cd "$REPO_ROOT" && cargo run --locked -p anyset-catalog --bin seed_catalog)
 
 echo "Done: $(ls "$REPO_ROOT/data/sources/repdb/images/flat" | wc -l) flat illustrations, $(ls "$REPO_ROOT/data/sources/repdb/images/equipment" | wc -l) equipment icons."
