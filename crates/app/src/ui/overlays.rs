@@ -6,7 +6,11 @@ use anyset_android_bridge::RestAlertMode;
 use anyset_domain::ExecutionMode;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
-use crate::app::{Overlay, State, VisionScanState, format_lb, short_unit_label, split_label};
+use crate::app::{
+    InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
+    history_display_weight_lb, history_unit_tag, muscle_label, pattern_label, short_unit_label,
+    split_label,
+};
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
@@ -49,7 +53,17 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             exercise_id,
             block_idx,
             slot_idx,
-        } => Some(info_sheet(s, exercise_id, *block_idx, *slot_idx, scale, insets)),
+            return_to,
+        } => Some(info_sheet(
+            s,
+            exercise_id,
+            *block_idx,
+            *slot_idx,
+            return_to.clone(),
+            now_ms,
+            scale,
+            insets,
+        )),
         Overlay::Swap {
             block_idx,
             slot_idx,
@@ -66,12 +80,21 @@ fn close_overlay_btn() -> El {
 
 /// Edge-to-edge full-screen sheet respecting Android status bar, gesture bar, and IME keyboard.
 fn modal_shell(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
+    modal_shell_with_close_label(key, title, "Close", insets, content)
+}
+
+fn modal_shell_with_close_label(
+    key: &'static str,
+    title: impl Into<String>,
+    close_label: &'static str,
+    insets: SafeInsets,
+    content: El,
+) -> El {
     col()
         .key(key)
         .role("dialog")
         .modal_tx(false, |st: &mut State, tx: &mut Tx| {
-            st.overlay = Overlay::None;
-            tx.haptic(rune::Haptic::Selection);
+            st.dismiss_current_overlay(tx);
         })
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
@@ -95,7 +118,11 @@ fn modal_shell(key: &'static str, title: impl Into<String>, insets: SafeInsets, 
                         .font(sans(18.0, 700.0))
                         .color(Color::srgb(TEXT_PRIMARY)),
                 )
-                .child(close_overlay_btn()),
+                .child(header_keycap("overlay_close_btn", close_label).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.dismiss_current_overlay(tx);
+                    },
+                )),
         )
         .child(content)
 }
@@ -320,11 +347,18 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         )
 }
 
+fn format_mmss_sec(sec: f32) -> String {
+    let s = sec.round().max(0.0) as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 fn info_sheet(
     s: &State,
     exercise_id: &str,
-    block_idx: usize,
-    slot_idx: usize,
+    block_idx: Option<usize>,
+    slot_idx: Option<usize>,
+    return_to: InfoReturn,
+    now_ms: i64,
     scale: f32,
     insets: SafeInsets,
 ) -> El {
@@ -343,8 +377,8 @@ fn info_sheet(
                 .iter()
                 .map(|m| {
                     format!(
-                        "{:?}{}",
-                        m.muscle,
+                        "{}{}",
+                        muscle_label(m.muscle),
                         if m.weight >= 0.99 { "" } else { " (sec)" }
                     )
                 })
@@ -353,17 +387,24 @@ fn info_sheet(
         })
         .unwrap_or_else(|| "Primary muscles".into());
 
-    let prescribed = s
-        .active
-        .as_ref()
-        .and_then(|a| a.blocks.get(block_idx))
-        .and_then(|b| b.slots.get(slot_idx))
-        .or_else(|| {
-            s.plan
-                .blocks
-                .get(block_idx)
-                .and_then(|b| b.exercises.get(slot_idx))
-        });
+    let (prescribed, planned_sets) = match (block_idx, slot_idx) {
+        (Some(b_idx), Some(s_idx)) => {
+            if let Some(a) = &s.active {
+                let blk = a.blocks.get(b_idx);
+                (
+                    blk.and_then(|b| b.slots.get(s_idx)),
+                    blk.map(|b| b.total_rounds),
+                )
+            } else {
+                let blk = s.plan.blocks.get(b_idx);
+                (
+                    blk.and_then(|b| b.exercises.get(s_idx)),
+                    blk.map(|b| b.sets),
+                )
+            }
+        }
+        _ => (None, None),
+    };
 
     let mut body = col()
         .w_full()
@@ -383,6 +424,101 @@ fn info_sheet(
             name,
             format!("MUSCLES: {muscles_str}"),
         ));
+
+    // Overview metadata well: movement pattern, required equipment, and today's planned target
+    if spec.is_some() || prescribed.is_some() {
+        let mut overview = col()
+            .key("info_overview_card")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE));
+
+        if let Some(sp) = spec {
+            let mut tags = vec![pattern_label(sp.pattern).to_uppercase()];
+            if sp.is_compound {
+                tags.push("COMPOUND".into());
+            } else {
+                tags.push("ISOLATION".into());
+            }
+            if sp.is_unilateral {
+                tags.push("UNILATERAL".into());
+            }
+            if sp.is_bodyweight {
+                tags.push("BODYWEIGHT".into());
+            }
+            let eq_req = sp.required_equipment();
+            let eq_str = if eq_req.is_empty() {
+                "Bodyweight / None".to_string()
+            } else {
+                eq_req
+                    .into_iter()
+                    .map(equipment_label)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            };
+
+            overview = overview
+                .child(
+                    text(tags.join(" · "))
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    text(format!("Equipment: {eq_str}"))
+                        .font(sans(13.0, 500.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                );
+        }
+
+        if let Some(p) = prescribed {
+            let sets_prefix = planned_sets.map(|n| format!("{n}×")).unwrap_or_default();
+            let target_line = if p.display_setting_lb > 0.0 {
+                format!(
+                    "{sets_prefix}{}-{} @ {} {} · {} RIR",
+                    p.reps_min,
+                    p.reps_max,
+                    format_lb(p.display_setting_lb),
+                    short_unit_label(spec),
+                    format_lb(p.target_rir)
+                )
+            } else {
+                format!(
+                    "{sets_prefix}{}-{} reps · {} RIR",
+                    p.reps_min,
+                    p.reps_max,
+                    format_lb(p.target_rir)
+                )
+            };
+            overview = overview.child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text("TODAY'S TARGET")
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    )
+                    .child(
+                        text(target_line)
+                            .font(mono(12.0, 700.0))
+                            .color(Color::srgb(SAFETY_ORANGE))
+                            .wrap(),
+                    ),
+            );
+        }
+
+        body = body.child(overview);
+    }
 
     // Weight-cap adaptation + optional band boost explanation
     if let Some(p) = prescribed {
@@ -432,64 +568,222 @@ fn info_sheet(
         }
     }
 
-    // Last-session history
-    let last_sets = s.last_session_sets(exercise_id);
-    if !last_sets.is_empty() {
-        let hist_str = last_sets
-            .iter()
-            .filter_map(|ws| {
-                Some(format!(
-                    "{}×{}",
-                    format_lb(ws.actual_weight_lb?),
-                    ws.actual_reps?
-                ))
+    // Exercise history (all-time SQLite sessions + cross-location best e1RM)
+    let hist = s.exercise_history_summary(exercise_id);
+    let now_sec = now_ms / 1000;
+    let unit_tag = history_unit_tag(spec);
+
+    let mut hist_header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(if hist.total_logged_sets > 0 {
+                format!("EXERCISE HISTORY ({} SETS)", hist.total_logged_sets)
+            } else {
+                "EXERCISE HISTORY".to_string()
             })
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        body = body.child(
+            .font(mono(12.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+    if let Some(e1rm) = hist.best_e1rm_lb {
+        hist_header = hist_header.child(
+            text(format!("BEST {} LB e1RM", format_lb(e1rm)))
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(STATE_READY)),
+        );
+    }
+
+    let mut hist_section = col()
+        .key("info_history_section")
+        .w_full()
+        .gap(6.0)
+        .child(hist_header);
+
+    if hist.sessions.is_empty() {
+        hist_section = hist_section.child(
             col()
+                .key("info_history_empty")
                 .w_full()
-                .px(10.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("No prior sets logged yet for this exercise.")
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (sess_idx, sess) in hist.sessions.iter().enumerate() {
+            let age = format_relative_age(sess.completed_at, now_sec);
+            let session_label = match (sess_idx == 0, &sess.location_name) {
+                (true, Some(loc)) => format!("LAST TIME · {loc} · {age}"),
+                (true, None) => format!("LAST TIME · {age}"),
+                (false, Some(loc)) => format!("{loc} · {age}"),
+                (false, None) => age,
+            };
+            let is_conditioning_sess = sess
+                .sets
+                .iter()
+                .all(|ws| ws.actual_weight_lb.is_none() && (ws.actual_distance_m.is_some() || ws.actual_duration_sec.is_some()));
+
+            let mut sess_card = col()
+                .key(format!("info_hist_sess_{sess_idx}"))
+                .w_full()
+                .px(12.0)
                 .py(10.0)
                 .gap(4.0)
                 .radius(6.0)
                 .fill(Color::srgb(BG_RECESS))
-                .child(
-                    text("LAST TIME (TOTAL LOAD)")
-                        .font(mono(11.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
+                .border_sides(
+                    [1.0, 1.0, 1.0, if sess_idx == 0 { 3.0 } else { 1.0 }],
+                    Color::srgb(if sess_idx == 0 {
+                        STATE_READY
+                    } else {
+                        BORDER_HAIRLINE
+                    }),
                 )
                 .child(
-                    text(hist_str)
-                        .font(mono(13.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
-                ),
-        );
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(session_label)
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(if sess_idx == 0 {
+                                    STATE_READY
+                                } else {
+                                    TEXT_SECONDARY
+                                }))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(if is_conditioning_sess { "STATION" } else { unit_tag })
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+
+            for (set_i, ws) in sess.sets.iter().enumerate() {
+                let (metric_text, effort_text) = if let (Some(w_total), Some(reps)) =
+                    (ws.actual_weight_lb, ws.actual_reps)
+                {
+                    let disp_w = history_display_weight_lb(w_total, spec);
+                    let metric = if disp_w > 0.0 {
+                        format!("{} × {}", format_lb(disp_w), reps)
+                    } else {
+                        format!("BW × {reps}")
+                    };
+                    let effort = ws
+                        .actual_rir
+                        .map(|r| format!("{} RIR", format_lb(r)))
+                        .unwrap_or_default();
+                    (metric, effort)
+                } else if let Some(reps) = ws.actual_reps {
+                    let effort = ws
+                        .actual_rir
+                        .map(|r| format!("{} RIR", format_lb(r)))
+                        .unwrap_or_default();
+                    (format!("BW × {reps}"), effort)
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(d) = ws.actual_distance_m {
+                        parts.push(format!("{}m", format_lb(d)));
+                    }
+                    if let Some(dur) = ws.actual_duration_sec {
+                        parts.push(format_mmss_sec(dur));
+                    }
+                    let effort = ws
+                        .actual_rpe
+                        .map(|r| format!("RPE {r:.1}"))
+                        .unwrap_or_default();
+                    (
+                        if parts.is_empty() {
+                            "Completed".into()
+                        } else {
+                            parts.join(" · ")
+                        },
+                        effort,
+                    )
+                };
+
+                sess_card = sess_card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(format!("Set {}", set_i + 1))
+                                .font(mono(12.0, 500.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        )
+                        .child(
+                            text(metric_text)
+                                .font(mono(13.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        )
+                        .child(
+                            text(effort_text)
+                                .font(mono(12.0, 500.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+            }
+
+            hist_section = hist_section.child(sess_card);
+        }
     }
+    body = body.child(hist_section);
 
     // RepDB Form Cues & Tips
     if let Some(sp) = spec {
+        if !sp.instructions.is_empty() || !sp.tips.is_empty() {
+            body = body.child(
+                text("FORM CUES")
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            );
+            for step in &sp.instructions {
+                body = body.child(
+                    text(format!("• {step}"))
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                );
+            }
+            for tip in &sp.tips {
+                body = body.child(
+                    text(format!("TIP: {tip}"))
+                        .font(sans(13.0, 600.0))
+                        .color(Color::srgb(STATE_READY))
+                        .wrap(),
+                );
+            }
+        }
+    }
+
+    if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
         body = body.child(
-            text("FORM CUES")
-                .font(mono(12.0, 700.0))
-                .color(Color::srgb(TEXT_SECONDARY)),
+            keycap("info_swap_btn", "Swap This Exercise", false, 44.0)
+                .w_full()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx: s_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                }),
         );
-        for step in &sp.instructions {
-            body = body.child(
-                text(format!("• {step}"))
-                    .font(sans(13.0, 400.0))
-                    .color(Color::srgb(TEXT_PRIMARY))
-                    .wrap(),
-            );
-        }
-        for tip in &sp.tips {
-            body = body.child(
-                text(format!("TIP: {tip}"))
-                    .font(sans(13.0, 600.0))
-                    .color(Color::srgb(STATE_READY))
-                    .wrap(),
-            );
-        }
     }
 
     body = body.child(
@@ -498,7 +792,12 @@ fn info_sheet(
             .color(Color::srgb(TEXT_SECONDARY)),
     );
 
-    modal_shell("info_sheet", "Exercise Info", insets, body)
+    let close_label = if return_to == InfoReturn::None {
+        "Close"
+    } else {
+        "Back"
+    };
+    modal_shell_with_close_label("info_sheet", "Exercise Info", close_label, insets, body)
 }
 
 fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: SafeInsets) -> El {
@@ -542,6 +841,7 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                 format!("{}-{} reps", cand.prescribed.reps_min, cand.prescribed.reps_max)
             };
 
+            let ex_id_info = ex_id.clone();
             list = list.child(
                 row()
                     .key(format!("swap_cand_{idx}"))
@@ -588,11 +888,32 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                             ),
                     )
                     .child(
-                        keycap(format!("swap_pick_{idx}"), "Use", false, 40.0).on_press(
-                            move |st: &mut State, tx: &mut Tx| {
-                                st.apply_swap(block_idx, slot_idx, &ex_id, tx);
-                            },
-                        ),
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                keycap(format!("swap_info_{idx}"), "Info", false, 40.0).on_press(
+                                    move |st: &mut State, tx: &mut Tx| {
+                                        st.open_exercise_info(
+                                            ex_id_info.clone(),
+                                            None,
+                                            None,
+                                            InfoReturn::Swap {
+                                                block_idx,
+                                                slot_idx,
+                                            },
+                                            tx,
+                                        );
+                                    },
+                                ),
+                            )
+                            .child(
+                                keycap(format!("swap_pick_{idx}"), "Use", false, 40.0).on_press(
+                                    move |st: &mut State, tx: &mut Tx| {
+                                        st.apply_swap(block_idx, slot_idx, &ex_id, tx);
+                                    },
+                                ),
+                            ),
                     ),
             );
         }
@@ -1212,22 +1533,37 @@ fn history_sheet(s: &State, insets: SafeInsets) -> El {
                 .wrap(),
         );
     } else {
-        for (ex_id, e1rm) in best_by_ex.into_iter().take(10) {
+        for (idx, (ex_id, e1rm)) in best_by_ex.into_iter().take(10).enumerate() {
             let name = s
                 .catalog
                 .get(&ex_id)
                 .map(|e| e.name.as_str())
                 .unwrap_or(&ex_id);
+            let ex_id_tap = ex_id.clone();
             body = body.child(
                 row()
+                    .key(format!("history_ex_{idx}"))
+                    .role("button")
+                    .label(format!("Exercise info for {name}"))
+                    .focusable(true)
                     .w_full()
                     .px(10.0)
-                    .py(8.0)
+                    .py(10.0)
                     .gap(8.0)
                     .radius(6.0)
                     .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .justify_between()
                     .items_center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.open_exercise_info(
+                            ex_id_tap.clone(),
+                            None,
+                            None,
+                            InfoReturn::History,
+                            tx,
+                        );
+                    })
                     .child(
                         text(name)
                             .font(sans(14.0, 600.0))
@@ -1237,7 +1573,7 @@ fn history_sheet(s: &State, insets: SafeInsets) -> El {
                             .wrap(),
                     )
                     .child(
-                        text(format!("{} lb e1RM", format_lb(e1rm)))
+                        text(format!("{} lb e1RM  ›", format_lb(e1rm)))
                             .font(mono(13.0, 700.0))
                             .color(Color::srgb(STATE_READY)),
                     ),

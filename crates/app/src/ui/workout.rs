@@ -11,9 +11,10 @@ use crate::app::{
     is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
 use crate::theme::{
-    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
-    SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, recessed_well, sans, segmented_rail,
+    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO, ICON_SWAP, KEYCAP_LIP,
+    SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono, primary_cta,
+    recessed_well, sans, segmented_rail,
 };
 
 fn format_mmss(total_secs: i64) -> String {
@@ -354,7 +355,6 @@ fn conditioning_station_body(
     };
     let spec = s.catalog.get(&slot.exercise_id);
     let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
-    let ex_id = slot.exercise_id.clone();
     let b_idx = active.block_idx;
 
     let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
@@ -393,21 +393,24 @@ fn conditioning_station_body(
         .child(
             row()
                 .gap(6.0)
-                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Info {
-                        exercise_id: ex_id.clone(),
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                }))
-                .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Swap {
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                })),
+                .child(
+                    icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
+                        |st: &mut State, tx: &mut Tx| {
+                            st.open_active_exercise_info(tx);
+                        },
+                    ),
+                )
+                .child(
+                    icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::Swap {
+                                block_idx: b_idx,
+                                slot_idx,
+                            };
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        },
+                    ),
+                ),
         );
 
     // Safety Orange work band + 96sp recessed hardware stopwatch
@@ -560,7 +563,6 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     };
     let spec = s.catalog.get(&slot.exercise_id);
     let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
-    let ex_id = slot.exercise_id.clone();
     let b_idx = active.block_idx;
     let is_superset = blk.execution_mode == ExecutionMode::Superset;
 
@@ -581,21 +583,24 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         .child(
             row()
                 .gap(6.0)
-                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Info {
-                        exercise_id: ex_id.clone(),
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                }))
-                .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Swap {
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                })),
+                .child(
+                    icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
+                        |st: &mut State, tx: &mut Tx| {
+                            st.open_active_exercise_info(tx);
+                        },
+                    ),
+                )
+                .child(
+                    icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::Swap {
+                                block_idx: b_idx,
+                                slot_idx,
+                            };
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        },
+                    ),
+                ),
         );
 
     // Superset 3dp Violet rail pairing fixed-order A1 / A2 headers

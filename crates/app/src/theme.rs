@@ -1,8 +1,21 @@
 //! Locked Option C ("Field Instrument") visual tokens and tactile keycap primitives
 //! matching `DESIGN.md` with zero blur shaders and 120Hz solid-fill geometry.
 
+use rune::text::Icon;
 use rune::tok::TextStyle;
-use rune::{Color, El, Image, SurfaceFit, col, el, row, text};
+use rune::{Color, El, Image, SurfaceFit, col, el, icon, row, text};
+
+/// Crisp 24×24 stroke vector icon for Exercise Info (`circle + i`).
+pub static ICON_INFO: Icon = Icon::svg(
+    "anyset-info",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="11.5" x2="12" y2="16.5"/><circle cx="12" cy="8" r="1.15" fill="currentColor" stroke="none"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for Exercise Swap (opposing horizontal arrows).
+pub static ICON_SWAP: Icon = Icon::svg(
+    "anyset-swap",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 20 7 16 11"/><line x1="4" y1="7" x2="20" y2="7"/><polyline points="8 21 4 17 8 13"/><line x1="20" y1="17" x2="4" y2="17"/></svg>"#,
+);
 
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
@@ -66,7 +79,7 @@ pub fn keycap(
         )
 }
 
-/// Compact header action keycap (e.g. `Info`, `Swap`, `Equipment`).
+/// Compact header action keycap (e.g. `Equipment`, `Hist`, `Sync`).
 pub fn header_keycap(key: impl Into<String>, label: impl Into<String>) -> El {
     let key_s = key.into();
     let label_s = label.into();
@@ -85,6 +98,27 @@ pub fn header_keycap(key: impl Into<String>, label: impl Into<String>) -> El {
                 .font(sans(14.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY)),
         )
+}
+
+/// Square tactile physical keycap rendering a centered vector SVG icon with an accessible label.
+pub fn icon_keycap(
+    key: impl Into<String>,
+    ic: &'static Icon,
+    a11y_label: impl Into<String>,
+    size: f32,
+    icon_size: f32,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(a11y_label.into())
+        .focusable(true)
+        .w(size)
+        .h(size)
+        .radius(6.0)
+        .fill(Color::srgb(BG_KEYCAP))
+        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .center()
+        .child(icon(ic, icon_size).color(Color::srgb(TEXT_PRIMARY)))
 }
 
 /// Full-width Safety Orange primary CTA keycap (`72dp` tall, `3px` dark orange lip).
