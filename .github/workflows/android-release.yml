@@ -1,0 +1,447 @@
+name: Android Production Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "Target Android ABI(s) (comma-separated; multiple ABIs build a universal APK)"
+        type: choice
+        default: "arm64-v8a"
+        options:
+          - "arm64-v8a"
+          - "arm64-v8a,armeabi-v7a"
+      version_name:
+        description: "Optional android:versionName override (defaults to tag without 'v' or manifest version + short SHA)"
+        type: string
+        required: false
+        default: ""
+      version_code:
+        description: "Optional integer android:versionCode override (defaults to 100 + github.run_number)"
+        type: string
+        required: false
+        default: ""
+      publish_release:
+        description: "Create/update a GitHub Release with the signed APK and SHA256SUMS.txt"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Explicitly blank so public release APKs never embed a personal Cloudflare Worker URL.
+  # Users configure their own Worker URL + API_AUTH_TOKEN at runtime in Sync & Export.
+  ANYSET_DEFAULT_API_URL: ""
+  KOTLIN_VERSION: "2.1.20"
+
+jobs:
+  build-android:
+    name: Build Signed Production APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${ANDROID_KEYSTORE_BASE64}" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "${ANDROID_KEY_ALIAS}" ] || missing+=("ANDROID_KEY_ALIAS")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}"
+            echo "Configure them under Settings -> Secrets and variables -> Actions before running a production Android build."
+            exit 1
+          fi
+
+      - name: Resolve version metadata and pinned Rune revision
+        id: meta
+        env:
+          INPUT_ABIS: ${{ inputs.abis }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          RUNE_REV="$(sed -n 's/^rune = {[^}]*rev = "\([0-9a-f]\{7,40\}\)".*/\1/p' crates/app/Cargo.toml | head -n 1)"
+          if [ -z "$RUNE_REV" ]; then
+            echo "::error::Failed to extract pinned Rune git rev from crates/app/Cargo.toml"
+            exit 1
+          fi
+
+          ABIS="${INPUT_ABIS:-arm64-v8a}"
+
+          MANIFEST_VERSION_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' crates/app/AndroidManifest.xml | head -n 1)"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VERSION_NAME="${MANIFEST_VERSION_NAME:-0.1.0}-${SHORT_SHA}"
+          fi
+
+          if [ -n "$INPUT_VERSION_CODE" ]; then
+            if ! [[ "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::version_code must be a positive integer (got: '$INPUT_VERSION_CODE')"
+              exit 1
+            fi
+            VERSION_CODE="$INPUT_VERSION_CODE"
+          else
+            VERSION_CODE="$((100 + GITHUB_RUN_NUMBER))"
+          fi
+
+          SHOULD_RELEASE="false"
+          RELEASE_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            SHOULD_RELEASE="true"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ "${INPUT_PUBLISH_RELEASE}" = "true" ]; then
+            SHOULD_RELEASE="true"
+            RELEASE_TAG="v${VERSION_NAME}"
+          fi
+
+          # Map requested Android ABIs to Rust target triples
+          RUST_TARGETS=()
+          IFS=',' read -ra ABI_LIST <<< "$ABIS"
+          for abi in "${ABI_LIST[@]}"; do
+            case "$abi" in
+              arm64-v8a)   RUST_TARGETS+=("aarch64-linux-android") ;;
+              armeabi-v7a) RUST_TARGETS+=("armv7-linux-androideabi") ;;
+              x86_64)      RUST_TARGETS+=("x86_64-linux-android") ;;
+              x86)         RUST_TARGETS+=("i686-linux-android") ;;
+              *)
+                echo "::error::Unsupported Android ABI: $abi"
+                exit 1
+                ;;
+            esac
+          done
+
+          # Stamp AndroidManifest.xml for this CI build (never committed)
+          sed -i -E \
+            -e "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"${VERSION_CODE}\"/" \
+            -e "s/android:versionName=\"[^\"]+\"/android:versionName=\"${VERSION_NAME}\"/" \
+            crates/app/AndroidManifest.xml
+
+          echo "Stamped crates/app/AndroidManifest.xml:"
+          head -n 6 crates/app/AndroidManifest.xml
+
+          {
+            echo "rune_rev=${RUNE_REV}"
+            echo "abis=${ABIS}"
+            echo "rust_targets=$(IFS=','; echo "${RUST_TARGETS[*]}")"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Rust toolchain and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ steps.meta.outputs.rust_targets }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+            target/
+          key: ${{ runner.os }}-cargo-android-${{ steps.meta.outputs.abis }}-${{ hashFiles('Cargo.lock', 'crates/app/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-android-${{ steps.meta.outputs.abis }}-
+            ${{ runner.os }}-cargo-android-
+
+      - name: Cache pinned Rune CLI
+        id: rune-cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/rune-cli/${{ steps.meta.outputs.rune_rev }}
+          key: ${{ runner.os }}-rune-cli-${{ steps.meta.outputs.rune_rev }}
+
+      - name: Install pinned Rune CLI
+        if: steps.rune-cli-cache.outputs.cache-hit != 'true'
+        env:
+          RUNE_REV: ${{ steps.meta.outputs.rune_rev }}
+        run: |
+          set -euo pipefail
+          cargo install \
+            --git https://github.com/anomalyco/rune \
+            --rev "$RUNE_REV" \
+            --locked \
+            --root "$HOME/.local/rune-cli/$RUNE_REV" \
+            rune-cli
+
+      - name: Activate Rune CLI and verify Rune pins
+        env:
+          RUNE_REV: ${{ steps.meta.outputs.rune_rev }}
+        run: |
+          set -euo pipefail
+          echo "$HOME/.local/rune-cli/$RUNE_REV/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/rune-cli/$RUNE_REV/bin:$PATH"
+          rune --version
+          rune check --pins-only --manifest-path crates/app/Cargo.toml
+
+      - name: Cache Kotlin compiler (fallback)
+        id: kotlin-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/kotlin-${{ env.KOTLIN_VERSION }}
+          key: ${{ runner.os }}-kotlin-${{ env.KOTLIN_VERSION }}
+
+      - name: Set up Android SDK, NDK, and Kotlin compiler
+        run: |
+          set -euo pipefail
+
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${ANDROID_SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK}" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          for candidate in \
+            "${ANDROID_SDK}/cmdline-tools/latest/bin/sdkmanager" \
+            "${ANDROID_SDK}/cmdline-tools/bin/sdkmanager" \
+            "$(command -v sdkmanager 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found under ${ANDROID_SDK}"
+            exit 1
+          fi
+
+          # Ensure Android 35 platform and Build-Tools 35.0.0 (required for 16 KiB zipalign -P 16)
+          yes | "$SDKMANAGER" --sdk_root="${ANDROID_SDK}" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="${ANDROID_SDK}" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          # Resolve or install Android NDK
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -d "${ANDROID_SDK}/ndk" ]; then
+              NDK_DIR="$(find "${ANDROID_SDK}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            "$SDKMANAGER" --sdk_root="${ANDROID_SDK}" "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_SDK}/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "Using Android SDK=${ANDROID_SDK}, NDK=${NDK_DIR}"
+
+          # Ensure kotlinc + kotlin-stdlib.jar are available
+          KOTLIN_OK=false
+          if command -v kotlinc >/dev/null 2>&1; then
+            KOTLINC_REAL="$(readlink -f "$(command -v kotlinc)")"
+            KOTLIN_CANDIDATE="$(dirname "$(dirname "$KOTLINC_REAL")")"
+            if [ -f "${KOTLIN_CANDIDATE}/lib/kotlin-stdlib.jar" ] || [ -f "${KOTLIN_CANDIDATE}/libexec/lib/kotlin-stdlib.jar" ]; then
+              echo "KOTLIN_HOME=${KOTLIN_CANDIDATE}" >> "$GITHUB_ENV"
+              KOTLIN_OK=true
+            fi
+          fi
+
+          if [ "$KOTLIN_OK" != "true" ]; then
+            KOTLIN_DIR="$HOME/.local/kotlin-${KOTLIN_VERSION}"
+            if [ ! -x "${KOTLIN_DIR}/kotlinc/bin/kotlinc" ]; then
+              mkdir -p "${KOTLIN_DIR}"
+              curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+                -o "${RUNNER_TEMP}/kotlin-compiler.zip"
+              unzip -q -o "${RUNNER_TEMP}/kotlin-compiler.zip" -d "${KOTLIN_DIR}"
+              rm -f "${RUNNER_TEMP}/kotlin-compiler.zip"
+            fi
+            echo "KOTLIN_HOME=${KOTLIN_DIR}/kotlinc" >> "$GITHUB_ENV"
+            echo "${KOTLIN_DIR}/kotlinc/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Optional RepDB catalog seed
+        env:
+          REPDB_EXERCISES_URL: ${{ secrets.REPDB_EXERCISES_URL }}
+        run: |
+          set -euo pipefail
+          if [ -n "${REPDB_EXERCISES_URL}" ]; then
+            echo "Downloading RepDB exercises feed from configured REPDB_EXERCISES_URL..."
+            curl -fsSL "${REPDB_EXERCISES_URL}" -o data/sources/repdb/exercises.json
+            cargo run --release --locked -p anyset-catalog --bin seed_catalog
+          else
+            echo "REPDB_EXERCISES_URL secret not set; building with built-in catalog fallback."
+          fi
+
+      - name: Decode and verify release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${RUNNER_TEMP}/anyset-release.keystore"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KS_PATH}"
+          chmod 600 "${KS_PATH}"
+          keytool -list -keystore "${KS_PATH}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" >/dev/null
+          echo "Verified keystore alias '${ANDROID_KEY_ALIAS}'."
+
+      - name: Build and sign compact production APK
+        id: build
+        env:
+          ABIS: ${{ steps.meta.outputs.abis }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          RUNE_ANDROID_KEYSTORE: ${{ runner.temp }}/anyset-release.keystore
+          RUNE_ANDROID_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RUNE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RUNE_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android dist/release
+
+          rune android build \
+            --release \
+            --compact \
+            --manifest-path crates/app/Cargo.toml \
+            --abi "${ABIS}" \
+            --compile-sdk 35 \
+            --out-dir dist/android
+
+          BUILT_APK="$(find dist/android -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          if [ -z "${BUILT_APK}" ]; then
+            echo "::error::No APK produced in dist/android"
+            exit 1
+          fi
+
+          if [[ "${ABIS}" == *","* ]]; then
+            ABI_SLUG="universal"
+          else
+            ABI_SLUG="${ABIS}"
+          fi
+          OUT_NAME="anyset-v${VERSION_NAME}-${ABI_SLUG}.apk"
+          OUT_APK="dist/release/${OUT_NAME}"
+          mv "${BUILT_APK}" "${OUT_APK}"
+
+          # Verify APK signature and confirm it is NOT debug-signed
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${OUT_APK}")"
+          echo "${VERIFY_OUT}"
+          if printf '%s\n' "${VERIFY_OUT}" | grep -q "CN=Rune Debug"; then
+            echo "::error::APK is signed with debug certificate instead of release keystore!"
+            exit 1
+          fi
+
+          CERT_SHA256="$(printf '%s\n' "${VERIFY_OUT}" | sed -n 's/.*Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          APK_BYTES="$(stat -c %s "${OUT_APK}")"
+
+          (
+            cd dist/release
+            sha256sum "${OUT_NAME}" > SHA256SUMS.txt
+          )
+          APK_SHA256="$(awk '{print $1}' dist/release/SHA256SUMS.txt)"
+
+          {
+            echo "apk_name=${OUT_NAME}"
+            echo "apk_bytes=${APK_BYTES}"
+            echo "apk_sha256=${APK_SHA256}"
+            echo "cert_sha256=${CERT_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Remove temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/anyset-release.keystore"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyset-android-v${{ steps.meta.outputs.version_name }}
+          path: dist/release/*
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          APK_SHA256: ${{ steps.build.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.build.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ### Android Production APK
+
+          - **File:** \`${APK_NAME}\`
+          - **Version:** \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
+          - **APK SHA-256:** \`${APK_SHA256}\`
+          - **Signing Cert SHA-256:** \`${CERT_SHA256}\`
+
+          > **Self-hosted sync:** This APK contains no hardcoded backend URL or credentials. It works fully offline out of the box; to enable cloud sync or gym photo scanning, deploy your own Cloudflare Worker (\`cloudflare/\`) and enter your Worker URL and \`API_AUTH_TOKEN\` in **Sync & Export** inside the app.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/release/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" dist/release/* \
+              --target "${GITHUB_SHA}" \
+              --title "Anyset ${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --generate-notes
+          fi
+
+      - name: Write build summary
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          ABIS: ${{ steps.meta.outputs.abis }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          APK_BYTES: ${{ steps.build.outputs.apk_bytes }}
+          APK_SHA256: ${{ steps.build.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.build.outputs.cert_sha256 }}
+          SHOULD_RELEASE: ${{ steps.meta.outputs.should_release }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          APK_MB="$(awk "BEGIN { printf \"%.2f\", ${APK_BYTES} / 1048576 }")"
+          {
+            echo "## Android Production Build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Artifact | \`${APK_NAME}\` (${APK_MB} MiB) |"
+            echo "| Version | \`${VERSION_NAME}\` (\`versionCode=${VERSION_CODE}\`) |"
+            echo "| ABI(s) | \`${ABIS}\` |"
+            echo "| APK SHA-256 | \`${APK_SHA256}\` |"
+            echo "| Signing Cert SHA-256 | \`${CERT_SHA256}\` |"
+            echo "| GitHub Release | \`${SHOULD_RELEASE}\` (${RELEASE_TAG:-n/a}) |"
+          } >> "$GITHUB_STEP_SUMMARY"
