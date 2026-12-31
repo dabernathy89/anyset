@@ -1816,6 +1816,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         .min_h(0.0)
         .gap(10.0)
         .scroll(ScrollSpec::default())
+        .child(training_preferences_section(s, now_ms))
         .child(
             col()
                 .w_full()
@@ -1946,7 +1947,196 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             .wrap(),
     );
 
-    modal_shell("settings_sync_sheet", "Sync & Export", insets, body)
+    modal_shell("settings_sync_sheet", "Settings", insets, body)
+}
+
+fn pref_toggle_row(
+    key: &'static str,
+    title: &'static str,
+    helper: &'static str,
+    active: bool,
+    on_tap: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .pt(8.0)
+        .justify_between()
+        .items_center()
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text(helper)
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        )
+        .child(
+            keycap(key, if active { "ON" } else { "OFF" }, active, 48.0)
+                .w(68.0)
+                .on_press(on_tap),
+        )
+}
+
+fn rest_scale_keycap(
+    key: &'static str,
+    title: &'static str,
+    mult: &'static str,
+    active: bool,
+) -> El {
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let title_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+    let mult_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+
+    col()
+        .key(key)
+        .role("button")
+        .label(format!("{title} {mult}"))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(48.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .gap(1.0)
+        .child(
+            text(title)
+                .font(sans(13.0, 700.0))
+                .color(Color::srgb(title_col)),
+        )
+        .child(
+            text(mult)
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(mult_col)),
+        )
+}
+
+fn training_preferences_section(s: &State, now_ms: i64) -> El {
+    let mut rir_row = row().w_full().gap(6.0);
+    for (val, key, label) in [
+        (1.0f32, "pref_rir_1", "1 RIR"),
+        (2.0f32, "pref_rir_2", "2 RIR"),
+        (3.0f32, "pref_rir_3", "3 RIR"),
+    ] {
+        let active = (s.default_target_rir - val).abs() < 0.25;
+        rir_row = rir_row.child(
+            keycap(key, label, active, 48.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_default_target_rir(val, now_ms, tx);
+                }),
+        );
+    }
+
+    let mut rest_row = row().w_full().gap(6.0);
+    for (scale, key, title, mult) in [
+        (0.75f32, "pref_rest_short", "Short", "0.75×"),
+        (1.0f32, "pref_rest_std", "Standard", "1.0×"),
+        (1.25f32, "pref_rest_ext", "Long", "1.25×"),
+    ] {
+        let active = (s.rest_duration_scale - scale).abs() < 0.1;
+        rest_row = rest_row.child(
+            rest_scale_keycap(key, title, mult, active).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.set_rest_duration_scale(scale, now_ms, tx);
+                },
+            ),
+        );
+    }
+
+    col()
+        .key("training_preferences_section")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            text("TRAINING PREFERENCES")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(pref_toggle_row(
+            "pref_supersets_toggle",
+            "Antagonist Supersets",
+            "Pair opposing lifts to save time",
+            s.allow_supersets,
+            move |st: &mut State, tx: &mut Tx| st.toggle_allow_supersets(now_ms, tx),
+        ))
+        .child(
+            col()
+                .w_full()
+                .pt(8.0)
+                .gap(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("Default Target RIR")
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(rir_row),
+        )
+        .child(pref_toggle_row(
+            "pref_rest_auto_advance_toggle",
+            "Rest Auto-Advance at 0:00",
+            "Opens next set automatically; counts overrun in session bar",
+            s.rest_auto_advance,
+            |st: &mut State, tx: &mut Tx| st.toggle_rest_auto_advance(tx),
+        ))
+        .child(
+            col()
+                .w_full()
+                .pt(8.0)
+                .gap(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("Rest Length Scale")
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(rest_row),
+        )
+        .child(pref_toggle_row(
+            "pref_hands_free_myo_toggle",
+            "Hands-Free Myo-Reps Default",
+            "Auto-cues GO at 0s during Short Pause",
+            s.default_hands_free_myo_reps,
+            |st: &mut State, tx: &mut Tx| st.toggle_default_hands_free_myo_reps(tx),
+        ))
+        .child(
+            el().w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text(format!(
+                        "Last duration: {}m (saved from Today)",
+                        s.target_duration_min
+                    ))
+                    .font(mono(11.0, 500.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+                ),
+        )
 }
 
 fn history_sheet(s: &State, insets: SafeInsets) -> El {

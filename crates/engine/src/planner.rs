@@ -65,6 +65,14 @@ pub struct PlanRequest<'a> {
     pub include_cardio: bool,
     pub include_stretch: bool,
     pub allow_supersets: bool,
+    pub default_target_rir: f32,
+    pub rest_duration_scale: f32,
+}
+
+fn scaled_rest_sec(base_sec: u16, scale: f32) -> u16 {
+    let scaled = (base_sec as f32) * scale.clamp(0.5, 1.75);
+    let rounded = (scaled / 15.0).round() * 15.0;
+    (rounded as u16).clamp(30, 300)
 }
 
 pub fn exercise_available(ex: &ExerciseSpec, location_equipment: &[LocationEquipment]) -> bool {
@@ -312,7 +320,13 @@ fn plan_plyo_primer(
         let rest_sec = ex.default_rest_sec.clamp(45, 75);
         let cost = estimate_block_min_for_mode(ExecutionMode::Sequential, default_sets, 1, rest_sec);
         if used_min + cost <= plyo_budget + 1.0 || out.is_empty() {
-            let mut presc = prescribe_for_history(catalog, ex, req.location_equipment, req.history);
+            let mut presc = prescribe_for_history(
+                catalog,
+                ex,
+                req.location_equipment,
+                req.history,
+                req.default_target_rir,
+            );
             // Keep plyo primer sets crisp and explosive rather than high-rep fatigue work
             presc.reps_min = ex.default_rep_min.clamp(4, 10);
             presc.reps_max = ex.default_rep_max.clamp(presc.reps_min, 12);
@@ -422,7 +436,13 @@ fn plan_cardio_finisher(
         };
         let cost = estimate_block_min_for_mode(mode, sets, 1, rest_sec);
         if used_min + cost <= cardio_budget + 1.5 || out.is_empty() {
-            let mut presc = prescribe_for_history(catalog, ex, req.location_equipment, req.history);
+            let mut presc = prescribe_for_history(
+                catalog,
+                ex,
+                req.location_equipment,
+                req.history,
+                req.default_target_rir,
+            );
             presc.use_myo_reps = false;
             used_min += cost;
             used_eq.insert(ex.primary_equipment.as_str());
@@ -618,7 +638,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             } else {
                 ExecutionMode::Sequential
             };
-            let cost = estimate_block_min_for_mode(mode, sets, 1, ex.default_rest_sec);
+            let rest_sec = scaled_rest_sec(ex.default_rest_sec, req.rest_duration_scale);
+            let cost = estimate_block_min_for_mode(mode, sets, 1, rest_sec);
             if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
                 used_min += cost;
                 used_patterns.insert(ex.pattern);
@@ -641,7 +662,13 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             continue;
         }
         let ex_a = chosen[idx];
-        let presc_a = prescribe_for_history(catalog, ex_a, req.location_equipment, req.history);
+        let presc_a = prescribe_for_history(
+            catalog,
+            ex_a,
+            req.location_equipment,
+            req.history,
+            req.default_target_rir,
+        );
         let sets_a = base_sets_for(ex_a);
 
         // Pair antagonist superset for slots after the primary opener when allowed
@@ -657,7 +684,13 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             paired[idx] = true;
             paired[j] = true;
             let ex_b = chosen[j];
-            let presc_b = prescribe_for_history(catalog, ex_b, req.location_equipment, req.history);
+            let presc_b = prescribe_for_history(
+                catalog,
+                ex_b,
+                req.location_equipment,
+                req.history,
+                req.default_target_rir,
+            );
             let label = ((b'A' + (superset_idx as u8)) as char).to_string();
             superset_idx += 1;
             main_blocks.push(PlannedBlock {
@@ -666,7 +699,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 group_label: Some(label),
                 exercises: vec![presc_a, presc_b],
                 sets: sets_a.min(3),
-                rest_between_sets_sec: 90,
+                rest_between_sets_sec: scaled_rest_sec(90, req.rest_duration_scale),
             });
         } else {
             paired[idx] = true;
@@ -683,7 +716,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 group_label: None,
                 exercises: vec![presc_a],
                 sets: sets_a,
-                rest_between_sets_sec: ex_a.default_rest_sec,
+                rest_between_sets_sec: scaled_rest_sec(ex_a.default_rest_sec, req.rest_duration_scale),
             });
         }
     }
@@ -820,11 +853,12 @@ fn prescribe_for_history(
     ex: &ExerciseSpec,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    target_rir: f32,
 ) -> PrescribedExercise {
     // Fallback default e1RM when an exercise has no history yet
     let default_e1rm = if ex.is_compound { 135.0 } else { 55.0 };
     let e1rm = best_exercise_e1rm_lb(&ex.id, history).unwrap_or(default_e1rm);
-    prescribe_exercise(catalog, ex, location_equipment, e1rm, 2.0)
+    prescribe_exercise(catalog, ex, location_equipment, e1rm, target_rir.clamp(0.0, 4.0))
 }
 
 /// Ranks biomechanically similar exercises available at the current location for 1-tap swapping.
@@ -834,6 +868,7 @@ pub fn rank_similar_swaps(
     current_is_capped: bool,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    target_rir: f32,
     limit: usize,
 ) -> Vec<SwapCandidate> {
     let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
@@ -855,7 +890,8 @@ pub fn rank_similar_swaps(
         if overlap < 0.5 {
             continue;
         }
-        let prescribed = prescribe_for_history(catalog, cand, location_equipment, history);
+        let prescribed =
+            prescribe_for_history(catalog, cand, location_equipment, history, target_rir);
         let avoids_cap = current_is_capped && prescribed.cap_adaptation.is_none();
         out.push(SwapCandidate {
             exercise_id: cand.id.clone(),

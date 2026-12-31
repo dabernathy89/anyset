@@ -248,6 +248,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: true,
                 allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
             },
         );
         assert_eq!(plan.chosen_split, SplitKind::Upper);
@@ -261,6 +263,7 @@ mod tests {
             true,
             &home_gym_equipment(),
             &history,
+            2.0,
             5,
         );
         assert!(!swaps.is_empty());
@@ -489,6 +492,8 @@ mod tests {
                 include_cardio: true,
                 include_stretch: false,
                 allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
             },
         );
 
@@ -526,6 +531,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
             },
         );
         assert_eq!(cond_plan.chosen_split, SplitKind::Conditioning);
@@ -569,6 +576,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
             },
         );
         assert_eq!(upper_plan.blocks[0].role, BlockRole::PlyoPrimer);
@@ -589,6 +598,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
             },
         );
         assert!(
@@ -598,6 +609,151 @@ mod tests {
                 .all(|b| b.role != BlockRole::PlyoPrimer)
         );
         assert!(fatigued_plan.plyo_note.is_some());
+    }
+
+    #[test]
+    fn disabling_supersets_produces_only_sequential_blocks_within_time_budget() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home_gym_equipment(),
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: true,
+                allow_supersets: false,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+            },
+        );
+
+        assert!(!plan.blocks.is_empty());
+        assert!(
+            plan.blocks
+                .iter()
+                .all(|b| b.execution_mode != anyset_domain::ExecutionMode::Superset),
+            "expected zero superset blocks when allow_supersets is false"
+        );
+        assert!(
+            plan.estimated_duration_min <= 52,
+            "expected plan near 45m budget, got {}m",
+            plan.estimated_duration_min
+        );
+    }
+
+    #[test]
+    fn default_target_rir_and_rest_scale_flow_into_plan_and_swaps() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+        let home = home_gym_equipment();
+
+        let short_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 1.0,
+                rest_duration_scale: 0.75,
+            },
+        );
+        let std_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 1.0,
+                rest_duration_scale: 1.0,
+            },
+        );
+        let ext_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 3.0,
+                rest_duration_scale: 1.25,
+            },
+        );
+
+        assert!(!short_plan.blocks.is_empty());
+        for blk in &short_plan.blocks {
+            assert!(blk.rest_between_sets_sec >= 30 && blk.rest_between_sets_sec <= 300);
+            assert_eq!(blk.rest_between_sets_sec % 15, 0);
+            for ex in &blk.exercises {
+                assert_eq!(ex.target_rir, 1.0);
+            }
+        }
+        assert!(
+            short_plan.blocks[0].rest_between_sets_sec <= std_plan.blocks[0].rest_between_sets_sec
+                && std_plan.blocks[0].rest_between_sets_sec
+                    <= ext_plan.blocks[0].rest_between_sets_sec
+        );
+        assert!(
+            short_plan.blocks[0].rest_between_sets_sec < ext_plan.blocks[0].rest_between_sets_sec,
+            "expected 0.75x rest ({}) < 1.25x rest ({})",
+            short_plan.blocks[0].rest_between_sets_sec,
+            ext_plan.blocks[0].rest_between_sets_sec
+        );
+        for blk in &ext_plan.blocks {
+            for ex in &blk.exercises {
+                assert_eq!(ex.target_rir, 3.0);
+            }
+        }
+
+        let swaps = rank_similar_swaps(
+            &cat,
+            cat.get("db-bench-press").unwrap(),
+            true,
+            &home,
+            &[],
+            1.0,
+            5,
+        );
+        assert!(!swaps.is_empty());
+        for cand in swaps {
+            assert_eq!(cand.prescribed.target_rir, 1.0);
+        }
     }
 
     #[test]

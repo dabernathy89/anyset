@@ -33,12 +33,9 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or("Home Gym");
     let eq_count = s.available_equipment_count();
 
-    let pending = s.pending_outbox_count();
     let sync_label = match &s.sync_status {
         crate::app::SyncStatus::Syncing => "Sync…".to_string(),
-        crate::app::SyncStatus::Synced { .. } if pending == 0 => "Sync ✓".to_string(),
-        _ if pending > 0 => format!("Sync ({pending})"),
-        _ => "Sync".to_string(),
+        _ => "Settings".to_string(),
     };
 
     let top_bar = row()
@@ -207,24 +204,32 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 }
             } else if ex.display_setting_lb > 0.0 {
                 format!(
-                    "{}×{}-{} @ {} {unit}",
+                    "{}×{}-{} @ {} {unit} · {} RIR",
                     block.sets,
                     ex.reps_min,
                     ex.reps_max,
-                    format_lb(ex.display_setting_lb)
+                    format_lb(ex.display_setting_lb),
+                    format_lb(ex.target_rir)
                 )
             } else {
-                format!("{}×{}-{} reps", block.sets, ex.reps_min, ex.reps_max)
+                format!(
+                    "{}×{}-{} reps · {} RIR",
+                    block.sets,
+                    ex.reps_min,
+                    ex.reps_max,
+                    format_lb(ex.target_rir)
+                )
             };
             let cap_note = if is_conditioning_mode(block.execution_mode) {
                 None
             } else {
                 ex.cap_adaptation.as_ref().map(|c| {
                     format!(
-                        "Capped at {} — {}-{} reps",
+                        "Capped at {} — {}-{} reps · {} RIR",
                         format_lb(c.capped_setting_lb),
                         c.adapted_reps.0,
-                        c.adapted_reps.1
+                        c.adapted_reps.1,
+                        format_lb(ex.target_rir)
                     )
                 })
             };
