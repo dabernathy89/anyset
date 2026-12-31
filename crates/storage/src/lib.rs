@@ -1,6 +1,7 @@
 //! Local-first SQLite persistence, atomic outbox queue, and idempotent remote op projection
 //! matching Cloudflare `UserLiftingDO` schema and payload contracts.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyset_domain::{
@@ -475,6 +476,10 @@ impl LocalStore {
 
     /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
     /// into local SQLite without re-enqueuing them into `local_outbox`.
+    ///
+    /// Upserts for a workout row whose delete is still waiting in the outbox are skipped. The server
+    /// will order that delete after every op pulled here, so applying them would only bring the row
+    /// back until the next sync.
     pub fn apply_remote_ops(
         &mut self,
         ops: &[SyncOp],
@@ -483,6 +488,7 @@ impl LocalStore {
         let tx = self.conn.transaction()?;
         let mut applied_count = 0usize;
         let mut deduped_count = 0usize;
+        let pending_deletes = pending_workout_deletes(&tx)?;
 
         for op in ops {
             let already_applied: Option<String> = tx
@@ -504,13 +510,18 @@ impl LocalStore {
                 params![op.op_id],
             )?;
 
-            project_remote_op(&tx, op)?;
+            let superseded = op.action != "delete"
+                && workout_row_key(&op.entity_type, &op.payload_json)?
+                    .is_some_and(|key| pending_deletes.contains(&key));
+            if !superseded {
+                project_remote_op(&tx, op)?;
+                applied_count += 1;
+            }
 
             tx.execute(
                 "INSERT OR IGNORE INTO applied_ops (op_id, applied_at) VALUES (?1, ?2)",
                 params![op.op_id, op.created_at],
             )?;
-            applied_count += 1;
         }
 
         let current_seq: i64 = tx
@@ -819,7 +830,8 @@ impl LocalStore {
         Ok(Some((session, blocks, sets)))
     }
 
-    /// Returns completed non-warmup set counts keyed by `session_id` in a single query.
+    /// Returns set counts keyed by `session_id` in a single query, leaving out warm-ups and myo-rep
+    /// mini-bursts (see `SetKind::counts_as_set`).
     pub fn list_session_set_counts(
         &self,
     ) -> Result<std::collections::HashMap<String, usize>, StorageError> {
@@ -827,7 +839,7 @@ impl LocalStore {
             "SELECT eb.session_id, COUNT(ws.id)
              FROM exercise_blocks eb
              INNER JOIN workout_sets ws ON ws.block_id = eb.id
-             WHERE ws.set_kind != 'warmup'
+             WHERE ws.set_kind NOT IN ('warmup', 'myo_mini')
              GROUP BY eb.session_id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -841,22 +853,33 @@ impl LocalStore {
         Ok(out)
     }
 
-    /// Deletes a workout session and cascades cleanly to its `exercise_blocks` and `workout_sets`
-    /// inside a single SQLite transaction.
-    pub fn delete_workout_session(&mut self, session_id: &str) -> Result<(), StorageError> {
+    /// Deletes a workout session with its blocks and sets, and queues one delete op per row, all in
+    /// a single SQLite transaction. The sync protocol deletes by row ID without cascading, so
+    /// children go first and the session last.
+    pub fn delete_workout_session(
+        &mut self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM workout_sets WHERE block_id IN (SELECT id FROM exercise_blocks WHERE session_id = ?1)",
-            params![session_id],
+        let ids = |sql: &str| -> Result<Vec<String>, rusqlite::Error> {
+            tx.prepare(sql)?
+                .query_map(params![session_id], |row| row.get(0))?
+                .collect()
+        };
+        let set_ids = ids(
+            "SELECT ws.id FROM workout_sets ws
+             INNER JOIN exercise_blocks eb ON eb.id = ws.block_id
+             WHERE eb.session_id = ?1",
         )?;
-        tx.execute(
-            "DELETE FROM exercise_blocks WHERE session_id = ?1",
-            params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM workout_sessions WHERE id = ?1",
-            params![session_id],
-        )?;
+        let block_ids = ids("SELECT id FROM exercise_blocks WHERE session_id = ?1")?;
+        for id in &set_ids {
+            delete_row_and_queue(&tx, &self.client_id, DeletableRow::WorkoutSet, id, now)?;
+        }
+        for id in &block_ids {
+            delete_row_and_queue(&tx, &self.client_id, DeletableRow::ExerciseBlock, id, now)?;
+        }
+        delete_row_and_queue(&tx, &self.client_id, DeletableRow::WorkoutSession, session_id, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -1208,6 +1231,90 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Workout tables whose rows can be deleted by `id`.
+#[derive(Debug, Clone, Copy)]
+enum DeletableRow {
+    WorkoutSession,
+    ExerciseBlock,
+    WorkoutSet,
+}
+
+impl DeletableRow {
+    fn table(self) -> &'static str {
+        match self {
+            Self::WorkoutSession => "workout_sessions",
+            Self::ExerciseBlock => "exercise_blocks",
+            Self::WorkoutSet => "workout_sets",
+        }
+    }
+
+    fn entity_type(self) -> &'static str {
+        match self {
+            Self::WorkoutSession => "workout_session",
+            Self::ExerciseBlock => "exercise_block",
+            Self::WorkoutSet => "workout_set",
+        }
+    }
+}
+
+/// Deletes one workout row and queues the delete for sync. Does nothing if the row is already gone.
+fn delete_row_and_queue(
+    tx: &rusqlite::Transaction<'_>,
+    client_id: &str,
+    row: DeletableRow,
+    id: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    let deleted = tx.execute(
+        &format!("DELETE FROM {} WHERE id = ?1", row.table()),
+        params![id],
+    )?;
+    if deleted > 0 {
+        let payload = serde_json::json!({ "id": id }).to_string();
+        insert_outbox(
+            tx,
+            &SyncOp::new(client_id, row.entity_type(), "delete", payload, now),
+        )?;
+    }
+    Ok(())
+}
+
+/// `(entity_type, id)` for ops on workout rows, or `None` for other entities. Locations are left out
+/// on purpose: skipping a location upsert would make its equipment ops fail their foreign key.
+fn workout_row_key(
+    entity_type: &str,
+    payload_json: &str,
+) -> Result<Option<(String, String)>, StorageError> {
+    if !matches!(
+        entity_type,
+        "workout_session" | "exercise_block" | "workout_set"
+    ) {
+        return Ok(None);
+    }
+    let payload: serde_json::Value = serde_json::from_str(payload_json)?;
+    Ok(payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|id| (entity_type.to_string(), id.to_string())))
+}
+
+fn pending_workout_deletes(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<HashSet<(String, String)>, StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT entity_type, payload_json FROM local_outbox WHERE synced = 0 AND action = 'delete'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = HashSet::new();
+    for r in rows {
+        let (entity_type, payload_json) = r?;
+        out.extend(workout_row_key(&entity_type, &payload_json)?);
+    }
+    Ok(out)
 }
 
 fn insert_outbox(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), rusqlite::Error> {
@@ -1699,7 +1806,7 @@ mod tests {
         assert_eq!(store.list_all_completed_sets().unwrap().len(), 5);
 
         // Delete target session atomically
-        store.delete_workout_session("sess-del").unwrap();
+        store.delete_workout_session("sess-del", 6_000).unwrap();
 
         assert!(store.get_session_detail("sess-del").unwrap().is_none());
         assert!(store.list_exercise_blocks("sess-del").unwrap().is_empty());
@@ -1712,5 +1819,187 @@ mod tests {
         assert_eq!(kept.2.len(), 1);
         assert_eq!(store.list_workout_sessions().unwrap().len(), 1);
         assert_eq!(store.list_all_completed_sets().unwrap().len(), 1);
+    }
+
+    fn log_session(store: &mut LocalStore, sid: &str, ts: i64) {
+        store
+            .upsert_workout_session(
+                &WorkoutSession {
+                    id: sid.into(),
+                    location_id: "loc-home".into(),
+                    started_at: ts,
+                    ended_at: Some(ts + 2400),
+                    target_duration_min: 45,
+                    recommended_split: SplitKind::Push,
+                    chosen_split: SplitKind::Push,
+                    include_warmup: true,
+                    include_plyo: false,
+                    include_cardio: false,
+                    include_stretch: false,
+                    status: "completed".into(),
+                },
+                ts,
+            )
+            .unwrap();
+        store
+            .upsert_exercise_block(
+                &ExerciseBlock {
+                    id: format!("{sid}-blk"),
+                    session_id: sid.into(),
+                    block_order: 0,
+                    execution_mode: ExecutionMode::Sequential,
+                    group_label: None,
+                    group_slot: None,
+                    transition_sec: None,
+                    planned_exercise_id: "db-bench-press".into(),
+                    cap_adaptation: None,
+                    tempo_cue: None,
+                    burst_target_count: None,
+                    block_time_cap_sec: None,
+                    rest_between_sets_sec: 120,
+                    intra_set_rest_sec: None,
+                },
+                ts,
+            )
+            .unwrap();
+        for (idx, set_kind) in [SetKind::Working, SetKind::MyoMini, SetKind::Working]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .upsert_workout_set(
+                    &WorkoutSet {
+                        id: format!("{sid}-set-{idx}"),
+                        block_id: format!("{sid}-blk"),
+                        exercise_id: "db-bench-press".into(),
+                        set_index: idx as u16,
+                        set_kind,
+                        target_weight_lb: None,
+                        target_reps_min: None,
+                        target_reps_max: None,
+                        target_rir: None,
+                        actual_weight_lb: Some(100.0),
+                        actual_reps: Some(10),
+                        actual_rir: Some(2.0),
+                        target_distance_m: None,
+                        target_duration_sec: None,
+                        target_pace_sec_per_km: None,
+                        actual_distance_m: None,
+                        actual_duration_sec: None,
+                        actual_pace_sec_per_km: None,
+                        actual_watts: None,
+                        actual_calories: None,
+                        actual_rpe: None,
+                        actual_rest_sec: None,
+                        completed_at: Some(ts + 60 * idx as i64),
+                    },
+                    ts,
+                )
+                .unwrap();
+        }
+    }
+
+    /// Minimal stand-in for `UserLiftingDO`: appends ops, then returns everything after `last_seq`,
+    /// including the caller's own ops.
+    #[derive(Default)]
+    struct FakeServer {
+        log: Vec<SyncOp>,
+    }
+
+    impl FakeServer {
+        fn sync(&mut self, store: &mut LocalStore, batch_limit: usize) {
+            let last_seq = store.last_synced_seq().unwrap() as usize;
+            let sent = store.pending_outbox(batch_limit).unwrap();
+            self.log.extend(sent.iter().cloned());
+            let latest = self.log.len() as i64;
+            let ids: Vec<String> = sent.into_iter().map(|o| o.op_id).collect();
+            store.mark_outbox_synced(&ids, latest).unwrap();
+            store
+                .apply_remote_ops(&self.log[last_seq..], latest)
+                .unwrap();
+        }
+    }
+
+    fn assert_session_gone(store: &LocalStore, sid: &str) {
+        assert!(store.get_session_detail(sid).unwrap().is_none());
+        assert!(store.list_exercise_blocks(sid).unwrap().is_empty());
+        assert!(
+            store
+                .list_sets_for_block(&format!("{sid}-blk"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deleted_session_is_removed_from_other_devices() {
+        let mut server = FakeServer::default();
+        let mut phone = LocalStore::open_in_memory("phone").unwrap();
+        let mut tablet = LocalStore::open_in_memory("tablet").unwrap();
+        log_session(&mut phone, "sess-del", 1_000);
+        log_session(&mut phone, "sess-keep", 5_000);
+        server.sync(&mut phone, 200);
+        server.sync(&mut tablet, 200);
+        assert_eq!(tablet.list_workout_sessions().unwrap().len(), 2);
+
+        phone.delete_workout_session("sess-del", 9_000).unwrap();
+        server.sync(&mut phone, 200);
+        server.sync(&mut tablet, 200);
+
+        for store in [&phone, &tablet] {
+            assert_session_gone(store, "sess-del");
+            // Myo-rep mini-bursts are stored, but don't count as sets
+            assert_eq!(store.list_sets_for_block("sess-keep-blk").unwrap().len(), 3);
+            assert_eq!(
+                store.list_session_set_counts().unwrap().get("sess-keep"),
+                Some(&2)
+            );
+        }
+
+        // Deleting it again queues nothing
+        phone.delete_workout_session("sess-del", 9_100).unwrap();
+        assert!(phone.pending_outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_deleted_before_its_first_sync_does_not_come_back() {
+        // Batches of 3 split the 5 upserts from the 5 deletes across several syncs, so the server
+        // echoes the original save while the deletes are still waiting.
+        for batch_limit in [200, 3] {
+            let mut server = FakeServer::default();
+            let mut phone = LocalStore::open_in_memory("phone").unwrap();
+            let mut tablet = LocalStore::open_in_memory("tablet").unwrap();
+            log_session(&mut phone, "sess-del", 1_000);
+            phone.delete_workout_session("sess-del", 2_000).unwrap();
+
+            while !phone.pending_outbox(1).unwrap().is_empty() {
+                server.sync(&mut phone, batch_limit);
+                assert_session_gone(&phone, "sess-del");
+            }
+            server.sync(&mut tablet, batch_limit);
+            assert_session_gone(&tablet, "sess-del");
+        }
+    }
+
+    #[test]
+    fn session_deleted_while_a_sync_is_in_flight_stays_deleted() {
+        let mut phone = LocalStore::open_in_memory("phone").unwrap();
+        log_session(&mut phone, "sess-del", 1_000);
+        let sent = phone.pending_outbox(200).unwrap();
+
+        // The user deletes the session after the request left and before the response arrives
+        phone.delete_workout_session("sess-del", 2_000).unwrap();
+        let ids: Vec<String> = sent.iter().map(|o| o.op_id.clone()).collect();
+        phone.mark_outbox_synced(&ids, sent.len() as i64).unwrap();
+        phone.apply_remote_ops(&sent, sent.len() as i64).unwrap();
+
+        assert_session_gone(&phone, "sess-del");
+        assert!(
+            phone
+                .pending_outbox(200)
+                .unwrap()
+                .iter()
+                .all(|op| op.action == "delete")
+        );
     }
 }

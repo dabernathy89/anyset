@@ -3,7 +3,7 @@
 //! Mid-Block Swap Sheet, RIR Help, and Location Picker.
 
 use anyset_android_bridge::RestAlertMode;
-use anyset_domain::{EquipmentConstraint, ExecutionMode};
+use anyset_domain::{EquipmentConstraint, ExecutionMode, SetKind};
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
@@ -2101,16 +2101,17 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     let now_sec = now_ms / 1000;
     let sessions = s.store.list_workout_sessions().unwrap_or_default();
     let set_counts = s.store.list_session_set_counts().unwrap_or_default();
-    let all_sets = s.store.list_all_completed_sets().unwrap_or_default();
 
-    // Build all-history ExerciseTrendSummary entries (no 14-day cutoff, no take(10) cap)
-    let mut seen_ex: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for ws in &all_sets {
-        seen_ex.insert(ws.exercise_id.clone());
+    // Build all-history ExerciseTrendSummary entries (no 14-day cutoff, no take(10) cap). Sets are
+    // grouped first so each trend reads only its own exercise's sets.
+    let mut sets_by_ex: std::collections::BTreeMap<&str, Vec<&anyset_domain::WorkoutSet>> =
+        std::collections::BTreeMap::new();
+    for ws in &s.history {
+        sets_by_ex.entry(&ws.exercise_id).or_default().push(ws);
     }
-    let mut trends: Vec<anyset_engine::ExerciseTrendSummary> = seen_ex
+    let mut trends: Vec<anyset_engine::ExerciseTrendSummary> = sets_by_ex
         .into_iter()
-        .filter_map(|ex_id| anyset_engine::compute_exercise_trend(&ex_id, &all_sets, now_sec))
+        .filter_map(|(ex_id, sets)| anyset_engine::compute_exercise_trend(ex_id, sets, now_sec))
         .collect();
     let total_pr_count = trends.len();
 
@@ -2169,7 +2170,17 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 .filter(|m| m.weekly_effective_sets >= 0.1)
                 .map(|m| (m.muscle, m.weekly_effective_sets))
                 .collect();
-            let total_eff: f32 = muscle_vols.iter().map(|(_, v)| *v).sum();
+            // Hard sets, not the sum of muscle credit, which would count a bench press set twice
+            let hard_sets_7d = s
+                .history
+                .iter()
+                .filter(|ws| ws.completed_at.is_some_and(|ts| ts >= week_cutoff))
+                .filter(|ws| {
+                    s.catalog
+                        .get(&ws.exercise_id)
+                        .is_some_and(|ex| anyset_engine::counts_toward_weekly_volume(ex, ws))
+                })
+                .count();
             muscle_vols.sort_by(|a, b| {
                 b.1.total_cmp(&a.1)
                     .then_with(|| muscle_label(a.0).cmp(muscle_label(b.0)))
@@ -2197,8 +2208,9 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .child(
                         text(format!(
-                            "LAST 7 DAYS · {sess_7d} {} · {total_eff:.0} EFF. SETS",
-                            if sess_7d == 1 { "SESSION" } else { "SESSIONS" }
+                            "LAST 7 DAYS · {sess_7d} {} · {hard_sets_7d} {}",
+                            if sess_7d == 1 { "SESSION" } else { "SESSIONS" },
+                            if hard_sets_7d == 1 { "HARD SET" } else { "HARD SETS" }
                         ))
                         .font(mono(11.0, 700.0))
                         .color(Color::srgb(SAFETY_ORANGE))
@@ -2588,11 +2600,7 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
         Some(end) if end > sess.started_at => format!("{}m actual", ((end - sess.started_at) / 60).max(1)),
         _ => format!("{}m budget", sess.target_duration_min),
     };
-    let working_sets: Vec<&anyset_domain::WorkoutSet> = sets
-        .iter()
-        .filter(|ws| ws.set_kind != anyset_domain::SetKind::Warmup)
-        .collect();
-    let total_sets = working_sets.len();
+    let total_sets = sets.iter().filter(|ws| ws.set_kind.counts_as_set()).count();
     let overridden = sess.chosen_split != sess.recommended_split;
 
     // Metadata well
@@ -2670,21 +2678,7 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
                 ),
         );
 
-    // Credited muscle volume computed strictly per set via `ws.exercise_id`
-    let mut credited: std::collections::HashMap<anyset_domain::MuscleGroup, f32> =
-        std::collections::HashMap::new();
-    for ws in &working_sets {
-        if let Some(ex) = s.catalog.get(&ws.exercise_id) {
-            for contrib in &ex.muscles {
-                *credited.entry(contrib.muscle).or_insert(0.0) += contrib.weight;
-            }
-        }
-    }
-    let mut credited_list: Vec<(anyset_domain::MuscleGroup, f32)> = credited.into_iter().collect();
-    credited_list.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| muscle_label(a.0).cmp(muscle_label(b.0)))
-    });
+    let credited_list = s.credited_muscle_volume(&sets);
 
     let mut vol_well = col()
         .key("session_credited_volume")
@@ -2702,7 +2696,7 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
         );
     if credited_list.is_empty() {
         vol_well = vol_well.child(
-            text("No working sets recorded in this session.")
+            text("No hard strength sets in this session.")
                 .font(sans(13.0, 400.0))
                 .color(Color::srgb(TEXT_SECONDARY))
                 .wrap(),
@@ -2837,7 +2831,8 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
                     .wrap(),
             );
         } else {
-            for (set_i, ws) in blk_sets.iter().enumerate() {
+            let mut set_no = 0;
+            for ws in &blk_sets {
                 let set_spec = s.catalog.get(&ws.exercise_id);
                 let is_swapped_set = ws.exercise_id != blk.planned_exercise_id;
                 let (metric_text, effort_text) = if let (Some(w_total), Some(reps)) =
@@ -2887,13 +2882,21 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
                     )
                 };
 
+                let row_label = match ws.set_kind {
+                    SetKind::Warmup => "Warm-up".to_string(),
+                    SetKind::MyoMini => "Mini-burst".to_string(),
+                    _ => {
+                        set_no += 1;
+                        format!("Set {set_no}")
+                    }
+                };
                 let set_label = if is_swapped_set {
                     let actual_name = set_spec
                         .map(|e| e.name.as_str())
                         .unwrap_or(&ws.exercise_id);
-                    format!("Set {} ({actual_name})", set_i + 1)
+                    format!("{row_label} ({actual_name})")
                 } else {
-                    format!("Set {}", set_i + 1)
+                    row_label
                 };
 
                 blk_card = blk_card.child(
@@ -3012,7 +3015,7 @@ fn confirm_delete_session_sheet(
         Some((sess, _, sets)) => {
             let n = sets
                 .iter()
-                .filter(|ws| ws.set_kind != anyset_domain::SetKind::Warmup)
+                .filter(|ws| ws.set_kind.counts_as_set())
                 .count();
             (split_label(sess.chosen_split).to_string(), n)
         }

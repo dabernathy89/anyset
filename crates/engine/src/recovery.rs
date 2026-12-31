@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    ExerciseCategory, MuscleGroup, MuscleTarget, SetKind, WorkoutSet,
+    ExerciseCategory, ExerciseSpec, MuscleGroup, MuscleTarget, SetKind, WorkoutSet,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,22 @@ pub fn projected_reps_at_load(e1rm_lb: f32, load_lb: f32, target_rir: f32) -> f3
     (total_to_failure - target_rir.clamp(0.0, 6.0)).max(1.0)
 }
 
+fn is_conditioning_set(ex: &ExerciseSpec, set: &WorkoutSet) -> bool {
+    matches!(
+        ex.category,
+        ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
+    ) || matches!(set.set_kind, SetKind::Interval | SetKind::Station)
+}
+
+/// Whether a logged set earns fractional muscle volume: a strength set at RIR 4 or harder. Warm-ups,
+/// myo-rep mini-bursts and conditioning work don't. `compute_recovery` and per-session volume both
+/// use this, so a session's credited volume always matches what it adds to the weekly totals.
+pub fn counts_toward_weekly_volume(ex: &ExerciseSpec, set: &WorkoutSet) -> bool {
+    !matches!(set.set_kind, SetKind::Warmup | SetKind::MyoMini)
+        && !is_conditioning_set(ex, set)
+        && set.actual_rir.unwrap_or(2.0) <= 4.0
+}
+
 /// Computes local muscle readiness, rolling 7-day effective sets (strictly per-set
 /// via `set.exercise_id` for accurate mid-block swaps), and systemic readiness.
 pub fn compute_recovery(
@@ -95,11 +111,7 @@ pub fn compute_recovery(
         };
 
         // Conditioning / Cardio / Plyo sets contribute both systemic fatigue and local muscular fatigue
-        if matches!(
-            ex.category,
-            ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
-        ) || matches!(set.set_kind, SetKind::Interval | SetKind::Station)
-        {
+        if is_conditioning_set(ex, set) {
             let duration_min = set.actual_duration_sec.unwrap_or(180.0) / 60.0;
             let rpe_mult = (set.actual_rpe.unwrap_or(7.5) / 8.0).clamp(0.5, 1.4);
             let sys_decay = (-age_hours / 30.0).exp();
@@ -117,11 +129,10 @@ pub fn compute_recovery(
             continue;
         }
 
-        // Strength / Hypertrophy hard working sets (RIR <= 4 count as effective stimulus)
-        let rir = set.actual_rir.unwrap_or(2.0);
-        if rir > 4.0 {
+        if !counts_toward_weekly_volume(ex, set) {
             continue;
         }
+        let rir = set.actual_rir.unwrap_or(2.0);
         let proximity_mult = match rir {
             r if r <= 0.5 => 1.25,
             r if r <= 2.0 => 1.0,
@@ -243,7 +254,10 @@ pub fn reacclimation_factor_for_days(days_off: f32) -> f32 {
 
 /// Groups an exercise's logged sets by day, newest first. Myo-rep mini-bursts are skipped: they are
 /// rest-pause fragments of the opening set, not sets that show strength on their own.
-fn collect_exercise_exposures(exercise_id: &str, history: &[WorkoutSet]) -> Vec<ExerciseExposure> {
+fn collect_exercise_exposures<'a>(
+    exercise_id: &str,
+    history: impl IntoIterator<Item = &'a WorkoutSet>,
+) -> Vec<ExerciseExposure> {
     let mut by_day: HashMap<i64, ExerciseExposure> = HashMap::new();
     for set in history {
         if set.exercise_id != exercise_id
@@ -383,84 +397,41 @@ pub struct ExerciseTrendSummary {
     pub best_e1rm_lb: f32,
     pub delta_30d_lb: Option<f32>,
     pub last_performed_at: i64,
-    /// Chronological (oldest -> newest) best-set e1RM points for up to the last 8 sessions.
+    /// Chronological (oldest -> newest) best-set e1RM points for up to the last 8 training days.
     pub points_lb: Vec<f32>,
 }
 
-/// Groups completed non-warmup sets for `exercise_id` by day bucket (`completed_at / 86_400`),
-/// computes each exposure's best Epley e1RM, and returns a chronological trend summary.
-pub fn compute_exercise_trend(
+/// Summarizes an exercise's e1RM over time from its best set on each training day.
+///
+/// `delta_30d_lb` compares the latest day with the earliest one in the last 30 days, or with the
+/// day before it when that is the only one in the window.
+pub fn compute_exercise_trend<'a>(
     exercise_id: &str,
-    history: &[WorkoutSet],
+    history: impl IntoIterator<Item = &'a WorkoutSet>,
     now_epoch_sec: i64,
 ) -> Option<ExerciseTrendSummary> {
-    let mut by_day: std::collections::BTreeMap<i64, (i64, f32)> = std::collections::BTreeMap::new();
-
-    for set in history {
-        if set.exercise_id != exercise_id || set.set_kind == SetKind::Warmup {
-            continue;
-        }
-        let Some(completed_at) = set.completed_at else {
-            continue;
-        };
-        let (Some(w), Some(r)) = (set.actual_weight_lb, set.actual_reps) else {
-            continue;
-        };
-        let e1rm = estimate_e1rm_epley(w, r, set.actual_rir.unwrap_or(2.0));
-        if e1rm <= 0.0 {
-            continue;
-        }
-        let day_bucket = completed_at.div_euclid(86_400);
-        by_day
-            .entry(day_bucket)
-            .and_modify(|(ts, best)| {
-                if completed_at > *ts {
-                    *ts = completed_at;
-                }
-                if e1rm > *best {
-                    *best = e1rm;
-                }
-            })
-            .or_insert((completed_at, e1rm));
-    }
-
-    if by_day.is_empty() {
-        return None;
-    }
-
-    let exposures: Vec<(i64, f32)> = by_day.into_values().collect();
-    let best_e1rm_lb = exposures
-        .iter()
-        .map(|(_, e)| *e)
-        .fold(0.0f32, f32::max);
-    let &(last_performed_at, latest_e1rm_lb) = exposures.last()?;
-
+    // Newest first
+    let exposures = collect_exercise_exposures(exercise_id, history);
+    let latest = *exposures.first()?;
     let window_start = now_epoch_sec - 30 * 86_400;
-    let delta_30d_lb = if exposures.len() >= 2 && last_performed_at >= window_start {
-        let in_window: Vec<(i64, f32)> = exposures
-            .iter()
-            .copied()
-            .filter(|(ts, _)| *ts >= window_start && *ts <= now_epoch_sec)
-            .collect();
-        if in_window.len() >= 2 {
-            Some(in_window.last().unwrap().1 - in_window.first().unwrap().1)
-        } else {
-            let prev = exposures[exposures.len() - 2].1;
-            Some(latest_e1rm_lb - prev)
-        }
-    } else {
-        None
-    };
 
-    let start_idx = exposures.len().saturating_sub(8);
-    let points_lb = exposures[start_idx..].iter().map(|(_, e)| *e).collect();
+    let delta_30d_lb = (latest.exp_ts >= window_start)
+        .then(|| {
+            exposures[1..]
+                .iter()
+                .take_while(|e| e.exp_ts >= window_start)
+                .last()
+                .or(exposures.get(1))
+        })
+        .flatten()
+        .map(|baseline| latest.exp_e1rm - baseline.exp_e1rm);
 
     Some(ExerciseTrendSummary {
         exercise_id: exercise_id.to_string(),
-        latest_e1rm_lb,
-        best_e1rm_lb,
+        latest_e1rm_lb: latest.exp_e1rm,
+        best_e1rm_lb: exposures.iter().map(|e| e.exp_e1rm).fold(0.0, f32::max),
         delta_30d_lb,
-        last_performed_at,
-        points_lb,
+        last_performed_at: latest.exp_ts,
+        points_lb: exposures.iter().take(8).rev().map(|e| e.exp_e1rm).collect(),
     })
 }

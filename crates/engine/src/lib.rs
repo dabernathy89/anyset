@@ -17,9 +17,9 @@ pub use prescription::{
 };
 pub use recovery::{
     ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
-    best_exercise_e1rm_lb, compute_exercise_trend, compute_recovery, detect_reacclimation,
-    estimate_e1rm_epley, projected_reps_at_load, reacclimation_factor_for_days,
-    target_load_from_e1rm, working_exercise_e1rm,
+    best_exercise_e1rm_lb, compute_exercise_trend, compute_recovery, counts_toward_weekly_volume,
+    detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load,
+    reacclimation_factor_for_days, target_load_from_e1rm, working_exercise_e1rm,
 };
 
 #[cfg(test)]
@@ -809,6 +809,17 @@ mod tests {
         ];
         let old_trend = compute_exercise_trend("deadlift", &old_hist, now).unwrap();
         assert_eq!(old_trend.delta_30d_lb, None);
+
+        // Myo-rep mini-bursts are fragments of the opening set, so they never form a data point,
+        // even when a high-RIR entry would give them the higher e1RM.
+        let myo = vec![
+            mk("open", "lateral-raise", 30.0, 16, 1.0, SetKind::Working, now - 86_400),
+            mk("mini", "lateral-raise", 60.0, 5, 3.0, SetKind::MyoMini, now - 86_400 + 30),
+        ];
+        let myo_trend = compute_exercise_trend("lateral-raise", &myo, now).unwrap();
+        assert_eq!(myo_trend.points_lb, vec![estimate_e1rm_epley(30.0, 16, 1.0)]);
+        assert_eq!(myo_trend.last_performed_at, now - 86_400);
+        assert!(compute_exercise_trend("lateral-raise", &myo[1..], now).is_none());
     }
 
     fn commercial_gym_equipment() -> Vec<LocationEquipment> {

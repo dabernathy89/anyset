@@ -634,6 +634,14 @@ pub enum SetKind {
     Station,
 }
 
+impl SetKind {
+    /// Whether a row counts as a set of its own in set totals. Warm-ups don't, and neither do
+    /// myo-rep mini-bursts, which are logged as rows but belong to their opening set.
+    pub fn counts_as_set(self) -> bool {
+        !matches!(self, Self::Warmup | Self::MyoMini)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkoutSession {
     pub id: String,

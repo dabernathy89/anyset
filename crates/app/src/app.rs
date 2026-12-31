@@ -1,7 +1,7 @@
 //! Core Anyset application state and actions wiring `anyset-catalog`, `anyset-engine`,
 //! `anyset-storage`, and `anyset-openset` into Anomaly Rune.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -294,6 +294,9 @@ pub struct State {
     #[cfg(target_os = "ios")]
     last_keep_awake_sent: bool,
 }
+
+/// High enough that an exercise's all-time best is never cut off, as it was at 200 sets.
+const EXERCISE_HISTORY_LIMIT: usize = 20_000;
 
 fn system_now_ms() -> i64 {
     SystemTime::now()
@@ -1192,7 +1195,7 @@ impl State {
     }
 
     pub fn confirm_delete_session(&mut self, session_id: &str, now_ms: i64, tx: &mut Tx) {
-        if let Err(e) = self.store.delete_workout_session(session_id) {
+        if let Err(e) = self.store.delete_workout_session(session_id, now_ms / 1000) {
             self.share_feedback = Some(format!("Delete failed: {e}"));
             self.overlay = Overlay::SessionDetail {
                 session_id: session_id.to_string(),
@@ -1203,6 +1206,9 @@ impl State {
         self.share_feedback = None;
         self.recompute_plan(now_ms);
         self.overlay = Overlay::History;
+        if self.sync_config.is_configured() {
+            self.trigger_sync(tx);
+        }
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
@@ -3008,6 +3014,28 @@ impl State {
             .collect()
     }
 
+    /// Fractional muscle volume credited to `sets`, highest first. Uses each set's own exercise, so
+    /// mid-block swaps are credited correctly, and the same rules as the weekly recovery totals.
+    pub fn credited_muscle_volume(&self, sets: &[WorkoutSet]) -> Vec<(MuscleGroup, f32)> {
+        let mut credited: HashMap<MuscleGroup, f32> = HashMap::new();
+        for ws in sets {
+            let Some(ex) = self.catalog.get(&ws.exercise_id) else {
+                continue;
+            };
+            if anyset_engine::counts_toward_weekly_volume(ex, ws) {
+                for contrib in &ex.muscles {
+                    *credited.entry(contrib.muscle).or_insert(0.0) += contrib.weight;
+                }
+            }
+        }
+        let mut out: Vec<_> = credited.into_iter().collect();
+        out.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| muscle_label(a.0).cmp(muscle_label(b.0)))
+        });
+        out
+    }
+
     /// Returns grouped historical sessions and best cross-location e1RM for `exercise_id`
     /// directly from SQLite (spanning all history, not limited to the 14-day recovery window).
     pub fn exercise_history_summary(&self, exercise_id: &str) -> ExerciseHistorySummary {
@@ -3021,12 +3049,15 @@ impl State {
     ) -> ExerciseHistorySummary {
         let entries = self
             .store
-            .list_exercise_history(exercise_id, 200)
+            .list_exercise_history(exercise_id, EXERCISE_HISTORY_LIMIT)
             .unwrap_or_default();
         let all_sets: Vec<WorkoutSet> = entries.iter().map(|e| e.set.clone()).collect();
         let best_e1rm_lb = anyset_engine::best_exercise_e1rm_lb(exercise_id, &all_sets);
         let trend = anyset_engine::compute_exercise_trend(exercise_id, &all_sets, now_sec);
-        let total_logged_sets = entries.len();
+        let total_logged_sets = all_sets
+            .iter()
+            .filter(|ws| ws.set_kind.counts_as_set())
+            .count();
 
         let mut sessions: Vec<ExerciseHistorySession> = Vec::new();
         let mut group_keys: Vec<(Option<String>, String, i64)> = Vec::new();
@@ -5864,6 +5895,28 @@ mod tests {
             .expect("per-session openset export");
         assert!(exported.contains("test-sess-00"));
 
+        // Credited volume follows the weekly recovery rules: of these five rows only the opening
+        // set counts, not the mini-burst, warm-up, easy set or station work.
+        let (_, _, logged) = rt
+            .state
+            .store
+            .get_session_detail("test-sess-00")
+            .unwrap()
+            .unwrap();
+        let variant = |kind: SetKind, rir: f32| WorkoutSet {
+            set_kind: kind,
+            actual_rir: Some(rir),
+            ..logged[0].clone()
+        };
+        let credited = rt.state.credited_muscle_volume(&[
+            variant(SetKind::Working, 1.0),
+            variant(SetKind::MyoMini, 1.0),
+            variant(SetKind::Warmup, 2.0),
+            variant(SetKind::Working, 5.0),
+            variant(SetKind::Station, 2.0),
+        ]);
+        assert_eq!(credited[0], (MuscleGroup::Chest, 1.0));
+
         // Request delete -> Cancel returns cleanly to Session Detail
         tap(&mut rt, "session_delete_btn", 0.4);
         assert_eq!(
@@ -5886,6 +5939,19 @@ mod tests {
         assert_eq!(rt.state.overlay, Overlay::History);
         assert!(rt.state.store.get_session_detail("test-sess-00").unwrap().is_none());
         assert_eq!(rt.state.store.list_workout_sessions().unwrap().len(), 14);
+        let queued_deletes: Vec<String> = rt
+            .state
+            .store
+            .pending_outbox(1000)
+            .unwrap()
+            .into_iter()
+            .filter(|op| op.action == "delete")
+            .map(|op| op.entity_type)
+            .collect();
+        assert_eq!(
+            queued_deletes,
+            ["workout_set", "workout_set", "exercise_block", "workout_session"]
+        );
         let chest_after = rt.state.recovery.muscles[&MuscleGroup::Chest].weekly_effective_sets;
         assert!(
             chest_after < chest_before,
