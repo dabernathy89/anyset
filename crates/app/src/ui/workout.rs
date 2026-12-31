@@ -231,8 +231,11 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .justify_between()
                 .items_center()
+                .gap(8.0)
                 .child(
                     col()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text("WARM-UP RAMP")
@@ -242,7 +245,8 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(ex_name)
                                 .font(sans(24.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -311,7 +315,8 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 "Keep warm-up sets snappy with zero grind; move straight into working sets."
             })
             .font(sans(13.0, 400.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
         )
         .child(el().grow(1.0))
         .child(

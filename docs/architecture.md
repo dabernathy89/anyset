@@ -104,6 +104,8 @@ All workout generation and mid-session replanning executes deterministically in 
 - **Canonical Muscle Groups (18 groups):** Chest, Upper Back, Lats, Front Delts, Side Delts, Rear Delts, Biceps, Triceps, Forearms, Quads, Hamstrings, Glutes, Calves, Adductors, Traps, Abs, Erectors, Hip Flexors.
 - **Effective Sets with Fractional Credit (Per-Set Attribution):**
   - Every hard working set (`RIR ≤ 4`) is attributed via `workout_sets.exercise_id` (not the parent block), logging `1.0` set to that set's primary muscle(s) and `0.5` (or exercise-specific fractional weight) to secondary synergists (e.g., DB Chest Press = `1.0` Chest, `0.5` Triceps, `0.5` Front Delts).
+  - **Myo-Rep Rounds:** The opening set credits the whole round as `1.0` set. Its `myo_mini` burst rows add no weekly volume or fatigue.
+  - **Volume Caps:** The per-session cap applies to every muscle contributing `≥ 0.45` per set. The weekly-target cutoff applies only to an exercise's primary muscles, so a helper that is done for the week never blocks an undertrained primary.
   - **Mid-Block Swaps:** Because attribution and e1RM updates run per logged set, swapping exercises mid-block (e.g., Set 1 `DB Chest Press` → Sets 2–4 `DB Floor Press`) keeps the `SET 2 OF 4` UI continuous while crediting exact muscle stimulus and progression history to each exercise separately.
 - **Cardio, Plyometrics & Conditioning Fatigue Coupling:**
   - Cardio, plyometric, and conditioning blocks compute both a **Systemic / Aerobic Load** (duration × RPE/zone multiplier, e.g., Zone 2 run vs. threshold intervals vs. hybrid race simulations such as Hyrox) and **Local Muscular Fatigue Contribution** (e.g., heavy Sled Push & Sandbag Lunges add substantial Quad/Glute/Calf fatigue; SkiErg adds Lat/Tricep/Core fatigue; Burpee Broad Jumps & Box Jumps add CNS/eccentric impact load).
@@ -194,6 +196,8 @@ Suppose the lifter's current estimated 1RM on Flat DB Chest Press is `182 lb` to
      Follow the exercise's curated `cap_escalation_chain` (e.g., `Flat DB Press` → `Incline DB Press` → `Single-Arm DB Press` → `Deficit Weighted Push-Up` → `DB Squeeze Press`) and offer a 1-tap swap row: *"Too easy? Single-arm press >"*.
 4. **Cross-Location Progression Continuity:**
    All logged sets update the exercise's underlying **e1RM / strength index** normalized by RIR, so progress made doing `55 lb each × 16 @ 1 RIR` at home seamlessly carries over to prescribing `67.5–70 lb each × 9–10 @ 2 RIR` back at the commercial gym.
+   - **Working strength:** suggested loads use the best e1RM from the 28 days up to the exercise's latest session. Older peaks count only as PRs, and myo-rep mini-bursts never count.
+   - **Re-acclimation after time off:** once an exercise has gone more than 14 days without a session, its load is reduced gradually (−5% at 3 weeks, −10% at 5, −15% at 7 or more). Today shows a banner after 15 days with no training, with **Use Full Load** to skip the reduction.
 
 ### 3.5 Optional Warm-Up & Stretching Modules
 - **Smart Warm-Up (Toggleable per session; budgeted *inside* total duration):**

@@ -1,11 +1,13 @@
 //! Local-first SQLite persistence, atomic outbox queue, and idempotent remote op projection
 //! matching Cloudflare `UserLiftingDO` schema and payload contracts.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyset_domain::{
-    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExecutionMode, Location, LocationEquipment,
-    MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession, WorkoutSet,
+    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExercisePreference, ExecutionMode, Location,
+    LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession,
+    WorkoutSet,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -176,6 +178,12 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS exercise_preferences (
+                exercise_id TEXT PRIMARY KEY,
+                preference TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_blocks_session ON exercise_blocks(session_id);
@@ -748,6 +756,27 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Returns all completed sets ordered chronologically across all history
+    /// (used for recent and all-time e1RM and detraining re-acclimation,
+    /// while `compute_recovery` filters internally to its 7-day rolling window).
+    pub fn list_all_completed_sets(&self) -> Result<Vec<WorkoutSet>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
+             FROM workout_sets
+             WHERE completed_at IS NOT NULL
+             ORDER BY completed_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_workout_set_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn clear_workout_history(&mut self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "DELETE FROM workout_sets; DELETE FROM exercise_blocks; DELETE FROM workout_sessions;",
+        )?;
+        Ok(())
+    }
+
     /// Returns completed non-warmup sets for `exercise_id` ordered most-recent first (across all
     /// history, not limited to 14 days), joined with optional session and location context.
     pub fn list_exercise_history(
@@ -845,6 +874,50 @@ impl LocalStore {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn set_exercise_preference(
+        &mut self,
+        exercise_id: &str,
+        pref: Option<ExercisePreference>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        match pref {
+            Some(p) => {
+                let raw = enum_to_snake(&p)?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO exercise_preferences (exercise_id, preference, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![exercise_id, raw, now],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM exercise_preferences WHERE exercise_id = ?1",
+                    params![exercise_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_exercise_preferences(
+        &self,
+    ) -> Result<HashMap<String, ExercisePreference>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT exercise_id, preference FROM exercise_preferences")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if let Ok(pref) = serde_json::from_str::<ExercisePreference>(&format!("\"{raw}\"")) {
+                out.insert(id, pref);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1481,5 +1554,50 @@ mod tests {
         assert_eq!(swap_hist.len(), 1);
         assert_eq!(swap_hist[0].set.id, "s-swap");
         assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
+
+        // list_all_completed_sets returns all completed sets chronologically across >30d
+        // while excluding uncompleted sets (completed_at IS NULL).
+        let all_completed = store.list_all_completed_sets().unwrap();
+        let ids: Vec<&str> = all_completed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-wu", "s-old", "s-swap", "s-seed"]);
+    }
+
+    #[test]
+    fn exercise_preferences_crud_persists_and_clears_cleanly() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+        assert!(store.list_exercise_preferences().unwrap().is_empty());
+
+        store
+            .set_exercise_preference("db-bench-press", Some(ExercisePreference::Favorite), 100)
+            .unwrap();
+        store
+            .set_exercise_preference("bulgarian-split-squat", Some(ExercisePreference::Excluded), 101)
+            .unwrap();
+        store
+            .set_exercise_preference("lateral-raise", Some(ExercisePreference::Disliked), 102)
+            .unwrap();
+
+        let prefs = store.list_exercise_preferences().unwrap();
+        assert_eq!(prefs.len(), 3);
+        assert_eq!(prefs.get("db-bench-press"), Some(&ExercisePreference::Favorite));
+        assert_eq!(prefs.get("bulgarian-split-squat"), Some(&ExercisePreference::Excluded));
+        assert_eq!(prefs.get("lateral-raise"), Some(&ExercisePreference::Disliked));
+
+        // Update existing
+        store
+            .set_exercise_preference("db-bench-press", Some(ExercisePreference::Disliked), 105)
+            .unwrap();
+        assert_eq!(
+            store.list_exercise_preferences().unwrap().get("db-bench-press"),
+            Some(&ExercisePreference::Disliked)
+        );
+
+        // Clear back to neutral
+        store
+            .set_exercise_preference("db-bench-press", None, 106)
+            .unwrap();
+        let after = store.list_exercise_preferences().unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(!after.contains_key("db-bench-press"));
     }
 }
