@@ -30,8 +30,23 @@ fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
 
 fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
     let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
-    let rem_blocks = active.blocks.iter().filter(|b| !b.completed).count();
-    let est_rem_min = ((rem_blocks as i64) * 7).max(1);
+    let est_rem_min: i64 = active
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.completed)
+        .map(|(i, b)| {
+            let rem_sets = if i == active.block_idx {
+                b.total_rounds
+                    .saturating_sub(b.current_round.saturating_sub(1))
+            } else {
+                b.total_rounds
+            } as f32;
+            let sec_per_set = 45.0 * (b.slots.len() as f32) + (b.rest_between_sets_sec as f32);
+            ((rem_sets * sec_per_set) / 60.0).ceil() as i64
+        })
+        .sum::<i64>()
+        .max(1);
 
     row()
         .key("session_bar")
