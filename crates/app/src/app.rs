@@ -3556,6 +3556,49 @@ mod tests {
     }
 
     #[test]
+    fn warmup_long_exercise_name_keeps_skip_button_on_screen_at_360() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+        tap(&mut rt, "start_workout_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Show the longest exercise name in the catalog as the opening lift
+        let longest = rt
+            .state
+            .catalog
+            .all()
+            .max_by_key(|e| e.name.len())
+            .map(|e| e.id.clone())
+            .unwrap();
+        let active = rt.state.active.as_mut().unwrap();
+        let main_idx = active
+            .blocks
+            .iter()
+            .position(|b| b.role == BlockRole::Main)
+            .unwrap_or(0);
+        active.blocks[main_idx].slots[0].exercise_id = longest;
+        rt.frame(0.2);
+
+        let skip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skip_warmup_btn"))
+            .map(|e| e.rect)
+            .expect("skip_warmup_btn should render");
+        assert!(skip[0] + skip[2] <= 360.0, "Skip overflowed right edge: {skip:?}");
+    }
+
+    #[test]
     fn vision_scanner_review_and_history_and_sync_config_work_end_to_end() {
         let base_ms: i64 = 1_798_500_000_000;
         let env = Env {
