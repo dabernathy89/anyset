@@ -226,6 +226,7 @@ pub struct State {
     // Today launchpad preferences
     pub target_duration_min: u16,
     pub split_override: Option<SplitKind>,
+    pub show_more_splits: bool,
     pub include_warmup: bool,
     pub include_plyo: bool,
     pub include_cardio: bool,
@@ -461,6 +462,7 @@ impl State {
             recovery,
             target_duration_min: 45,
             split_override: None,
+            show_more_splits: false,
             include_warmup,
             include_plyo,
             include_cardio,
@@ -1114,7 +1116,15 @@ impl State {
         } else {
             Some(split)
         };
+        if matches!(split, SplitKind::ArmsDelts | SplitKind::ChestBack) {
+            self.show_more_splits = true;
+        }
         self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_more_splits(&mut self, tx: &mut Tx) {
+        self.show_more_splits = !self.show_more_splits;
         tx.haptic(Haptic::Selection);
     }
 
@@ -2971,6 +2981,20 @@ pub fn history_unit_tag(spec: Option<&ExerciseSpec>) -> &'static str {
         Some(LoadDisplayMode::BodyweightPlus) => "LB +BW",
         _ => "LB",
     }
+}
+
+/// Formats a local 12-hour wall-clock finish time (e.g., `"6:52"` or `"12:05"`),
+/// given `now_ms`, `duration_min`, and `utc_offset_sec`.
+pub fn format_finish_clock(now_ms: i64, duration_min: u16, utc_offset_sec: i32) -> String {
+    let finish_sec = (now_ms / 1000) + (duration_min as i64) * 60 + (utc_offset_sec as i64);
+    let day_sec = finish_sec.rem_euclid(86_400);
+    let hour24 = (day_sec / 3600) as u32;
+    let min = ((day_sec % 3600) / 60) as u32;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02}")
 }
 
 pub fn split_label(split: SplitKind) -> &'static str {
@@ -5141,5 +5165,83 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn format_finish_clock_handles_hour_rollover_midnight_and_timezone_offsets() {
+        // 2026-01-01 00:00:00 UTC = 1_767_225_600 s
+        let midnight_utc_ms = 1_767_225_600_000i64;
+        assert_eq!(format_finish_clock(midnight_utc_ms, 0, 0), "12:00");
+        assert_eq!(format_finish_clock(midnight_utc_ms, 59, 0), "12:59");
+        // Hour rollover past 12:59 + 45m -> 1:44
+        assert_eq!(format_finish_clock(midnight_utc_ms + 59 * 60_000, 45, 0), "1:44");
+        // Negative UTC offset (-5h EST): 00:00 UTC = 7:00 PM local, +45m = 7:45
+        assert_eq!(format_finish_clock(midnight_utc_ms, 45, -5 * 3600), "7:45");
+        // Positive UTC offset (+9h JST): 00:00 UTC = 9:00 AM local, +90m = 10:30
+        assert_eq!(format_finish_clock(midnight_utc_ms, 90, 9 * 3600), "10:30");
+        // Crossing midnight backwards with negative offset (-5h): 03:30 UTC + 45m = 11:15 PM local
+        assert_eq!(
+            format_finish_clock(midnight_utc_ms + 3 * 3_600_000 + 30 * 60_000, 45, -5 * 3600),
+            "11:15"
+        );
+    }
+
+    #[test]
+    fn today_launchpad_supports_90m_more_splits_finish_clock_and_rationale() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+
+        for size in [(360.0, 800.0), (412.0, 915.0)] {
+            let mut rt = Runtime::new(
+                State::new_in_memory(base_ms),
+                view::view,
+                size,
+                env,
+            );
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            assert_eq!(rt.state.screen, Screen::Today);
+            assert!(rt.find("today_rationale_line").is_some());
+            assert!(rt.find("today_finish_clock").is_some());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+
+            // Scroll Today down to bring OVERRIDE SPLIT and TIME BUDGET into viewport
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.05);
+
+            // 90m budget chip is present and interactive
+            assert!(rt.find("dur_90").is_some());
+            tap(&mut rt, "dur_90", 0.1);
+            assert_eq!(rt.state.target_duration_min, 90);
+            assert_eq!(rt.state.plan.target_duration_min, 90);
+
+            // Expand More splits and select Arms & Delts
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.15);
+            assert!(rt.find("split_arms_delts").is_none());
+            tap(&mut rt, "split_more_toggle", 0.2);
+            assert!(rt.state.show_more_splits);
+            assert!(rt.find("split_arms_delts").is_some());
+            assert!(rt.find("split_chest_back").is_some());
+
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.25);
+            tap(&mut rt, "split_arms_delts", 0.3);
+            assert_eq!(rt.state.plan.chosen_split, SplitKind::ArmsDelts);
+            assert!(!rt.state.plan.blocks.is_empty());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+
+            // Switch to Chest & Back
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.35);
+            tap(&mut rt, "split_chest_back", 0.4);
+            assert_eq!(rt.state.plan.chosen_split, SplitKind::ChestBack);
+            assert!(!rt.state.plan.blocks.is_empty());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+        }
     }
 }

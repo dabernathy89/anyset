@@ -40,6 +40,7 @@ pub struct PlannedWorkout {
     pub cardio_min: u16,
     pub stretch_min: u16,
     pub plyo_note: Option<String>,
+    pub reason_summary: String,
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub blocks: Vec<PlannedBlock>,
     pub stretch_exercise_ids: Vec<String>,
@@ -132,6 +133,142 @@ fn muscle_matches_split(m: MuscleGroup, split: SplitKind) -> bool {
             MuscleGroup::Chest | MuscleGroup::Lats | MuscleGroup::UpperBack | MuscleGroup::Traps
         ),
         SplitKind::Conditioning => true,
+    }
+}
+
+fn split_short_label(split: SplitKind) -> &'static str {
+    match split {
+        SplitKind::Lower => "Lower",
+        SplitKind::Upper => "Upper",
+        SplitKind::FullBody => "Full Body",
+        SplitKind::Push => "Push",
+        SplitKind::Pull => "Pull",
+        SplitKind::ArmsDelts => "Arms & Delts",
+        SplitKind::ChestBack => "Chest & Back",
+        SplitKind::Conditioning => "Conditioning",
+    }
+}
+
+fn muscle_short_label(m: MuscleGroup) -> &'static str {
+    match m {
+        MuscleGroup::Chest => "Chest",
+        MuscleGroup::UpperBack => "Upper back",
+        MuscleGroup::Lats => "Lats",
+        MuscleGroup::FrontDelts => "Front delts",
+        MuscleGroup::SideDelts => "Side delts",
+        MuscleGroup::RearDelts => "Rear delts",
+        MuscleGroup::Biceps => "Biceps",
+        MuscleGroup::Triceps => "Triceps",
+        MuscleGroup::Forearms => "Forearms",
+        MuscleGroup::Quads => "Quads",
+        MuscleGroup::Hamstrings => "Hamstrings",
+        MuscleGroup::Glutes => "Glutes",
+        MuscleGroup::Calves => "Calves",
+        MuscleGroup::Adductors => "Adductors",
+        MuscleGroup::Traps => "Traps",
+        MuscleGroup::Abs => "Abs",
+        MuscleGroup::Erectors => "Erectors",
+        MuscleGroup::HipFlexors => "Hip flexors",
+    }
+}
+
+fn muscle_be_verb(m: MuscleGroup) -> &'static str {
+    match m {
+        MuscleGroup::Chest | MuscleGroup::UpperBack => "is",
+        _ => "are",
+    }
+}
+
+/// Builds a concise, deterministic Field-Instrument rationale explaining why `chosen`
+/// was recommended or how an override was adapted to current recovery.
+pub fn build_reason_summary(
+    recovery: &RecoverySnapshot,
+    recommended: SplitKind,
+    chosen: SplitKind,
+) -> String {
+    let split = split_short_label(chosen);
+
+    if chosen == recommended {
+        if recovery.systemic_readiness < 0.55 {
+            return format!(
+                "Systemic fatigue is elevated · lighter {} session due",
+                split.to_ascii_lowercase()
+            );
+        }
+        let mut fresh: Vec<_> = recovery
+            .muscles
+            .values()
+            .filter(|m| muscle_matches_split(m.muscle, chosen) && m.readiness >= 0.75)
+            .collect();
+        fresh.sort_by(|a, b| {
+            b.due_score
+                .total_cmp(&a.due_score)
+                .then_with(|| b.readiness.total_cmp(&a.readiness))
+                .then_with(|| a.muscle.cmp(&b.muscle))
+        });
+
+        return match fresh.as_slice() {
+            [first, second, ..] => format!(
+                "{} and {} are fresh · {split} is due",
+                muscle_short_label(first.muscle),
+                muscle_short_label(second.muscle).to_ascii_lowercase()
+            ),
+            [first] => format!(
+                "{} {} fresh · {split} is due",
+                muscle_short_label(first.muscle),
+                muscle_be_verb(first.muscle)
+            ),
+            [] => format!("Balanced recovery across groups · {split} is due"),
+        };
+    }
+
+    if chosen == SplitKind::Conditioning {
+        return "Conditioning instead · Aerobic & station focus today".to_string();
+    }
+
+    let mut tired: Vec<_> = recovery
+        .muscles
+        .values()
+        .filter(|m| muscle_matches_split(m.muscle, chosen) && m.readiness < 0.55)
+        .collect();
+    tired.sort_by(|a, b| {
+        a.readiness
+            .total_cmp(&b.readiness)
+            .then_with(|| a.muscle.cmp(&b.muscle))
+    });
+
+    if let Some(first_tired) = tired.first() {
+        return format!(
+            "{split} instead · {} {} still tired, so sets were trimmed",
+            muscle_short_label(first_tired.muscle),
+            muscle_be_verb(first_tired.muscle)
+        );
+    }
+
+    let mut fresh: Vec<_> = recovery
+        .muscles
+        .values()
+        .filter(|m| muscle_matches_split(m.muscle, chosen) && m.readiness >= 0.75)
+        .collect();
+    fresh.sort_by(|a, b| {
+        b.due_score
+            .total_cmp(&a.due_score)
+            .then_with(|| b.readiness.total_cmp(&a.readiness))
+            .then_with(|| a.muscle.cmp(&b.muscle))
+    });
+
+    match fresh.as_slice() {
+        [first, second, ..] => format!(
+            "{split} instead · {} & {} are ready to train",
+            muscle_short_label(first.muscle),
+            muscle_short_label(second.muscle).to_ascii_lowercase()
+        ),
+        [first] => format!(
+            "{split} instead · {} {} ready to train",
+            muscle_short_label(first.muscle),
+            muscle_be_verb(first.muscle)
+        ),
+        [] => format!("{split} instead · Selected manually for today"),
     }
 }
 
@@ -786,6 +923,14 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
 
     let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
+    let reason_summary = if blocks.is_empty() {
+        format!(
+            "Add equipment for {} to build a plan",
+            split_short_label(chosen_split).to_ascii_lowercase()
+        )
+    } else {
+        build_reason_summary(req.recovery, recommended_split, chosen_split)
+    };
 
     PlannedWorkout {
         recommended_split,
@@ -797,6 +942,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         cardio_min: cardio_est.round() as u16,
         stretch_min: stretch_min_f.round() as u16,
         plyo_note,
+        reason_summary,
         warmup_ramp,
         blocks,
         stretch_exercise_ids,
