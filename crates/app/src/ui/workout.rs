@@ -661,6 +661,8 @@ fn conditioning_station_body(
         }
         if let Some(d) = row_item.distance_m {
             parts.push(format!("{}m", format_lb(d)));
+        } else if is_loaded && row_item.reps > 0 {
+            parts.push(format!("{} reps", row_item.reps));
         }
         if let Some(w) = row_item.watts {
             parts.push(format!("{}W", format_lb(w)));

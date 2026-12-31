@@ -2488,6 +2488,12 @@ impl State {
         } else {
             Some(total_load)
         };
+        let eq_str = ex_spec.map(|e| e.primary_equipment.as_str()).unwrap_or("");
+        let is_loaded_cond_reps = is_conditioning
+            && is_loaded_conditioning_equipment(eq_str)
+            && dist_opt.is_none()
+            && !matches!(eq_str, "sled_turf" | "sandbag")
+            && active.input_reps > 0;
         let pace_opt = match (dist_opt, elapsed_station_sec) {
             (Some(d), Some(sec)) if d > 0.0 => Some(sec * (1000.0 / d)),
             _ => None,
@@ -2516,7 +2522,11 @@ impl State {
             target_reps_max: if is_conditioning { None } else { Some(slot.reps_max) },
             target_rir: if is_conditioning { None } else { Some(slot.target_rir) },
             actual_weight_lb: load_opt,
-            actual_reps: if is_conditioning { None } else { Some(active.input_reps) },
+            actual_reps: if is_conditioning {
+                is_loaded_cond_reps.then_some(active.input_reps)
+            } else {
+                Some(active.input_reps)
+            },
             actual_rir: if is_conditioning { None } else { Some(active.input_rir) },
             target_distance_m: dist_opt,
             target_duration_sec: None,
@@ -5642,6 +5652,7 @@ mod tests {
     fn sled_push_exposes_both_load_and_distance_and_erg_logs_watts_and_calories() {
         let base_ms: i64 = 1_798_500_000_000;
         let mut st = State::new_in_memory(base_ms);
+        st.select_location(crate::seed::GYM_LOC_ID, base_ms, &mut Tx::default());
         st.openset_import_input = TextEdit::new(
             r#"{"openset_version":"1.0","type":"workout","id":"sled-and-erg","name":"Sled + RowErg","blocks":[{"id":"b1","execution_mode":"FOR_TIME","rest_sec":60,"sets":[{"id":"st-1","exercise_id":"sled-push","set_kind":"station","dimensions":["load","distance","duration","rpe"],"load_lb":335.0,"distance_m":50.0,"duration_sec":80.0,"rpe":8.5}]},{"id":"b2","execution_mode":"INTERVAL","rest_sec":60,"sets":[{"id":"erg-1","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0},{"id":"erg-2","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0}]}]}"#,
         );
@@ -5710,5 +5721,43 @@ mod tests {
         let json = serde_json::to_string(&doc).unwrap();
         assert!(json.contains("\"watts\":20.0"), "expected watts in OpenSet JSON: {json}");
         assert!(json.contains("\"calories\":10.0"), "expected calories in OpenSet JSON: {json}");
+    }
+
+    #[test]
+    fn wall_ball_loaded_reps_conditioning_persists_load_and_reps() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut st = State::new_in_memory(base_ms);
+        st.select_location(crate::seed::GYM_LOC_ID, base_ms, &mut Tx::default());
+        st.openset_import_input = TextEdit::new(
+            r#"{"openset_version":"1.0","type":"workout","id":"wall-ball-emom","name":"Wall Ball EMOM","blocks":[{"id":"b1","execution_mode":"EMOM","rest_sec":0,"time_cap_sec":180,"sets":[{"id":"wb-1","exercise_id":"wall-ball","set_kind":"station","dimensions":["load","reps","duration","rpe"],"load_lb":14.0,"reps":15,"duration_sec":40.0,"rpe":8.0}]}]}"#,
+        );
+        st.import_and_start_openset(base_ms, &mut Tx::default());
+
+        let mut rt = Runtime::new(
+            st,
+            view::view,
+            (412.0, 915.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 35_000) as u64));
+        rt.frame(0.0);
+
+        // Wall Ball exposes BOTH load (weight_inc) and reps (reps_inc) simultaneously
+        assert!(rt.find("weight_inc").is_some());
+        assert!(rt.find("reps_inc").is_some());
+        assert!(rt.find("dist_inc").is_none());
+
+        tap(&mut rt, "weight_inc", 0.1);
+        tap(&mut rt, "reps_inc", 0.2);
+        tap(&mut rt, "log_set_btn", 0.3);
+
+        let wb_blk_id = rt.state.active.as_ref().unwrap().blocks[0].block_id.clone();
+        let stored_sets = rt.state.store.list_sets_for_block(&wb_blk_id).unwrap();
+        assert_eq!(stored_sets.len(), 1);
+        assert_eq!(stored_sets[0].actual_weight_lb, Some(20.0));
+        assert_eq!(stored_sets[0].actual_reps, Some(16));
     }
 }
