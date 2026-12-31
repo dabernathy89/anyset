@@ -16,10 +16,10 @@ pub use prescription::{
     prescribe_exercise, total_to_display_setting,
 };
 pub use recovery::{
-    MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
-    best_exercise_e1rm_lb, compute_recovery, detect_reacclimation, estimate_e1rm_epley,
-    projected_reps_at_load, reacclimation_factor_for_days, target_load_from_e1rm,
-    working_exercise_e1rm,
+    ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
+    best_exercise_e1rm_lb, compute_exercise_trend, compute_recovery, counts_toward_weekly_volume,
+    detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load,
+    reacclimation_factor_for_days, target_load_from_e1rm, working_exercise_e1rm,
 };
 
 #[cfg(test)]
@@ -931,6 +931,90 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    #[test]
+    fn compute_exercise_trend_calculates_30d_delta_and_chronological_points() {
+        let now = 1_798_500_000i64;
+        let mk = |id: &str, ex: &str, w: f32, reps: u16, rir: f32, kind: SetKind, ts: i64| {
+            WorkoutSet {
+                id: id.into(),
+                block_id: "b".into(),
+                exercise_id: ex.into(),
+                set_index: 0,
+                set_kind: kind,
+                target_weight_lb: Some(w),
+                target_reps_min: Some(reps),
+                target_reps_max: Some(reps),
+                target_rir: Some(rir),
+                actual_weight_lb: Some(w),
+                actual_reps: Some(reps),
+                actual_rir: Some(rir),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: None,
+                completed_at: Some(ts),
+            }
+        };
+
+        // 10 sessions across 45 days (tests >8 truncation, warmup exclusion, same-day max, 30d delta)
+        let mut history = vec![
+            mk("wu", "db-bench-press", 200.0, 10, 0.0, SetKind::Warmup, now - 86_400),
+            mk("other", "dumbbell-floor-press", 180.0, 10, 0.0, SetKind::Working, now - 86_400),
+        ];
+        let day_offsets = [45, 38, 25, 20, 16, 12, 9, 6, 3, 1];
+        let weights = [100.0f32, 105.0, 110.0, 115.0, 112.5, 117.5, 120.0, 122.5, 125.0, 130.0];
+        for (i, (&d, &w)) in day_offsets.iter().zip(weights.iter()).enumerate() {
+            let ts = now - d * 86_400;
+            // Lower set same day should be ignored in favor of higher set
+            history.push(mk(&format!("lo-{i}"), "db-bench-press", w - 10.0, 8, 2.0, SetKind::Working, ts));
+            history.push(mk(&format!("hi-{i}"), "db-bench-press", w, 10, 2.0, SetKind::Working, ts + 120));
+        }
+
+        let trend = compute_exercise_trend("db-bench-press", &history, now).unwrap();
+        assert_eq!(trend.points_lb.len(), 8);
+        assert_eq!(trend.session_count, 10);
+        assert_eq!(trend.last_performed_at, now - 86_400 + 120);
+        // Oldest of the last 8 points corresponds to day 25 (110 lb x 10 @ 2 RIR -> 154 lb)
+        let expected_d25 = estimate_e1rm_epley(110.0, 10, 2.0);
+        let expected_latest = estimate_e1rm_epley(130.0, 10, 2.0);
+        assert!((trend.points_lb[0] - expected_d25).abs() < 0.01);
+        assert!((trend.points_lb[7] - expected_latest).abs() < 0.01);
+        assert!((trend.latest_e1rm_lb - expected_latest).abs() < 0.01);
+        assert!((trend.best_e1rm_lb - expected_latest).abs() < 0.01);
+        // 30d delta compares newest (d1) vs earliest inside [now - 30d, now] (d25)
+        assert!((trend.delta_30d_lb.unwrap() - (expected_latest - expected_d25)).abs() < 0.01);
+
+        // Single exposure returns delta_30d_lb: None
+        let single = compute_exercise_trend("dumbbell-floor-press", &history, now).unwrap();
+        assert_eq!(single.points_lb.len(), 1);
+        assert_eq!(single.delta_30d_lb, None);
+
+        // All exposures older than 30d return delta_30d_lb: None
+        let old_hist = vec![
+            mk("old-1", "deadlift", 225.0, 5, 2.0, SetKind::Working, now - 60 * 86_400),
+            mk("old-2", "deadlift", 245.0, 5, 2.0, SetKind::Working, now - 40 * 86_400),
+        ];
+        let old_trend = compute_exercise_trend("deadlift", &old_hist, now).unwrap();
+        assert_eq!(old_trend.delta_30d_lb, None);
+
+        // Myo-rep mini-bursts are fragments of the opening set, so they never form a data point,
+        // even when a high-RIR entry would give them the higher e1RM.
+        let myo = vec![
+            mk("open", "lateral-raise", 30.0, 16, 1.0, SetKind::Working, now - 86_400),
+            mk("mini", "lateral-raise", 60.0, 5, 3.0, SetKind::MyoMini, now - 86_400 + 30),
+        ];
+        let myo_trend = compute_exercise_trend("lateral-raise", &myo, now).unwrap();
+        assert_eq!(myo_trend.points_lb, vec![estimate_e1rm_epley(30.0, 16, 1.0)]);
+        assert_eq!(myo_trend.last_performed_at, now - 86_400);
+        assert!(compute_exercise_trend("lateral-raise", &myo[1..], now).is_none());
     }
 
     fn commercial_gym_equipment() -> Vec<LocationEquipment> {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    ExerciseCategory, MuscleGroup, MuscleTarget, SetKind, WorkoutSet,
+    ExerciseCategory, ExerciseSpec, MuscleGroup, MuscleTarget, SetKind, WorkoutSet,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,22 @@ pub fn projected_reps_at_load(e1rm_lb: f32, load_lb: f32, target_rir: f32) -> f3
     (total_to_failure - target_rir.clamp(0.0, 6.0)).max(1.0)
 }
 
+fn is_conditioning_set(ex: &ExerciseSpec, set: &WorkoutSet) -> bool {
+    matches!(
+        ex.category,
+        ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
+    ) || matches!(set.set_kind, SetKind::Interval | SetKind::Station)
+}
+
+/// Whether a logged set earns fractional muscle volume: a strength set at RIR 4 or harder. Warm-ups,
+/// myo-rep mini-bursts and conditioning work don't. `compute_recovery` and per-session volume both
+/// use this, so a session's credited volume always matches what it adds to the weekly totals.
+pub fn counts_toward_weekly_volume(ex: &ExerciseSpec, set: &WorkoutSet) -> bool {
+    !matches!(set.set_kind, SetKind::Warmup | SetKind::MyoMini)
+        && !is_conditioning_set(ex, set)
+        && set.actual_rir.unwrap_or(2.0) <= 4.0
+}
+
 /// Computes local muscle readiness, rolling 7-day effective sets (strictly per-set
 /// via `set.exercise_id` for accurate mid-block swaps), and systemic readiness.
 pub fn compute_recovery(
@@ -95,11 +111,7 @@ pub fn compute_recovery(
         };
 
         // Conditioning / Cardio / Plyo sets contribute both systemic fatigue and local muscular fatigue
-        if matches!(
-            ex.category,
-            ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
-        ) || matches!(set.set_kind, SetKind::Interval | SetKind::Station)
-        {
+        if is_conditioning_set(ex, set) {
             let duration_min = set.actual_duration_sec.unwrap_or(180.0) / 60.0;
             let rpe_mult = (set.actual_rpe.unwrap_or(7.5) / 8.0).clamp(0.5, 1.4);
             let sys_decay = (-age_hours / 30.0).exp();
@@ -117,11 +129,10 @@ pub fn compute_recovery(
             continue;
         }
 
-        // Strength / Hypertrophy hard working sets (RIR <= 4 count as effective stimulus)
-        let rir = set.actual_rir.unwrap_or(2.0);
-        if rir > 4.0 {
+        if !counts_toward_weekly_volume(ex, set) {
             continue;
         }
+        let rir = set.actual_rir.unwrap_or(2.0);
         let proximity_mult = match rir {
             r if r <= 0.5 => 1.25,
             r if r <= 2.0 => 1.0,
@@ -243,7 +254,10 @@ pub fn reacclimation_factor_for_days(days_off: f32) -> f32 {
 
 /// Groups an exercise's logged sets by day, newest first. Myo-rep mini-bursts are skipped: they are
 /// rest-pause fragments of the opening set, not sets that show strength on their own.
-fn collect_exercise_exposures(exercise_id: &str, history: &[WorkoutSet]) -> Vec<ExerciseExposure> {
+fn collect_exercise_exposures<'a>(
+    exercise_id: &str,
+    history: impl IntoIterator<Item = &'a WorkoutSet>,
+) -> Vec<ExerciseExposure> {
     let mut by_day: HashMap<i64, ExerciseExposure> = HashMap::new();
     for set in history {
         if set.exercise_id != exercise_id
@@ -373,5 +387,54 @@ pub fn detect_reacclimation(
     (days_off >= 15.0).then(|| ReacclimationNotice {
         days_inactive: days_off as u16,
         load_reduction_pct: reduction_pct(reacclimation_factor_for_days(days_off)),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExerciseTrendSummary {
+    pub exercise_id: String,
+    pub latest_e1rm_lb: f32,
+    pub best_e1rm_lb: f32,
+    pub delta_30d_lb: Option<f32>,
+    pub last_performed_at: i64,
+    /// All days this exercise was trained, not just the ones in `points_lb`.
+    pub session_count: usize,
+    /// Chronological (oldest -> newest) best-set e1RM points for up to the last 8 training days.
+    pub points_lb: Vec<f32>,
+}
+
+/// Summarizes an exercise's e1RM over time from its best set on each training day.
+///
+/// `delta_30d_lb` compares the latest day with the earliest one in the last 30 days, or with the
+/// day before it when that is the only one in the window.
+pub fn compute_exercise_trend<'a>(
+    exercise_id: &str,
+    history: impl IntoIterator<Item = &'a WorkoutSet>,
+    now_epoch_sec: i64,
+) -> Option<ExerciseTrendSummary> {
+    // Newest first
+    let exposures = collect_exercise_exposures(exercise_id, history);
+    let latest = *exposures.first()?;
+    let window_start = now_epoch_sec - 30 * 86_400;
+
+    let delta_30d_lb = (latest.exp_ts >= window_start)
+        .then(|| {
+            exposures[1..]
+                .iter()
+                .take_while(|e| e.exp_ts >= window_start)
+                .last()
+                .or(exposures.get(1))
+        })
+        .flatten()
+        .map(|baseline| latest.exp_e1rm - baseline.exp_e1rm);
+
+    Some(ExerciseTrendSummary {
+        exercise_id: exercise_id.to_string(),
+        latest_e1rm_lb: latest.exp_e1rm,
+        best_e1rm_lb: exposures.iter().map(|e| e.exp_e1rm).fold(0.0, f32::max),
+        delta_30d_lb,
+        last_performed_at: latest.exp_ts,
+        session_count: exposures.len(),
+        points_lb: exposures.iter().take(8).rev().map(|e| e.exp_e1rm).collect(),
     })
 }
