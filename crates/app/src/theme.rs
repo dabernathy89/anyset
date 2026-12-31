@@ -2,7 +2,7 @@
 //! matching `DESIGN.md` with zero blur shaders and 120Hz solid-fill geometry.
 
 use rune::tok::TextStyle;
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, Image, SurfaceFit, col, el, row, text};
 
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
@@ -13,6 +13,9 @@ pub const BG_KEYCAP_PRESSED: u32 = 0x181D1B;
 pub const KEYCAP_LIP: u32 = 0x090B0A;
 pub const BORDER_HAIRLINE: u32 = 0x2F3733;
 pub const BG_FACEPLATE: u32 = 0xE8E4DA;
+pub const BG_FACEPLATE_WELL: u32 = 0xDDD8CC;
+pub const BORDER_FACEPLATE_INNER: u32 = 0xC5BFB1;
+pub const FACEPLATE_SUBINK: u32 = 0x3B423E;
 pub const TEXT_PRIMARY: u32 = 0xF0EDE6;
 pub const TEXT_SECONDARY: u32 = 0x9CA6A0;
 pub const TEXT_MUTED: u32 = 0x636E68;
@@ -206,15 +209,178 @@ pub fn bone_faceplate(title: impl Into<String>, subtitle: impl Into<String>) -> 
         .gap(3.0)
         .radius(6.0)
         .fill(Color::srgb(BG_FACEPLATE))
-        .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
         .child(
             text(title.into())
                 .font(sans(14.0, 700.0))
-                .color(Color::srgb(BG_CANVAS)),
+                .color(Color::srgb(BG_CANVAS))
+                .wrap(),
         )
         .child(
             text(subtitle.into())
                 .font(mono(12.0, 500.0))
-                .color(Color::srgb(0x3B423E)),
+                .color(Color::srgb(FACEPLATE_SUBINK))
+                .wrap(),
         )
+}
+
+/// Compact square Warm Bone (`#E8E4DA`) faceplate with crisp `1dp` dark bezel for Swap
+/// exercise thumbnails and Equipment Manager / Add Equipment icons.
+pub fn thumbnail_faceplate(
+    key: impl Into<String>,
+    image: Option<&Image>,
+    fallback_code: impl Into<String>,
+    alt_label: impl Into<String>,
+    size: f32,
+) -> El {
+    let key_s = key.into();
+    let alt_s = alt_label.into();
+    let inner = match image.filter(|img| img.error().is_none()) {
+        Some(img) => el()
+            .key(format!("{key_s}_img"))
+            .w_full()
+            .h_full()
+            .radius(4.0)
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            .role("img")
+            .label(alt_s),
+        None => el()
+            .key(format!("{key_s}_fallback"))
+            .w_full()
+            .h_full()
+            .radius(4.0)
+            .fill(Color::srgb(BG_FACEPLATE_WELL))
+            .center()
+            .role("img")
+            .label(alt_s)
+            .child(
+                text(fallback_code.into())
+                    .font(mono(if size >= 46.0 { 12.0 } else { 11.0 }, 700.0))
+                    .color(Color::srgb(BG_CANVAS)),
+            ),
+    };
+
+    el().key(key_s)
+        .w(size)
+        .h(size)
+        .min_w(size)
+        .min_h(size)
+        .px(3.0)
+        .py(3.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_FACEPLATE))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .center()
+        .child(inner)
+}
+
+/// Single Warm Bone (`#E8E4DA`) exercise illustration plate with `1dp` dark bezel and phase tag.
+fn illustration_tile(
+    key: String,
+    phase_label: &str,
+    image: Option<&Image>,
+    fallback_code: &str,
+    alt_label: String,
+    img_height: f32,
+) -> El {
+    let media = match image.filter(|img| img.error().is_none()) {
+        Some(img) => el()
+            .key(format!("{key}_img"))
+            .w_full()
+            .h(img_height)
+            .radius(4.0)
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            .role("img")
+            .label(alt_label),
+        None => col()
+            .key(format!("{key}_fallback"))
+            .w_full()
+            .h(img_height)
+            .radius(4.0)
+            .fill(Color::srgb(BG_FACEPLATE_WELL))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_FACEPLATE_INNER))
+            .center()
+            .gap(4.0)
+            .role("img")
+            .label(alt_label)
+            .child(
+                text(fallback_code.to_string())
+                    .font(mono(18.0, 700.0))
+                    .color(Color::srgb(BG_CANVAS)),
+            )
+            .child(
+                text(phase_label.to_string())
+                    .font(mono(10.0, 600.0))
+                    .color(Color::srgb(FACEPLATE_SUBINK)),
+            ),
+    };
+
+    col()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(6.0)
+        .py(6.0)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_FACEPLATE))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .child(
+            text(phase_label.to_string())
+                .font(mono(10.0, 700.0))
+                .color(Color::srgb(FACEPLATE_SUBINK)),
+        )
+        .child(media)
+}
+
+/// Side-by-side Start → Peak (or single-position stretch) Warm Bone (`#E8E4DA`) illustration
+/// faceplates for the Exercise Info sheet.
+pub fn start_peak_faceplate(
+    key_prefix: &str,
+    exercise_name: &str,
+    start_img: Option<&Image>,
+    peak_img: Option<&Image>,
+    fallback_code: &str,
+    single_position: bool,
+) -> El {
+    if single_position {
+        return row()
+            .key(format!("{key_prefix}_frame"))
+            .w_full()
+            .child(illustration_tile(
+                format!("{key_prefix}_start"),
+                "POSITION",
+                start_img,
+                fallback_code,
+                format!("{exercise_name} position illustration"),
+                156.0,
+            ));
+    }
+
+    row()
+        .key(format!("{key_prefix}_frame"))
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(illustration_tile(
+            format!("{key_prefix}_start"),
+            "START",
+            start_img,
+            fallback_code,
+            format!("{exercise_name} start position"),
+            144.0,
+        ))
+        .child(
+            text("→")
+                .font(mono(14.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(illustration_tile(
+            format!("{key_prefix}_peak"),
+            "PEAK",
+            peak_img,
+            fallback_code,
+            format!("{exercise_name} peak position"),
+            144.0,
+        ))
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod assets;
 mod seed;
 mod theme;
 mod ui;
