@@ -4,7 +4,7 @@
 
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::ExecutionMode;
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
     InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
@@ -14,9 +14,9 @@ use crate::app::{
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
-    STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, header_keycap,
-    keycap, mono, primary_cta, sans, start_peak_faceplate, thumbnail_faceplate,
+    BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW,
+    STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate,
+    header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate, thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -48,6 +48,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
+        Overlay::WorkoutAlerts => Some(workout_alerts_sheet(s, now_ms, insets)),
         Overlay::ConfirmEndWorkout => Some(confirm_end_workout_sheet(s, now_ms, insets)),
         Overlay::Info {
             exercise_id,
@@ -129,6 +130,22 @@ fn modal_shell_with_close_label(
 
 /// Compact edge-to-edge bottom sheet with tap-outside scrim dismiss and proper safe-area insets.
 fn bottom_sheet(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
+    bottom_sheet_with_header_actions(key, title, None, insets, content)
+}
+
+fn bottom_sheet_with_header_actions(
+    key: &'static str,
+    title: impl Into<String>,
+    header_extra: Option<El>,
+    insets: SafeInsets,
+    content: El,
+) -> El {
+    let mut actions = row().gap(6.0).items_center();
+    if let Some(extra) = header_extra {
+        actions = actions.child(extra);
+    }
+    actions = actions.child(close_overlay_btn());
+
     col()
         .key(key)
         .role("dialog")
@@ -154,6 +171,7 @@ fn bottom_sheet(key: &'static str, title: impl Into<String>, insets: SafeInsets,
         )
         .child(
             col()
+                .key(format!("{key}_panel"))
                 .w_full()
                 .min_h(0.0)
                 .pt(14.0)
@@ -168,25 +186,30 @@ fn bottom_sheet(key: &'static str, title: impl Into<String>, insets: SafeInsets,
                         .w_full()
                         .justify_between()
                         .items_center()
+                        .gap(8.0)
                         .pb(8.0)
                         .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
                         .child(
                             text(title.into())
                                 .font(sans(18.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
                         )
-                        .child(close_overlay_btn()),
+                        .child(actions),
                 )
                 .child(content),
         )
 }
 
-/// Mid-screen Lookahead sheet leaving the top session bar AND bottom main CTA live underneath.
+/// Bottom-anchored Up Next Queue sheet covering the bottom thumb stack cleanly with tap-outside dismiss.
 fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     let Some(active) = &s.active else {
         return el();
     };
     let cur_blk = active.blocks.get(active.block_idx);
+    let is_cur_superset = cur_blk.is_some_and(|b| b.execution_mode == ExecutionMode::Superset);
     let cur_title = cur_blk
         .and_then(|b| {
             if b.execution_mode == ExecutionMode::Superset {
@@ -204,7 +227,7 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
 
     let mut queue = col()
         .w_full()
-        .grow(1.0)
+        .max_h(400.0)
         .min_h(0.0)
         .gap(8.0)
         .scroll(ScrollSpec::default());
@@ -289,62 +312,144 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         queue = queue.child(row_card);
     }
 
-    let complete_early_btn = keycap(
-        "complete_early_btn",
-        format!("Complete {cur_title} early ({logged_n} of {total_m} logged)"),
-        false,
-        48.0,
-    )
-    .w_full()
-    .on_press(move |st: &mut State, tx: &mut Tx| st.complete_current_block_early(now_ms, tx));
-
-    el().key("lookahead_sheet")
-        .on_escape(|st: &mut State, tx: &mut Tx| {
-            st.overlay = Overlay::None;
-            tx.haptic(rune::Haptic::Selection);
-        })
-        .pin(
-            Some(12.0 + insets.left),
-            Some(56.0 + insets.top),
-            Some(12.0 + insets.right),
-            Some(136.0 + insets.bottom),
-        )
-        .px(14.0)
-        .py(14.0)
-        .radius(10.0)
-        .fill(Color::srgb(BG_SLAB))
-        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(SAFETY_ORANGE))
+    let action_title = match (logged_n == 0, is_cur_superset) {
+        (true, true) => "Skip current superset",
+        (true, false) => "Skip current exercise",
+        (false, true) => "Complete superset early",
+        (false, false) => "Complete exercise early",
+    };
+    let action_sub = if is_cur_superset {
+        format!("{logged_n} of {total_m} rounds logged")
+    } else {
+        format!("{cur_title} · {logged_n} of {total_m} logged")
+    };
+    let complete_early_btn = el()
+        .key("complete_early_btn")
+        .role("button")
+        .label(format!("{action_title} ({action_sub})"))
+        .focusable(true)
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_KEYCAP))
+        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .center()
+        .on_press(move |st: &mut State, tx: &mut Tx| st.complete_current_block_early(now_ms, tx))
         .child(
             col()
                 .w_full()
-                .h_full()
-                .min_h(0.0)
-                .gap(10.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(2.0)
                 .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            text("UP NEXT QUEUE")
-                                .font(mono(14.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
-                        )
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .child(header_keycap("lookahead_settings_btn", "Alerts").on_press(
-                                    |st: &mut State, tx: &mut Tx| {
-                                        st.overlay = Overlay::Settings;
-                                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                                    },
-                                ))
-                                .child(close_overlay_btn()),
-                        ),
+                    text(action_title)
+                        .key("complete_early_title")
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .align(Align::Center)
+                        .wrap(),
                 )
-                .child(queue)
-                .child(complete_early_btn),
+                .child(
+                    text(action_sub)
+                        .key("complete_early_sub")
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .align(Align::Center)
+                        .wrap(),
+                ),
+        );
+
+    let alerts_btn = header_keycap("lookahead_settings_btn", "Alerts").on_press(
+        |st: &mut State, tx: &mut Tx| {
+            st.overlay = Overlay::WorkoutAlerts;
+            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+        },
+    );
+
+    bottom_sheet_with_header_actions(
+        "lookahead_sheet",
+        "Up Next Queue",
+        Some(alerts_btn),
+        insets,
+        col()
+            .w_full()
+            .min_h(0.0)
+            .gap(12.0)
+            .child(queue)
+            .child(complete_early_btn),
+    )
+}
+
+fn workout_timer_display_controls(s: &State, now_ms: i64) -> El {
+    let mut alert_row = row().w_full().gap(6.0);
+    for mode in RestAlertMode::ALL {
+        let active = s.rest_alert_mode == mode;
+        alert_row = alert_row.child(
+            keycap(
+                format!("alert_mode_{}", mode.as_setting_str()),
+                mode.label(),
+                active,
+                42.0,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.set_rest_alert_mode(mode, now_ms, tx);
+            }),
+        );
+    }
+
+    col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .child(
+            text("WORKOUT TIMER & DISPLAY")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
         )
+        .child(
+            text("Rest Alerts (ducks workout music cleanly)")
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(alert_row)
+        .child(
+            keycap(
+                "keep_screen_on_toggle",
+                if s.keep_screen_on {
+                    "Keep Screen On: ON"
+                } else {
+                    "Keep Screen On: OFF"
+                },
+                s.keep_screen_on,
+                44.0,
+            )
+            .w_full()
+            .on_press(|st: &mut State, tx: &mut Tx| st.toggle_keep_screen_on(tx)),
+        )
+        .child(
+            text("Active on Warm-up, Workout & Stretch; auto-clears on Today & Summary.")
+                .font(sans(12.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+}
+
+fn workout_alerts_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    bottom_sheet(
+        "workout_alerts_sheet",
+        "Rest Alerts & Display",
+        insets,
+        workout_timer_display_controls(s, now_ms),
+    )
 }
 
 fn format_mmss_sec(sec: f32) -> String {
@@ -1023,7 +1128,8 @@ fn rir_help_sheet(insets: SafeInsets) -> El {
         .child(
             text("2 RIR means finish the set when you feel you could still perform 2 more clean reps with solid form.")
                 .font(sans(14.0, 400.0))
-                .color(Color::srgb(TEXT_SECONDARY)),
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
         )
         .child(
             col()
@@ -1406,64 +1512,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             primary_cta("settings_sync_now_btn", "SYNC OUTBOX NOW", false)
                 .on_press(|st: &mut State, tx: &mut Tx| st.trigger_sync(tx)),
         )
-        .child({
-            let mut alert_row = row().w_full().gap(6.0);
-            for mode in RestAlertMode::ALL {
-                let active = s.rest_alert_mode == mode;
-                alert_row = alert_row.child(
-                    keycap(
-                        format!("alert_mode_{}", mode.as_setting_str()),
-                        mode.label(),
-                        active,
-                        42.0,
-                    )
-                    .grow(1.0)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.set_rest_alert_mode(mode, now_ms, tx);
-                    }),
-                );
-            }
-
-            col()
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(6.0)
-                .fill(Color::srgb(BG_RECESS))
-                .child(
-                    text("WORKOUT TIMER & DISPLAY")
-                        .font(mono(11.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
-                )
-                .child(
-                    text("Rest Alerts (ducks workout music cleanly)")
-                        .font(mono(11.0, 600.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .wrap(),
-                )
-                .child(alert_row)
-                .child(
-                    keycap(
-                        "keep_screen_on_toggle",
-                        if s.keep_screen_on {
-                            "Keep Screen On During Workout: ON"
-                        } else {
-                            "Keep Screen On During Workout: OFF"
-                        },
-                        s.keep_screen_on,
-                        44.0,
-                    )
-                    .w_full()
-                    .on_press(|st: &mut State, tx: &mut Tx| st.toggle_keep_screen_on(tx)),
-                )
-                .child(
-                    text("Active on Warm-up, Workout & Stretch; auto-clears on Today & Summary.")
-                        .font(sans(12.0, 400.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .wrap(),
-                )
-        })
+        .child(workout_timer_display_controls(s, now_ms))
         .child(
             keycap("settings_export_openset_btn", "SHARE LATEST OPENSET v1 JSON", false, 48.0)
                 .w_full()
