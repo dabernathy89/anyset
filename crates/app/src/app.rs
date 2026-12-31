@@ -94,6 +94,10 @@ pub enum Overlay {
         return_to: InfoReturn,
     },
     Swap { block_idx: usize, slot_idx: usize },
+    EditLoggedSet {
+        block_idx: usize,
+        set_id: String,
+    },
     Lookahead,
     WorkoutAlerts,
     ConfirmEndWorkout,
@@ -240,6 +244,12 @@ pub struct State {
     pub increment_input: TextEdit,
     pub pin_input: TextEdit,
     pub increment_error: Option<String>,
+    // In-workout Edit Logged Set bottom-sheet scratch fields
+    pub edit_set_weight_lb: f32,
+    pub edit_set_reps: u16,
+    pub edit_set_rir: f32,
+    pub edit_set_step_lb: f32,
+    pub edit_set_max_lb: Option<f32>,
     // Clock anchor used when initializing outside a view frame
     pub now_ms: i64,
     // Phase 3: Persistent storage label, background Cloudflare Worker sync & OpenSet share status
@@ -473,6 +483,11 @@ impl State {
             increment_input: TextEdit::default(),
             pin_input: TextEdit::default(),
             increment_error: None,
+            edit_set_weight_lb: 0.0,
+            edit_set_reps: 10,
+            edit_set_rir: 2.0,
+            edit_set_step_lb: 5.0,
+            edit_set_max_lb: None,
             now_ms,
             db_label,
             sync_config,
@@ -2143,15 +2158,34 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    fn active_slot_constraint(&self) -> Option<&EquipmentConstraint> {
-        let active = self.active.as_ref()?;
-        let blk = active.blocks.get(active.block_idx)?;
-        let slot = blk.slots.get(blk.active_slot)?;
-        let ex = self.catalog.get(&slot.exercise_id)?;
+    fn constraint_for_exercise(&self, exercise_id: &str) -> Option<&EquipmentConstraint> {
+        let ex = self.catalog.get(exercise_id)?;
         self.location_equipment
             .iter()
             .find(|le| le.available && le.equipment_id == ex.primary_equipment)
             .map(|le| &le.constraint)
+    }
+
+    fn constraint_max_and_step(constraint: &EquipmentConstraint) -> (Option<f32>, f32) {
+        let step = match constraint {
+            EquipmentConstraint::SelectorizedStack {
+                increment_lb,
+                add_on_pin_lb,
+                ..
+            } => add_on_pin_lb
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(*increment_lb)
+                .max(0.25),
+            other => other.weight_increment_lb().unwrap_or(5.0).max(0.25),
+        };
+        (constraint.max_setting_lb(), step)
+    }
+
+    fn active_slot_constraint(&self) -> Option<&EquipmentConstraint> {
+        let active = self.active.as_ref()?;
+        let blk = active.blocks.get(active.block_idx)?;
+        let slot = blk.slots.get(blk.active_slot)?;
+        self.constraint_for_exercise(&slot.exercise_id)
     }
 
     fn refresh_active_weight_constraints(&mut self) {
@@ -2360,11 +2394,14 @@ impl State {
         // Determine next transition:
         // 1. Cluster / Myo-Rep short pause (Solar Yellow, 15s, up to 3 mini-bursts)
         if blk.execution_mode == ExecutionMode::Cluster && active.short_pause_burst < 3 {
+            let entering_burst_1 = active.short_pause_burst == 0;
             active.short_pause_burst += 1;
             active.phase = WorkoutPhase::ShortPause;
             active.rest_started_at_ms = now_ms;
             active.rest_duration_sec = 15;
-            active.input_reps = 4; // typical myo-rep mini burst
+            if entering_burst_1 {
+                active.input_reps = 4; // typical myo-rep mini burst on burst 1 entry
+            }
             self.start_phase_timer(now_ms, tx);
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
             return;
@@ -2432,6 +2469,14 @@ impl State {
         self.log_current_set(now_ms, tx);
     }
 
+    pub fn set_short_pause_burst_reps(&mut self, reps: u16, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_reps = reps.clamp(1, 30);
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn adjust_rest_sec(&mut self, delta: i32, now_ms: i64, tx: &mut Tx) {
         if self.screen != Screen::Workout {
             return;
@@ -2495,6 +2540,284 @@ impl State {
                 }
             }
         }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_last_logged_reps(&mut self, delta: i16, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let (Some(set_id), Some(b_idx)) = (
+            active.last_logged_set_id.clone(),
+            active.last_logged_block_idx,
+        ) else {
+            return;
+        };
+        let Some(blk) = active.blocks.get_mut(b_idx) else {
+            return;
+        };
+        let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) else {
+            return;
+        };
+        let updated_reps = (row.reps as i16 + delta).clamp(1, 60) as u16;
+        row.reps = updated_reps;
+        let now_sec = now_ms / 1000;
+        if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
+            ws.actual_reps = Some(updated_reps);
+            let _ = self.store.upsert_workout_set(ws, now_sec);
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn undo_last_logged_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let undone_opt = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let (Some(set_id), Some(b_idx)) = (
+                active.last_logged_set_id.clone(),
+                active.last_logged_block_idx,
+            ) else {
+                return;
+            };
+            let _ = self.store.delete_workout_set(&set_id);
+            active.all_session_sets.retain(|s| s.id != set_id);
+            let Some(blk) = active.blocks.get_mut(b_idx) else {
+                return;
+            };
+            let pos = blk.logged_sets.iter().position(|r| r.set_id == set_id);
+            let undone = pos.map(|i| blk.logged_sets.remove(i));
+            for (i, r) in blk.logged_sets.iter_mut().enumerate() {
+                r.set_number = (i + 1) as u16;
+            }
+            blk.completed = false;
+            if blk.execution_mode == ExecutionMode::Superset {
+                blk.active_slot = blk.logged_sets.len() % blk.slots.len().max(1);
+            }
+            active.block_idx = b_idx;
+            active.phase = WorkoutPhase::ActiveSet;
+            active.short_pause_burst = 0;
+            active.last_logged_set_id = blk.logged_sets.last().map(|r| r.set_id.clone());
+            active.last_logged_block_idx = if blk.logged_sets.is_empty() {
+                None
+            } else {
+                Some(b_idx)
+            };
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            undone
+        };
+        if let Some(undone) = undone_opt {
+            self.refresh_active_weight_constraints();
+            if let Some(active) = &mut self.active {
+                active.input_weight_lb = undone.display_weight_lb;
+                active.input_reps = undone.reps;
+                active.input_rir = undone.rir;
+            }
+        }
+        self.cancel_phase_timer();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn open_edit_logged_set(&mut self, block_idx: usize, set_id: String, tx: &mut Tx) {
+        let Some(row) = self
+            .active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .and_then(|b| b.logged_sets.iter().find(|r| r.set_id == set_id))
+            .cloned()
+        else {
+            return;
+        };
+        let (max_lb, step_lb) = self
+            .constraint_for_exercise(&row.exercise_id)
+            .map(Self::constraint_max_and_step)
+            .unwrap_or((None, 5.0));
+        self.edit_set_weight_lb = row.display_weight_lb;
+        self.edit_set_reps = row.reps;
+        self.edit_set_rir = row.rir;
+        self.edit_set_step_lb = step_lb;
+        self.edit_set_max_lb = max_lb;
+        self.overlay = Overlay::EditLoggedSet { block_idx, set_id };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn dec_edit_set_weight(&mut self, tx: &mut Tx) {
+        let ex_id = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => self
+                .active
+                .as_ref()
+                .and_then(|a| a.blocks.get(*block_idx))
+                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                .map(|r| r.exercise_id.clone()),
+            _ => None,
+        };
+        if let Some(c) = ex_id.as_deref().and_then(|id| self.constraint_for_exercise(id)) {
+            if let Some(prev) = c.prev_setting_lb(self.edit_set_weight_lb) {
+                self.edit_set_weight_lb = prev;
+            }
+        } else {
+            self.edit_set_weight_lb =
+                round2_lb((self.edit_set_weight_lb - self.edit_set_step_lb).max(0.0));
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn inc_edit_set_weight(&mut self, tx: &mut Tx) {
+        let ex_id = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => self
+                .active
+                .as_ref()
+                .and_then(|a| a.blocks.get(*block_idx))
+                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                .map(|r| r.exercise_id.clone()),
+            _ => None,
+        };
+        let constraint = ex_id
+            .as_deref()
+            .and_then(|id| self.constraint_for_exercise(id));
+        if let Some(max_lb) = self.edit_set_max_lb {
+            if self.edit_set_weight_lb >= max_lb - 0.01 {
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                return;
+            }
+            if let Some(c) = constraint {
+                if let Some(next) = c.next_setting_lb(self.edit_set_weight_lb) {
+                    self.edit_set_weight_lb = next.min(max_lb);
+                } else {
+                    self.edit_set_weight_lb = max_lb;
+                }
+            } else {
+                self.edit_set_weight_lb =
+                    round2_lb((self.edit_set_weight_lb + self.edit_set_step_lb).min(max_lb));
+            }
+        } else if let Some(c) = constraint {
+            if let Some(next) = c.next_setting_lb(self.edit_set_weight_lb) {
+                self.edit_set_weight_lb = next;
+            } else {
+                self.edit_set_weight_lb =
+                    round2_lb(self.edit_set_weight_lb + self.edit_set_step_lb);
+            }
+        } else {
+            self.edit_set_weight_lb =
+                round2_lb(self.edit_set_weight_lb + self.edit_set_step_lb);
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_edit_set_reps(&mut self, delta: i16, tx: &mut Tx) {
+        self.edit_set_reps = (self.edit_set_reps as i16 + delta).clamp(1, 60) as u16;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_edit_set_rir(&mut self, rir: f32, tx: &mut Tx) {
+        self.edit_set_rir = rir.clamp(0.0, 10.0);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn save_edited_logged_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let (block_idx, set_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (*block_idx, set_id.clone()),
+            _ => return,
+        };
+        let new_display_w = self.edit_set_weight_lb;
+        let new_reps = self.edit_set_reps.clamp(1, 60);
+        let new_rir = self.edit_set_rir;
+        let ex_id = self
+            .active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .and_then(|b| b.logged_sets.iter().find(|r| r.set_id == set_id))
+            .map(|r| r.exercise_id.clone());
+        let Some(ex_id) = ex_id else {
+            self.overlay = Overlay::None;
+            return;
+        };
+        let total_load = self
+            .catalog
+            .get(&ex_id)
+            .and_then(|ex| {
+                self.location_equipment
+                    .iter()
+                    .find(|le| le.available && le.equipment_id == ex.primary_equipment)
+                    .map(|le| display_to_total_load(new_display_w, ex.load_display, &le.constraint))
+            })
+            .unwrap_or(new_display_w);
+
+        let now_sec = now_ms / 1000;
+        if let Some(active) = &mut self.active {
+            if let Some(blk) = active.blocks.get_mut(block_idx) {
+                if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
+                    row.display_weight_lb = new_display_w;
+                    row.total_weight_lb = total_load;
+                    row.reps = new_reps;
+                    row.rir = new_rir;
+                }
+            }
+            if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
+                ws.actual_weight_lb = Some(total_load);
+                ws.actual_reps = Some(new_reps);
+                ws.actual_rir = Some(new_rir);
+                let _ = self.store.upsert_workout_set(ws, now_sec);
+            }
+            if active.phase == WorkoutPhase::LongRest
+                && active.last_logged_set_id.as_deref() == Some(set_id.as_str())
+            {
+                active.input_rir = new_rir;
+            }
+        }
+        self.overlay = Overlay::None;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn delete_edited_logged_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let (block_idx, set_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (*block_idx, set_id.clone()),
+            _ => return,
+        };
+        let undo_instead = self.active.as_ref().is_some_and(|a| {
+            a.phase == WorkoutPhase::LongRest
+                && a.last_logged_set_id.as_deref() == Some(set_id.as_str())
+                && a.last_logged_block_idx == Some(block_idx)
+        });
+        if undo_instead {
+            self.overlay = Overlay::None;
+            self.undo_last_logged_set(now_ms, tx);
+            return;
+        }
+
+        let _ = self.store.delete_workout_set(&set_id);
+        if let Some(active) = &mut self.active {
+            active.all_session_sets.retain(|s| s.id != set_id);
+            if let Some(blk) = active.blocks.get_mut(block_idx) {
+                blk.logged_sets.retain(|r| r.set_id != set_id);
+                for (i, r) in blk.logged_sets.iter_mut().enumerate() {
+                    r.set_number = (i + 1) as u16;
+                }
+                let max_round = blk.total_rounds.max(1);
+                if blk.execution_mode == ExecutionMode::Superset {
+                    let slots_len = blk.slots.len().max(1);
+                    let completed_rounds = (blk.logged_sets.len() / slots_len) as u8;
+                    blk.current_round = (completed_rounds + 1).clamp(1, max_round);
+                    blk.active_slot = blk.logged_sets.len() % slots_len;
+                } else {
+                    let completed_rounds = blk
+                        .logged_sets
+                        .iter()
+                        .filter(|r| !r.is_myo_mini)
+                        .count() as u8;
+                    blk.current_round = (completed_rounds + 1).clamp(1, max_round);
+                }
+                if active.last_logged_set_id.as_deref() == Some(set_id.as_str()) {
+                    active.last_logged_set_id = blk.logged_sets.last().map(|r| r.set_id.clone());
+                    active.last_logged_block_idx = if blk.logged_sets.is_empty() {
+                        None
+                    } else {
+                        Some(block_idx)
+                    };
+                }
+            }
+        }
+        self.overlay = Overlay::None;
         tx.haptic(Haptic::Selection);
     }
 
@@ -3081,6 +3404,63 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("workout-rest", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.log_current_set(now + 1_000, &mut tx);
+                if let Some(active) = &mut s.active {
+                    active.started_at_ms = now - 165_000;
+                    active.rest_started_at_ms = now - 18_000;
+                }
+            }),
+            ("workout-edit-set", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.log_current_set(now + 1_000, &mut tx);
+                s.skip_rest(now + 2_000, &mut tx);
+                let first_set_id = s
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.blocks.first())
+                    .and_then(|b| b.logged_sets.first())
+                    .map(|r| r.set_id.clone());
+                if let Some(sid) = first_set_id {
+                    s.open_edit_logged_set(0, sid, &mut tx);
+                }
+            }),
+            ("workout-myorep", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    active.started_at_ms = now - 240_000;
+                    if let Some(blk) = active.blocks.first_mut() {
+                        blk.execution_mode = ExecutionMode::Cluster;
+                        blk.total_rounds = 3;
+                    }
+                    active.input_reps = 17;
+                }
+                // Log opening set (17 reps) -> enters Short Pause Burst 1
+                s.log_current_set(now + 1_000, &mut tx);
+                // Select 5 mini-reps and log Burst 1 -> enters Short Pause Burst 2
+                s.set_short_pause_burst_reps(5, &mut tx);
+                s.go_now_from_short_pause(now + 2_000, &mut tx);
+                if let Some(active) = &mut s.active {
+                    active.cta_lock_until_ms = 0;
+                    active.rest_started_at_ms = now - 3_000;
+                }
             }),
         ],
         fonts: BUNDLED_FONTS,
@@ -5141,5 +5521,215 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn long_rest_rep_correction_undo_and_ledger_edit_delete_persist_to_sqlite() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let vw = 360.0f32;
+        let vh = 800.0f32;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::new_in_memory(base_ms), view::view, (vw, vh), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected rect for key `{key}`"))
+        };
+
+        // Start Push workout without warmup -> ActiveSet Set 1
+        rt.state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        rt.frame(0.05);
+        tap(&mut rt, "start_workout_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        let orig_reps = rt.state.active.as_ref().unwrap().input_reps;
+        let orig_weight = rt.state.active.as_ref().unwrap().input_weight_lb;
+        let block_id = rt.state.active.as_ref().unwrap().blocks[0].block_id.clone();
+
+        // Log Set 1 -> enters LongRest
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 1_000) as u64));
+        rt.frame(0.15);
+        tap(&mut rt, "log_set_btn", 0.2);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert_eq!(rt.state.store.list_sets_for_block(&block_id).unwrap().len(), 1);
+
+        // Narrow 360dp bounds check for Long Rest correction row
+        for key in [
+            "rest_last_set_bar",
+            "rest_edit_last_set_btn",
+            "rest_reps_dec",
+            "rest_reps_inc",
+            "rest_undo_set_btn",
+            "rir_set_0",
+            "rir_set_3",
+            "up_next_dock",
+        ] {
+            let r = rect_of(&rt, key);
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= vw + 0.5 && r[1] + r[3] <= vh + 0.5,
+                "{key} overflowed 360x800 viewport: rect={r:?}"
+            );
+        }
+
+        // Increment last set reps during Long Rest -> persisted to SQLite
+        tap(&mut rt, "rest_reps_inc", 0.3);
+        let sets_after_inc = rt.state.store.list_sets_for_block(&block_id).unwrap();
+        assert_eq!(sets_after_inc[0].actual_reps, Some(orig_reps + 1));
+
+        // Undo last logged set -> deletes from SQLite, returns to ActiveSet with inputs restored
+        tap(&mut rt, "rest_undo_set_btn", 0.4);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 1);
+        assert!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.is_empty());
+        assert_eq!(rt.state.store.list_sets_for_block(&block_id).unwrap().len(), 0);
+        assert_eq!(rt.state.active.as_ref().unwrap().input_reps, orig_reps + 1);
+        assert!((rt.state.active.as_ref().unwrap().input_weight_lb - orig_weight).abs() < 0.01);
+
+        // Re-log Set 1 and skip rest -> ActiveSet Set 2 with tappable ledger row
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 3_000) as u64));
+        rt.frame(0.5);
+        tap(&mut rt, "log_set_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        tap(&mut rt, "skip_rest_btn", 0.7);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 2);
+
+        let set1_id = rt.state.active.as_ref().unwrap().blocks[0].logged_sets[0]
+            .set_id
+            .clone();
+        let set1_orig_total_lb = rt.state.store.list_sets_for_block(&block_id).unwrap()[0]
+            .actual_weight_lb
+            .unwrap();
+        let set1_row_key = format!("logged_set_row_{set1_id}");
+        tap(&mut rt, &set1_row_key, 0.8);
+        assert!(matches!(rt.state.overlay, Overlay::EditLoggedSet { .. }));
+
+        // Verify Edit Logged Set bottom sheet fits cleanly at 360x800
+        let panel_rect = rect_of(&rt, "edit_logged_set_sheet_panel");
+        assert!(
+            ((panel_rect[1] + panel_rect[3]) - vh).abs() <= 1.0,
+            "edit_logged_set_sheet_panel should sit flush at bottom: panel={panel_rect:?}"
+        );
+
+        // Edit weight down, reps up, RIR -> 1, save -> verify SQLite reflects changes
+        tap(&mut rt, "edit_set_weight_dec", 0.9);
+        tap(&mut rt, "edit_set_reps_inc", 1.0);
+        tap(&mut rt, "edit_set_rir_1", 1.1);
+        tap(&mut rt, "edit_set_save_btn", 1.2);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        let edited = rt.state.store.list_sets_for_block(&block_id).unwrap();
+        assert_eq!(edited.len(), 1);
+        assert!(
+            edited[0].actual_weight_lb.unwrap() < set1_orig_total_lb,
+            "expected edited weight < {set1_orig_total_lb}, got {:?}",
+            edited[0].actual_weight_lb
+        );
+        assert_eq!(edited[0].actual_reps, Some(orig_reps + 2));
+        assert_eq!(edited[0].actual_rir, Some(1.0));
+
+        // Re-open edit sheet -> delete set -> removed from SQLite & round resets to 1
+        tap(&mut rt, &set1_row_key, 1.3);
+        assert!(matches!(rt.state.overlay, Overlay::EditLoggedSet { .. }));
+        tap(&mut rt, "edit_set_delete_btn", 1.4);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.store.list_sets_for_block(&block_id).unwrap().len(), 0);
+        assert!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.is_empty());
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 1);
+    }
+
+    #[test]
+    fn short_pause_burst_rep_picker_logs_custom_myo_mini_reps() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let vw = 360.0f32;
+        let vh = 800.0f32;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::new_in_memory(base_ms), view::view, (vw, vh), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected rect for key `{key}`"))
+        };
+
+        rt.state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        rt.frame(0.05);
+        tap(&mut rt, "start_workout_btn", 0.1);
+
+        let block_id = {
+            let active = rt.state.active.as_mut().unwrap();
+            active.blocks[0].execution_mode = ExecutionMode::Cluster;
+            active.blocks[0].total_rounds = 3;
+            active.input_reps = 17;
+            active.blocks[0].block_id.clone()
+        };
+
+        // Log opening set -> enters Short Pause Burst 1 defaulting to 4 mini-reps
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 1_000) as u64));
+        rt.frame(0.15);
+        tap(&mut rt, "log_set_btn", 0.2);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
+        assert_eq!(rt.state.active.as_ref().unwrap().short_pause_burst, 1);
+        assert_eq!(rt.state.active.as_ref().unwrap().input_reps, 4);
+
+        // Verify all Short Pause burst picker & dock controls fit cleanly at 360x800
+        for key in [
+            "short_pause_ledger",
+            "end_short_pause_btn",
+            "hands_free_myo_toggle",
+            "burst_reps_3",
+            "burst_reps_4",
+            "burst_reps_5",
+            "burst_reps_6",
+            "burst_reps_7",
+            "go_now_btn",
+            "up_next_dock",
+        ] {
+            let r = rect_of(&rt, key);
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= vw + 0.5 && r[1] + r[3] <= vh + 0.5,
+                "{key} overflowed 360x800 viewport: rect={r:?}"
+            );
+        }
+
+        // Select 6 mini-reps and log Burst 1
+        tap(&mut rt, "burst_reps_6", 0.3);
+        assert_eq!(rt.state.active.as_ref().unwrap().input_reps, 6);
+
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 3_000) as u64));
+        rt.frame(0.4);
+        tap(&mut rt, "go_now_btn", 0.5);
+
+        // SQLite should contain opening working set (17) + MyoMini burst 1 (6)
+        let db_sets = rt.state.store.list_sets_for_block(&block_id).unwrap();
+        assert_eq!(db_sets.len(), 2);
+        assert_eq!(db_sets[0].set_kind, SetKind::Working);
+        assert_eq!(db_sets[0].actual_reps, Some(17));
+        assert_eq!(db_sets[1].set_kind, SetKind::MyoMini);
+        assert_eq!(db_sets[1].actual_reps, Some(6));
+
+        // Burst 2 preserves user's chosen burst rep count (6) instead of resetting to 4
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
+        assert_eq!(rt.state.active.as_ref().unwrap().short_pause_burst, 2);
+        assert_eq!(rt.state.active.as_ref().unwrap().input_reps, 6);
     }
 }

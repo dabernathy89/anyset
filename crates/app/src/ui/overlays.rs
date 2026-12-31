@@ -76,6 +76,9 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             block_idx,
             slot_idx,
         } => Some(swap_sheet(s, *block_idx, *slot_idx, scale, insets)),
+        Overlay::EditLoggedSet { block_idx, set_id } => {
+            Some(edit_logged_set_sheet(s, *block_idx, set_id, now_ms, insets))
+        }
     }
 }
 
@@ -1032,6 +1035,175 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
     }
 
     modal_shell("swap_sheet", "Swap Exercise", insets, list)
+}
+
+fn edit_logged_set_sheet(
+    s: &State,
+    block_idx: usize,
+    set_id: &str,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let Some(row_item) = s
+        .active
+        .as_ref()
+        .and_then(|a| a.blocks.get(block_idx))
+        .and_then(|b| b.logged_sets.iter().find(|r| r.set_id == set_id))
+    else {
+        return bottom_sheet(
+            "edit_logged_set_sheet",
+            "Edit Logged Set",
+            insets,
+            text("Logged set not found.")
+                .font(sans(14.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    };
+
+    let spec = s.catalog.get(&row_item.exercise_id);
+    let unit_short = short_unit_label(spec);
+    let title = format!("Edit Set {} · {}", row_item.set_number, row_item.exercise_name);
+    let at_max = s
+        .edit_set_max_lb
+        .is_some_and(|m| s.edit_set_weight_lb >= m - 0.01);
+
+    let weight_row = row()
+        .w_full()
+        .h(56.0)
+        .gap(8.0)
+        .child(
+            keycap("edit_set_weight_dec", "−", false, 56.0)
+                .w(68.0)
+                .label("Decrease weight")
+                .on_press(|st: &mut State, tx: &mut Tx| st.dec_edit_set_weight(tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(56.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(format!("{} {unit_short}", format_lb(s.edit_set_weight_lb)))
+                        .font(mono(18.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("edit_set_weight_inc", if at_max { "MAX" } else { "+" }, false, 56.0)
+                .w(68.0)
+                .label("Increase weight")
+                .on_press(|st: &mut State, tx: &mut Tx| st.inc_edit_set_weight(tx)),
+        );
+
+    let reps_row = row()
+        .w_full()
+        .h(56.0)
+        .gap(8.0)
+        .child(
+            keycap("edit_set_reps_dec", "−", false, 56.0)
+                .w(68.0)
+                .label("Decrease reps")
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_edit_set_reps(-1, tx)),
+        )
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(56.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(format!("{} reps", s.edit_set_reps))
+                        .font(mono(18.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap("edit_set_reps_inc", "+", false, 56.0)
+                .w(68.0)
+                .label("Increase reps")
+                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_edit_set_reps(1, tx)),
+        );
+
+    let mut rir_row = row().w_full().gap(6.0);
+    for (idx, (rir_val, label)) in [
+        (0.0f32, "0"),
+        (1.0, "1"),
+        (2.0, "2"),
+        (3.0, "3"),
+        (4.0, "4+"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = if idx == 4 {
+            s.edit_set_rir >= 3.9
+        } else {
+            (s.edit_set_rir - rir_val).abs() < 0.1
+        };
+        rir_row = rir_row.child(
+            keycap(format!("edit_set_rir_{idx}"), label, selected, 48.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(4.0)
+                .label(format!("{label} RIR"))
+                .on_press(move |st: &mut State, tx: &mut Tx| st.set_edit_set_rir(rir_val, tx)),
+        );
+    }
+
+    let delete_btn = el()
+        .key("edit_set_delete_btn")
+        .role("button")
+        .label("Delete set")
+        .focusable(true)
+        .w_full()
+        .h(52.0)
+        .px(12.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+        .center()
+        .on_press(move |st: &mut State, tx: &mut Tx| st.delete_edited_logged_set(now_ms, tx))
+        .child(
+            text("DELETE SET")
+                .font(mono(14.0, 700.0))
+                .color(Color::srgb(STATE_FATIGUED)),
+        );
+
+    let save_btn = primary_cta("edit_set_save_btn", "SAVE CHANGES", false)
+        .h(64.0)
+        .on_press(move |st: &mut State, tx: &mut Tx| st.save_edited_logged_set(now_ms, tx));
+
+    let body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("WEIGHT")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(weight_row)
+        .child(
+            text("REPS")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(reps_row)
+        .child(
+            text("RIR (REPS IN RESERVE)")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(rir_row)
+        .child(delete_btn)
+        .child(save_btn);
+
+    bottom_sheet("edit_logged_set_sheet", title, insets, body)
 }
 
 fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
