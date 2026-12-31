@@ -300,7 +300,17 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                 .font(mono(14.0, 700.0))
                                 .color(Color::srgb(TEXT_PRIMARY)),
                         )
-                        .child(close_overlay_btn()),
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(header_keycap("lookahead_settings_btn", "Alerts").on_press(
+                                    |st: &mut State, tx: &mut Tx| {
+                                        st.overlay = Overlay::Settings;
+                                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                                    },
+                                ))
+                                .child(close_overlay_btn()),
+                        ),
                 )
                 .child(queue)
                 .child(complete_early_btn),

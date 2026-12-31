@@ -2,13 +2,14 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
 use std::ptr::{self, NonNull};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::jni_abi::{
     JNI_EDETACHED, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JNINativeMethod, JavaVM,
-    JavaVMAttachArgs, jclass, jint, jmethodID, jobject, jsize, jstring, jvalue,
+    JavaVMAttachArgs, jclass, jint, jlong, jmethodID, jobject, jsize, jstring, jvalue,
 };
 use crate::{PlatformBridge, PlatformTimerAction, RestAlertMode, TimerKind, TimerNotificationSpec};
 
@@ -19,6 +20,7 @@ struct AndroidBridgeHandle {
     vm: *mut JavaVM,
     app_context: jobject,
     bridge_class: jclass,
+    request_notification_permission: jmethodID,
     start_timer: jmethodID,
     update_timer: jmethodID,
     cancel_timer: jmethodID,
@@ -34,7 +36,27 @@ unsafe impl Sync for AndroidBridgeHandle {}
 
 static BRIDGE: OnceLock<AndroidBridgeHandle> = OnceLock::new();
 static PENDING_ACTIONS: Mutex<Vec<PlatformTimerAction>> = Mutex::new(Vec::new());
-static WAKER: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static WAKER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+struct ThreadDetachGuard {
+    vm: *mut JavaVM,
+}
+
+impl Drop for ThreadDetachGuard {
+    fn drop(&mut self) {
+        if !self.vm.is_null() {
+            unsafe {
+                if let Some(detach) = (**self.vm).DetachCurrentThread {
+                    let _ = detach(self.vm);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static ATTACHED_GUARD: RefCell<Option<ThreadDetachGuard>> = const { RefCell::new(None) };
+}
 
 struct LocalRef {
     env: *mut JNIEnv,
@@ -63,6 +85,40 @@ impl Drop for LocalRef {
     }
 }
 
+/// Owned global JNI ref that releases itself automatically unless `into_raw()` is called.
+struct GlobalRefGuard {
+    env: *mut JNIEnv,
+    obj: jobject,
+}
+
+impl GlobalRefGuard {
+    unsafe fn adopt(env: *mut JNIEnv, obj: jobject) -> Self {
+        Self { env, obj }
+    }
+
+    fn obj(&self) -> jobject {
+        self.obj
+    }
+
+    fn into_raw(mut self) -> jobject {
+        let raw = self.obj;
+        self.obj = ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for GlobalRefGuard {
+    fn drop(&mut self) {
+        if !self.env.is_null() && !self.obj.is_null() {
+            unsafe {
+                if let Some(del) = (**self.env).DeleteGlobalRef {
+                    del(self.env, self.obj);
+                }
+            }
+        }
+    }
+}
+
 unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
     unsafe {
         if let Some(check) = (**env).ExceptionCheck
@@ -77,6 +133,9 @@ unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
     }
 }
 
+/// Obtains a `JNIEnv*` for the current thread. If this native thread was not already attached
+/// to ART, attaches it as a daemon and installs a thread-local `Drop` guard that calls
+/// `DetachCurrentThread` on thread exit so ART never aborts on un-detached thread exit.
 unsafe fn with_env<R>(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv) -> R) -> Option<R> {
     if vm.is_null() {
         return None;
@@ -98,6 +157,12 @@ unsafe fn with_env<R>(vm: *mut JavaVM, f: impl FnOnce(*mut JNIEnv) -> R) -> Opti
             if attach(vm, &mut raw_env, (&mut args as *mut JavaVMAttachArgs).cast()) == JNI_OK
                 && !raw_env.is_null()
             {
+                let _ = ATTACHED_GUARD.try_with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    if guard.is_none() {
+                        *guard = Some(ThreadDetachGuard { vm });
+                    }
+                });
                 return Some(f(raw_env.cast::<JNIEnv>()));
             }
         }
@@ -138,7 +203,7 @@ unsafe fn load_app_class(
     env: *mut JNIEnv,
     app_context: jobject,
     fqcn_dot: &str,
-) -> Option<jclass> {
+) -> Option<GlobalRefGuard> {
     unsafe {
         let get_obj_class = (**env).GetObjectClass?;
         let get_method = (**env).GetMethodID?;
@@ -185,7 +250,7 @@ unsafe fn load_app_class(
         if clear_exception(env) || global.is_null() {
             return None;
         }
-        Some(global)
+        Some(GlobalRefGuard::adopt(env, global))
     }
 }
 
@@ -193,20 +258,26 @@ unsafe extern "system" fn native_on_timer_action(
     _env: *mut JNIEnv,
     _cls: jclass,
     action_code: jint,
+    timer_id: jlong,
 ) {
     let _ = std::panic::catch_unwind(|| {
+        let tid = timer_id.max(0) as u64;
         let action = match action_code {
-            ACTION_CODE_ADD_15S => PlatformTimerAction::AdjustRestSec(15),
-            ACTION_CODE_SKIP => PlatformTimerAction::SkipRest,
+            ACTION_CODE_ADD_15S => PlatformTimerAction::AdjustRestSec {
+                timer_id: tid,
+                delta_sec: 15,
+            },
+            ACTION_CODE_SKIP => PlatformTimerAction::SkipRest { timer_id: tid },
             _ => return,
         };
         if let Ok(mut queue) = PENDING_ACTIONS.lock() {
             queue.push(action);
         }
-        if let Ok(guard) = WAKER.lock() {
-            if let Some(waker) = guard.as_ref() {
-                waker();
-            }
+        // Clone the Arc and drop the mutex BEFORE invoking the waker so a panic
+        // inside the waker callback can never poison `WAKER`.
+        let waker = WAKER.lock().ok().and_then(|guard| guard.clone());
+        if let Some(w) = waker {
+            w();
         }
     });
 }
@@ -223,8 +294,16 @@ pub fn init(java_vm: Option<NonNull<c_void>>, app_context: Option<NonNull<c_void
 
     unsafe {
         let handle = with_env(vm, |env| {
-            let bridge_class = load_app_class(env, app_ctx, "app.anyset.android.AnysetTimerBridge")?;
+            let bridge_cls_guard =
+                load_app_class(env, app_ctx, "app.anyset.android.AnysetTimerBridge")?;
+            let bridge_class = bridge_cls_guard.obj();
 
+            let request_notification_permission = static_method_id(
+                env,
+                bridge_class,
+                c"requestNotificationPermission",
+                c"()V",
+            )?;
             let start_timer = static_method_id(
                 env,
                 bridge_class,
@@ -262,20 +341,24 @@ pub fn init(java_vm: Option<NonNull<c_void>>, app_context: Option<NonNull<c_void
                 c"()V",
             )?;
 
-            if let Some(register) = (**env).RegisterNatives {
-                let method = JNINativeMethod {
-                    name: c"nativeOnTimerAction".as_ptr().cast_mut(),
-                    signature: c"(I)V".as_ptr().cast_mut(),
-                    fnPtr: native_on_timer_action as *const () as *mut c_void,
-                };
-                let _ = register(env, bridge_class, &method, 1);
-                let _ = clear_exception(env);
+            // Fail init cleanly if `RegisterNatives` fails so Kotlin does not believe
+            // native callbacks are ready when `nativeOnTimerAction` is unbound.
+            let register = (**env).RegisterNatives?;
+            let method = JNINativeMethod {
+                name: c"nativeOnTimerAction".as_ptr().cast_mut(),
+                signature: c"(IJ)V".as_ptr().cast_mut(),
+                fnPtr: native_on_timer_action as *const () as *mut c_void,
+            };
+            let reg_status = register(env, bridge_class, &method, 1);
+            if clear_exception(env) || reg_status != JNI_OK {
+                return None;
             }
 
             Some(AndroidBridgeHandle {
                 vm,
                 app_context: app_ctx,
-                bridge_class,
+                bridge_class: bridge_cls_guard.into_raw(),
+                request_notification_permission,
                 start_timer,
                 update_timer,
                 cancel_timer,
@@ -344,6 +427,21 @@ impl AndroidPlatformBridge {
 }
 
 impl PlatformBridge for AndroidPlatformBridge {
+    fn request_notification_permission(&self) {
+        let Some(h) = BRIDGE.get() else {
+            return;
+        };
+        unsafe {
+            let _ = with_env(h.vm, |env| {
+                let Some(call) = (**env).CallStaticVoidMethodA else {
+                    return;
+                };
+                call(env, h.bridge_class, h.request_notification_permission, ptr::null());
+                let _ = clear_exception(env);
+            });
+        }
+    }
+
     fn start_timer(&self, spec: &TimerNotificationSpec) {
         self.invoke_timer_method(false, spec);
     }
@@ -416,7 +514,7 @@ impl PlatformBridge for AndroidPlatformBridge {
 
     fn register_waker(&self, waker: Box<dyn Fn() + Send + Sync>) {
         if let Ok(mut guard) = WAKER.lock() {
-            *guard = Some(waker);
+            *guard = Some(Arc::from(waker));
         }
     }
 }

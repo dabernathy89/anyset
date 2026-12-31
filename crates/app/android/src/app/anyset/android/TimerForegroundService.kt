@@ -22,24 +22,28 @@ import android.util.Log
  * across screen lock and app switching by anchoring deadlines to [SystemClock.elapsedRealtime].
  *
  * Displays an ongoing notification with `chronometerCountDown = true`, exercise/next-set summary,
- * and quick `+15s` / `Skip` actions.
+ * and `timer_id`-scoped `+15s` / `Skip` quick actions.
  */
 class TimerForegroundService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
 
+    private var hasActiveTimer: Boolean = false
     private var activeTimerId: Long = 0L
     private var activeKind: Int = TimerAlertPlayer.TIMER_KIND_LONG_REST
     private var activeAlertMode: Int = TimerAlertPlayer.ALERT_MODE_SOUND_AND_VIBE
     private var activeTitle: String = "LONG REST"
     private var activeSubtitle: String = "Next set"
     private var endElapsedRealtimeMs: Long = 0L
+    private var completedWallMs: Long = 0L
     private var alertFired: Boolean = false
     private var isForeground: Boolean = false
+    private var latestStartId: Int = -1
 
     private val checkDeadlineRunnable = object : Runnable {
         override fun run() {
+            if (!hasActiveTimer) return
             val remainingMs = endElapsedRealtimeMs - SystemClock.elapsedRealtime()
             if (remainingMs <= 0L) {
                 onCountdownCompleted()
@@ -50,6 +54,10 @@ class TimerForegroundService : Service() {
         }
     }
 
+    private val overrunAutoStopRunnable = Runnable {
+        stopTimerAndSelf(latestStartId.takeIf { it > 0 })
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -58,8 +66,12 @@ class TimerForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (intent?.action) {
             ACTION_START, ACTION_UPDATE -> {
+                val shouldCancelAfterPromote =
+                    AnysetTimerBridge.onServiceStartCommand(wasForegroundStart = true)
+
                 val timerId = intent.getLongExtra(EXTRA_TIMER_ID, activeTimerId)
                 val kind = intent.getIntExtra(EXTRA_KIND, TimerAlertPlayer.TIMER_KIND_LONG_REST)
                 val remainingMs = intent.getLongExtra(EXTRA_REMAINING_MS, 0L).coerceAtLeast(0L)
@@ -70,6 +82,10 @@ class TimerForegroundService : Service() {
                     TimerAlertPlayer.ALERT_MODE_SOUND_AND_VIBE,
                 )
 
+                val keepOverrunAnchor =
+                    (intent.action == ACTION_UPDATE && remainingMs == 0L && hasActiveTimer && alertFired && completedWallMs > 0L)
+
+                hasActiveTimer = true
                 activeTimerId = timerId
                 activeKind = kind
                 activeAlertMode = alertMode
@@ -77,85 +93,169 @@ class TimerForegroundService : Service() {
                 activeSubtitle = subtitle
                 endElapsedRealtimeMs = SystemClock.elapsedRealtime() + remainingMs
                 alertFired = remainingMs == 0L
+                completedWallMs = when {
+                    keepOverrunAnchor -> completedWallMs
+                    remainingMs == 0L -> System.currentTimeMillis()
+                    else -> 0L
+                }
 
+                // Always satisfy Android's `startForeground()` contract first so a racing
+                // cancel never triggers `ForegroundServiceDidNotStartInTimeException`.
                 val notification = buildNotification(remainingMs = remainingMs, completed = remainingMs == 0L)
                 promoteOrUpdateNotification(notification)
 
+                if (shouldCancelAfterPromote) {
+                    stopTimerAndSelf(startId)
+                    return START_NOT_STICKY
+                }
+
                 handler.removeCallbacks(checkDeadlineRunnable)
+                handler.removeCallbacks(overrunAutoStopRunnable)
                 if (remainingMs > 0L) {
-                    acquireBoundedWakeLock(remainingMs)
+                    acquireBoundedWakeLock(remainingMs + 4_000L)
                     handler.postDelayed(checkDeadlineRunnable, remainingMs.coerceAtMost(5_000L))
                 } else {
                     releaseWakeLock()
+                    scheduleOverrunAutoStop()
                 }
             }
 
             ACTION_ADD_15S -> {
+                val intentTimerId = intent.getLongExtra(EXTRA_TIMER_ID, 0L)
+                if (!hasActiveTimer) {
+                    // Late +15s after cancellation: do not spawn a phantom timer.
+                    stopTimerAndSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (intentTimerId != 0L && intentTimerId != activeTimerId) {
+                    // Stale action from an older notification instance.
+                    return START_NOT_STICKY
+                }
+
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val base = if (endElapsedRealtimeMs > nowElapsed) endElapsedRealtimeMs else nowElapsed
                 endElapsedRealtimeMs = base + 15_000L
                 val remainingMs = (endElapsedRealtimeMs - nowElapsed).coerceAtLeast(0L)
                 alertFired = false
-                activeTimerId += 1L
+                completedWallMs = 0L
 
+                AnysetTimerBridge.onServiceTimerExtended(activeTimerId, endElapsedRealtimeMs)
                 val notification = buildNotification(remainingMs = remainingMs, completed = false)
                 promoteOrUpdateNotification(notification)
 
                 handler.removeCallbacks(checkDeadlineRunnable)
-                acquireBoundedWakeLock(remainingMs)
+                handler.removeCallbacks(overrunAutoStopRunnable)
+                acquireBoundedWakeLock(remainingMs + 4_000L)
                 handler.postDelayed(checkDeadlineRunnable, remainingMs.coerceAtMost(5_000L))
 
-                AnysetTimerBridge.dispatchActionToRust(AnysetTimerBridge.ACTION_CODE_ADD_15S)
+                AnysetTimerBridge.dispatchActionToRust(
+                    AnysetTimerBridge.ACTION_CODE_ADD_15S,
+                    activeTimerId,
+                )
             }
 
             ACTION_SKIP -> {
-                AnysetTimerBridge.dispatchActionToRust(AnysetTimerBridge.ACTION_CODE_SKIP)
-                stopTimerAndSelf()
+                val intentTimerId = intent.getLongExtra(EXTRA_TIMER_ID, 0L)
+                if (!hasActiveTimer) {
+                    stopTimerAndSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (intentTimerId != 0L && intentTimerId != activeTimerId) {
+                    // Stale Skip tap (e.g. double-tapping Skip during Short Pause) must not
+                    // skip the next timer.
+                    return START_NOT_STICKY
+                }
+                val skippedTimerId = activeTimerId
+                AnysetTimerBridge.dispatchActionToRust(
+                    AnysetTimerBridge.ACTION_CODE_SKIP,
+                    skippedTimerId,
+                )
+                stopTimerAndSelf(startId)
             }
 
             ACTION_CANCEL -> {
-                stopTimerAndSelf()
+                AnysetTimerBridge.onServiceStartCommand(wasForegroundStart = false)
+                stopTimerAndSelf(startId)
             }
 
             else -> {
-                stopTimerAndSelf()
+                stopTimerAndSelf(startId)
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        stopTimerAndSelf()
+        stopTimerAndSelf(null)
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(checkDeadlineRunnable)
+        handler.removeCallbacks(overrunAutoStopRunnable)
         releaseWakeLock()
+        hasActiveTimer = false
         isForeground = false
+        AnysetTimerBridge.onServiceStopped()
         super.onDestroy()
     }
 
     private fun onCountdownCompleted() {
-        if (!alertFired) {
-            alertFired = true
-            TimerAlertPlayer.playOnce(this, activeTimerId, activeKind, activeAlertMode)
+        if (!hasActiveTimer) return
+        val shouldPlay = !alertFired
+        alertFired = true
+        if (completedWallMs == 0L) {
+            completedWallMs = System.currentTimeMillis()
         }
-        releaseWakeLock()
         val notification = buildNotification(remainingMs = 0L, completed = true)
         promoteOrUpdateNotification(notification)
+        scheduleOverrunAutoStop()
+
+        if (shouldPlay) {
+            // Keep the bounded PARTIAL_WAKE_LOCK alive until audio playback completes.
+            acquireBoundedWakeLock(4_000L)
+            TimerAlertPlayer.playOnce(this, activeTimerId, activeKind, activeAlertMode) {
+                handler.post {
+                    if (!hasActiveTimer || alertFired) {
+                        releaseWakeLock()
+                    }
+                }
+            }
+        } else {
+            releaseWakeLock()
+        }
     }
 
-    private fun stopTimerAndSelf() {
-        handler.removeCallbacks(checkDeadlineRunnable)
-        releaseWakeLock()
-        if (isForeground) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            isForeground = false
+    private fun scheduleOverrunAutoStop() {
+        handler.removeCallbacks(overrunAutoStopRunnable)
+        val graceMs = if (activeKind == TimerAlertPlayer.TIMER_KIND_SHORT_PAUSE) {
+            SHORT_PAUSE_OVERRUN_GRACE_MS
+        } else {
+            LONG_REST_OVERRUN_GRACE_MS
         }
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        nm?.cancel(NOTIFICATION_ID)
-        stopSelf()
+        handler.postDelayed(overrunAutoStopRunnable, graceMs)
+    }
+
+    private fun stopTimerAndSelf(startId: Int?) {
+        handler.removeCallbacks(checkDeadlineRunnable)
+        handler.removeCallbacks(overrunAutoStopRunnable)
+        hasActiveTimer = false
+        releaseWakeLock()
+
+        val pendingNewStart = AnysetTimerBridge.hasPendingForegroundStart()
+        if (!pendingNewStart) {
+            if (isForeground) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                isForeground = false
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(NOTIFICATION_ID)
+        }
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun promoteOrUpdateNotification(notification: Notification) {
@@ -214,6 +314,7 @@ class TimerForegroundService : Service() {
 
         val add15Intent = Intent(this, TimerForegroundService::class.java).apply {
             action = ACTION_ADD_15S
+            putExtra(EXTRA_TIMER_ID, activeTimerId)
         }
         val add15PendingIntent = PendingIntent.getService(
             this,
@@ -224,6 +325,7 @@ class TimerForegroundService : Service() {
 
         val skipIntent = Intent(this, TimerForegroundService::class.java).apply {
             action = ACTION_SKIP
+            putExtra(EXTRA_TIMER_ID, activeTimerId)
         }
         val skipPendingIntent = PendingIntent.getService(
             this,
@@ -242,9 +344,20 @@ class TimerForegroundService : Service() {
             activeTitle
         }
 
-        // Anchor notification chronometer strictly to remainingMs derived from elapsedRealtime().
+        // Anchor notification chronometer strictly to remainingMs derived from elapsedRealtime(),
+        // preserving the overrun start timestamp across completed-state updates.
         val nowWallMs = System.currentTimeMillis()
-        val chronometerAnchorMs = if (completed) nowWallMs else nowWallMs + remainingMs
+        val chronometerAnchorMs = if (completed) {
+            if (completedWallMs > 0L) completedWallMs else nowWallMs
+        } else {
+            nowWallMs + remainingMs
+        }
+
+        val category = if (Build.VERSION.SDK_INT >= 31) {
+            Notification.CATEGORY_STOPWATCH
+        } else {
+            Notification.CATEGORY_ALARM
+        }
 
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_anyset_timer)
@@ -252,7 +365,7 @@ class TimerForegroundService : Service() {
             .setContentText(activeSubtitle)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setCategory(Notification.CATEGORY_ALARM)
+            .setCategory(category)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(contentPendingIntent)
             .setShowWhen(true)
@@ -273,14 +386,14 @@ class TimerForegroundService : Service() {
         return builder.build()
     }
 
-    private fun acquireBoundedWakeLock(remainingMs: Long) {
+    private fun acquireBoundedWakeLock(durationMs: Long) {
         releaseWakeLock()
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
                 setReferenceCounted(false)
             }
-            val timeoutMs = (remainingMs + 5_000L).coerceIn(5_000L, MAX_WAKE_LOCK_MS)
+            val timeoutMs = durationMs.coerceIn(3_000L, MAX_WAKE_LOCK_MS)
             wl.acquire(timeoutMs)
             wakeLock = wl
         } catch (t: Throwable) {
@@ -312,6 +425,8 @@ class TimerForegroundService : Service() {
         private const val NOTIFICATION_ID = 4102
         private const val WAKE_LOCK_TAG = "anyset:RestTimerWakeLock"
         private const val MAX_WAKE_LOCK_MS = 30L * 60L * 1000L
+        private const val LONG_REST_OVERRUN_GRACE_MS = 10L * 60L * 1000L
+        private const val SHORT_PAUSE_OVERRUN_GRACE_MS = 3L * 60L * 1000L
 
         private const val REQ_OPEN_APP = 100
         private const val REQ_ADD_15S = 101

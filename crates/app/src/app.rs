@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyset_android_bridge::{
     PlatformBridge, PlatformTimerAction, RestAlertMode, TimerKind, TimerNotificationSpec,
-    default_platform_bridge,
+    default_platform_bridge, next_process_timer_id,
 };
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
@@ -227,7 +227,6 @@ pub struct State {
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
     last_keep_screen_on_applied: Option<bool>,
-    next_timer_id: u64,
 }
 
 fn system_now_ms() -> i64 {
@@ -435,7 +434,6 @@ impl State {
             rest_alert_mode,
             keep_screen_on,
             last_keep_screen_on_applied: None,
-            next_timer_id: 0,
         };
         state.sync_keep_screen_on();
         state
@@ -544,14 +542,15 @@ impl State {
         })
     }
 
-    fn start_phase_timer(&mut self, now_ms: i64) {
-        self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+    fn start_phase_timer(&mut self, now_ms: i64, tx: &mut Tx) {
+        let timer_id = next_process_timer_id();
         if let Some(active) = &mut self.active {
-            active.timer_id = self.next_timer_id;
+            active.timer_id = timer_id;
             active.rest_alert_fired = false;
         }
         if let Some(spec) = self.build_timer_spec(now_ms) {
             self.platform.start_timer(&spec);
+            tx.wake_after(Duration::from_millis(spec.remaining_ms));
         }
     }
 
@@ -562,34 +561,50 @@ impl State {
     }
 
     fn cancel_phase_timer(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.timer_id = 0;
+            active.rest_alert_fired = true;
+        }
         self.platform.cancel_timer();
     }
 
-    /// Processes notification quick actions (`+15s`, `Skip`) and fires distinct audio/haptic
-    /// completion alerts when an active Long Rest or Short Pause countdown reaches 0.
+    /// Processes notification quick actions (`+15s`, `Skip`) scoped to the active `timer_id`,
+    /// and fires distinct audio/haptic completion alerts when an active Long Rest or Short Pause
+    /// countdown reaches 0.
     pub fn poll_timers(&mut self, now_ms: i64, tx: &mut Tx) -> bool {
         let mut changed = false;
         let actions = self.platform.drain_actions();
         for action in actions {
-            match action {
-                PlatformTimerAction::AdjustRestSec(delta) => {
-                    self.adjust_rest_sec(delta, now_ms, tx);
+            if self.screen != Screen::Workout {
+                continue;
+            }
+            let current = self.active.as_ref().map(|a| (a.phase, a.timer_id));
+            match (action, current) {
+                (
+                    PlatformTimerAction::AdjustRestSec {
+                        timer_id,
+                        delta_sec,
+                    },
+                    Some((WorkoutPhase::LongRest | WorkoutPhase::ShortPause, cur_id)),
+                ) if cur_id > 0 && timer_id == cur_id => {
+                    self.adjust_rest_sec(delta_sec, now_ms, tx);
                     changed = true;
                 }
-                PlatformTimerAction::SkipRest => {
-                    let phase = self.active.as_ref().map(|a| a.phase);
-                    match phase {
-                        Some(WorkoutPhase::LongRest) => {
-                            self.skip_rest(now_ms, tx);
-                            changed = true;
-                        }
-                        Some(WorkoutPhase::ShortPause) => {
-                            self.end_short_pause_set_here(now_ms, tx);
-                            changed = true;
-                        }
-                        _ => {}
-                    }
+                (
+                    PlatformTimerAction::SkipRest { timer_id },
+                    Some((WorkoutPhase::LongRest, cur_id)),
+                ) if cur_id > 0 && timer_id == cur_id => {
+                    self.skip_rest(now_ms, tx);
+                    changed = true;
                 }
+                (
+                    PlatformTimerAction::SkipRest { timer_id },
+                    Some((WorkoutPhase::ShortPause, cur_id)),
+                ) if cur_id > 0 && timer_id == cur_id => {
+                    self.end_short_pause_set_here(now_ms, tx);
+                    changed = true;
+                }
+                _ => {}
             }
         }
 
@@ -1429,6 +1444,7 @@ impl State {
         self.overlay = Overlay::None;
         self.screen = if has_warmup { Screen::Warmup } else { Screen::Workout };
         self.cancel_phase_timer();
+        self.platform.request_notification_permission();
         self.sync_keep_screen_on();
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
@@ -1729,6 +1745,7 @@ impl State {
         self.overlay = Overlay::None;
         self.screen = Screen::Workout;
         self.cancel_phase_timer();
+        self.platform.request_notification_permission();
         self.sync_keep_screen_on();
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
@@ -1926,7 +1943,7 @@ impl State {
             active.rest_started_at_ms = now_ms;
             active.rest_duration_sec = 15;
             active.input_reps = 4; // typical myo-rep mini burst
-            self.start_phase_timer(now_ms);
+            self.start_phase_timer(now_ms, tx);
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
             return;
         }
@@ -1952,7 +1969,7 @@ impl State {
             active.phase = WorkoutPhase::LongRest;
             active.rest_started_at_ms = now_ms;
             active.rest_duration_sec = blk.rest_between_sets_sec as i32;
-            self.start_phase_timer(now_ms);
+            self.start_phase_timer(now_ms, tx);
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
         } else {
             blk.completed = true;
@@ -1982,7 +1999,7 @@ impl State {
             }
         };
         if enter_long_rest {
-            self.start_phase_timer(now_ms);
+            self.start_phase_timer(now_ms, tx);
             tx.haptic(Haptic::Selection);
         } else {
             self.advance_to_next_block_or_finish(now_ms, tx);
@@ -1994,29 +2011,45 @@ impl State {
     }
 
     pub fn adjust_rest_sec(&mut self, delta: i32, now_ms: i64, tx: &mut Tx) {
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        if !matches!(
-            active.phase,
-            WorkoutPhase::LongRest | WorkoutPhase::ShortPause
-        ) {
+        if self.screen != Screen::Workout {
             return;
         }
-        let old_end_ms = active.rest_started_at_ms + (active.rest_duration_sec as i64) * 1000;
-        let new_duration_sec = if delta > 0 && now_ms > old_end_ms {
-            (((now_ms - active.rest_started_at_ms) + (delta as i64) * 1000 + 999) / 1000) as i32
-        } else {
-            (active.rest_duration_sec + delta).max(15)
+        let wake_ms = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if !matches!(
+                active.phase,
+                WorkoutPhase::LongRest | WorkoutPhase::ShortPause
+            ) {
+                return;
+            }
+            let old_end_ms = active.rest_started_at_ms + (active.rest_duration_sec as i64) * 1000;
+            let new_duration_sec = if delta > 0 && now_ms > old_end_ms {
+                (((now_ms - active.rest_started_at_ms) + (delta as i64) * 1000 + 999) / 1000) as i32
+            } else {
+                (active.rest_duration_sec + delta).max(0)
+            };
+            active.rest_duration_sec = new_duration_sec;
+            let new_end_ms = active.rest_started_at_ms + (active.rest_duration_sec as i64) * 1000;
+            if new_end_ms > now_ms {
+                // Only allocate a fresh timer_id when re-arming from overrun so an in-flight
+                // notification Skip tap for the still-running timer keeps matching cleanly.
+                if active.rest_alert_fired {
+                    active.timer_id = next_process_timer_id();
+                    active.rest_alert_fired = false;
+                }
+                Some((new_end_ms - now_ms) as u64)
+            } else {
+                // User intentionally cut remaining rest to <= 0: avoid firing a surprise alert.
+                active.rest_alert_fired = true;
+                None
+            }
         };
-        active.rest_duration_sec = new_duration_sec;
-        let new_end_ms = active.rest_started_at_ms + (active.rest_duration_sec as i64) * 1000;
-        if new_end_ms > now_ms {
-            self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
-            active.timer_id = self.next_timer_id;
-            active.rest_alert_fired = false;
-        }
         self.sync_active_timer_update(now_ms);
+        if let Some(rem_ms) = wake_ms {
+            tx.wake_after(Duration::from_millis(rem_ms));
+        }
         tx.haptic(Haptic::Selection);
     }
 
@@ -2140,6 +2173,9 @@ impl State {
         self.cancel_phase_timer();
         let now_sec = now_ms / 1000;
         if let Some(active) = &mut self.active {
+            active.phase = WorkoutPhase::ActiveSet;
+            active.timer_id = 0;
+            active.rest_alert_fired = true;
             let session = WorkoutSession {
                 id: active.session_id.clone(),
                 location_id: self.active_location_id.clone(),
@@ -2993,6 +3029,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum RecordedPlatformCall {
+        RequestNotificationPermission,
         StartTimer(TimerNotificationSpec),
         UpdateTimer(TimerNotificationSpec),
         CancelTimer,
@@ -3021,6 +3058,13 @@ mod tests {
     }
 
     impl PlatformBridge for RecordingPlatformBridge {
+        fn request_notification_permission(&self) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedPlatformCall::RequestNotificationPermission);
+        }
+
         fn start_timer(&self, spec: &TimerNotificationSpec) {
             self.calls
                 .lock()
@@ -3097,7 +3141,7 @@ mod tests {
         assert_eq!(rt.state.screen, Screen::Today);
         assert!(recorder.take_calls().is_empty());
 
-        // Start workout -> enters Warmup -> cancels any stale timer and enables keep-screen-on
+        // Start workout -> enters Warmup -> cancels stale timer, primes notification permission, enables keep-screen-on
         tap(&mut rt, "split_push", 0.25);
         tap(&mut rt, "start_workout_btn", 0.3);
         assert_eq!(rt.state.screen, Screen::Warmup);
@@ -3105,6 +3149,7 @@ mod tests {
             recorder.take_calls(),
             vec![
                 RecordedPlatformCall::CancelTimer,
+                RecordedPlatformCall::RequestNotificationPermission,
                 RecordedPlatformCall::SetKeepScreenOn(true),
             ]
         );
@@ -3133,7 +3178,7 @@ mod tests {
             other => panic!("expected StartTimer, got {other:?}"),
         };
 
-        // Tap -15s and +15s -> emits UpdateTimer with adjusted remaining ms
+        // Tap -15s and +15s while timer is running -> emits UpdateTimer keeping timer_id in sync
         let initial_dur_sec = rt.state.active.as_ref().unwrap().rest_duration_sec;
         let rest_start_ms = rt.state.active.as_ref().unwrap().rest_started_at_ms;
         tap(&mut rt, "rest_minus_15", 0.5);
@@ -3152,7 +3197,7 @@ mod tests {
                     "expected ~15s drop from {initial_rem_ms}, got {}",
                     spec.remaining_ms
                 );
-                assert_ne!(spec.timer_id, initial_timer_id);
+                assert_eq!(spec.timer_id, initial_timer_id);
                 spec.remaining_ms
             }
             other => panic!("expected UpdateTimer after -15s, got {other:?}"),
@@ -3173,6 +3218,7 @@ mod tests {
                     "expected ~15s increase from {after_minus_ms}, got {}",
                     spec.remaining_ms
                 );
+                assert_eq!(spec.timer_id, initial_timer_id);
                 spec.timer_id
             }
             other => panic!("expected UpdateTimer after +15s, got {other:?}"),
@@ -3193,13 +3239,17 @@ mod tests {
         assert!(!rt.state.poll_timers(done_ms + 3_000, &mut Tx::default()));
         assert!(recorder.take_calls().is_empty());
 
-        // Notification shade "+15s" action during overrun adds 15s from now and updates notification
-        recorder.push_action(PlatformTimerAction::AdjustRestSec(15));
+        // Notification shade "+15s" action during overrun adds 15s from now and allocates a new timer_id
+        recorder.push_action(PlatformTimerAction::AdjustRestSec {
+            timer_id: active_timer_id,
+            delta_sec: 15,
+        });
         assert!(rt.state.poll_timers(done_ms + 4_000, &mut Tx::default()));
         let notif_add_calls = recorder.take_calls();
         assert!(matches!(
             notif_add_calls.as_slice(),
-            [RecordedPlatformCall::UpdateTimer(spec)] if spec.remaining_ms >= 14_000
+            [RecordedPlatformCall::UpdateTimer(spec)]
+                if spec.remaining_ms >= 14_000 && spec.timer_id > active_timer_id
         ));
 
         // Skip Rest -> cancels Foreground Service timer cleanly
@@ -3207,18 +3257,21 @@ mod tests {
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
         assert_eq!(recorder.take_calls(), vec![RecordedPlatformCall::CancelTimer]);
 
-        // Log Set 2 -> starts LongRest again, then End Session cancels timer and clears keep-screen-on
+        // Log Set 2 -> starts LongRest again, then End Session cancels timer, resets phase, and clears keep-screen-on
         let set2_ms = done_ms + 10_000;
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(set2_ms as u64));
         rt.frame(0.7);
         tap(&mut rt, "log_set_btn", 0.75);
-        assert!(matches!(
-            recorder.take_calls().as_slice(),
-            [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest
-        ));
+        let set2_timer_id = match recorder.take_calls().as_slice() {
+            [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest => {
+                spec.timer_id
+            }
+            other => panic!("expected LongRest StartTimer, got {other:?}"),
+        };
 
         tap(&mut rt, "end_session_btn", 0.8);
         assert_eq!(rt.state.screen, Screen::Summary);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
         assert_eq!(
             recorder.take_calls(),
             vec![
@@ -3226,6 +3279,17 @@ mod tests {
                 RecordedPlatformCall::SetKeepScreenOn(false),
             ]
         );
+
+        // Late +15s / Skip arriving on Summary screen MUST be ignored and never restart a timer!
+        recorder.push_action(PlatformTimerAction::AdjustRestSec {
+            timer_id: set2_timer_id,
+            delta_sec: 15,
+        });
+        recorder.push_action(PlatformTimerAction::SkipRest {
+            timer_id: set2_timer_id,
+        });
+        assert!(!rt.state.poll_timers(set2_ms + 5_000, &mut Tx::default()));
+        assert!(recorder.take_calls().is_empty());
     }
 
     #[test]
@@ -3288,17 +3352,28 @@ mod tests {
             }]
         );
 
-        // Notification shade "Skip" during ShortPause ends the myo-rep set into LongRest
-        recorder.push_action(PlatformTimerAction::SkipRest);
+        // Double-tapping notification "Skip" during ShortPause (both carrying pause_timer_id):
+        // the first advances to LongRest with a NEW timer_id, and the duplicate Skip is dropped!
+        recorder.push_action(PlatformTimerAction::SkipRest {
+            timer_id: pause_timer_id,
+        });
+        recorder.push_action(PlatformTimerAction::SkipRest {
+            timer_id: pause_timer_id,
+        });
         assert!(rt.state.poll_timers(go_ms + 1_000, &mut Tx::default()));
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
-        assert!(matches!(
-            recorder.take_calls().as_slice(),
-            [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest
-        ));
+        let long_rest_timer_id = match recorder.take_calls().as_slice() {
+            [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest => {
+                assert_ne!(spec.timer_id, pause_timer_id);
+                spec.timer_id
+            }
+            other => panic!("expected only LongRest StartTimer (duplicate Skip dropped), got {other:?}"),
+        };
 
-        // Notification shade "Skip" during LongRest skips directly to ActiveSet and cancels timer
-        recorder.push_action(PlatformTimerAction::SkipRest);
+        // Notification shade "Skip" with matching long_rest_timer_id skips to ActiveSet and cancels timer
+        recorder.push_action(PlatformTimerAction::SkipRest {
+            timer_id: long_rest_timer_id,
+        });
         assert!(rt.state.poll_timers(go_ms + 2_000, &mut Tx::default()));
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
         assert_eq!(recorder.take_calls(), vec![RecordedPlatformCall::CancelTimer]);
@@ -3352,7 +3427,13 @@ mod tests {
         tap(&mut rt, "overlay_close_btn", 0.35);
         tap(&mut rt, "start_workout_btn", 0.4);
         assert!(matches!(rt.state.screen, Screen::Warmup | Screen::Workout));
-        assert_eq!(recorder.take_calls(), vec![RecordedPlatformCall::CancelTimer]);
+        assert_eq!(
+            recorder.take_calls(),
+            vec![
+                RecordedPlatformCall::CancelTimer,
+                RecordedPlatformCall::RequestNotificationPermission,
+            ]
+        );
 
         // Reloading State from the same SQLite store restores both persisted preferences
         let reloaded_store = std::mem::replace(
@@ -3368,5 +3449,151 @@ mod tests {
         );
         assert_eq!(reloaded.rest_alert_mode, RestAlertMode::Silent);
         assert!(!reloaded.keep_screen_on);
+    }
+
+    #[test]
+    fn timer_edge_cases_batched_actions_short_minus15_zero_rest_superset_and_mid_workout_alerts() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        let _ = recorder.take_calls();
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "toggle_warmup", 0.1);
+        tap(&mut rt, "start_workout_btn", 0.15);
+        let _ = recorder.take_calls();
+
+        // 1. Late action in ActiveSet is ignored cleanly
+        recorder.push_action(PlatformTimerAction::AdjustRestSec {
+            timer_id: 999,
+            delta_sec: 15,
+        });
+        assert!(!rt.state.poll_timers(base_ms + 1_000, &mut Tx::default()));
+        assert!(recorder.take_calls().is_empty());
+
+        // 2. Two actions drained in one poll ([+15s, Skip] for the same running timer_id)
+        let log1_ms = base_ms + 2_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(log1_ms as u64));
+        rt.frame(0.2);
+        tap(&mut rt, "log_set_btn", 0.25);
+        let tid1 = match recorder.take_calls().as_slice() {
+            [RecordedPlatformCall::StartTimer(spec)] => spec.timer_id,
+            other => panic!("expected StartTimer, got {other:?}"),
+        };
+        recorder.push_action(PlatformTimerAction::AdjustRestSec {
+            timer_id: tid1,
+            delta_sec: 15,
+        });
+        recorder.push_action(PlatformTimerAction::SkipRest { timer_id: tid1 });
+        assert!(rt.state.poll_timers(log1_ms + 500, &mut Tx::default()));
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        let batch_calls = recorder.take_calls();
+        assert_eq!(batch_calls.len(), 2);
+        assert!(matches!(batch_calls[0], RecordedPlatformCall::UpdateTimer(_)));
+        assert_eq!(batch_calls[1], RecordedPlatformCall::CancelTimer);
+
+        // 3. -15s when < 15s remain clamps cleanly to 0ms without firing a surprise alert
+        let log2_ms = log1_ms + 5_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(log2_ms as u64));
+        rt.frame(0.3);
+        tap(&mut rt, "log_set_btn", 0.35);
+        let _ = recorder.take_calls();
+        let rest_start = rt.state.active.as_ref().unwrap().rest_started_at_ms;
+        let dur_sec = rt.state.active.as_ref().unwrap().rest_duration_sec;
+        let near_end_ms = rest_start + ((dur_sec - 10) as i64) * 1000;
+        rt.state.adjust_rest_sec(-15, near_end_ms, &mut Tx::default());
+        assert!(matches!(
+            recorder.take_calls().as_slice(),
+            [RecordedPlatformCall::UpdateTimer(spec)] if spec.remaining_ms == 0
+        ));
+        assert!(!rt.state.poll_timers(near_end_ms + 500, &mut Tx::default()));
+        assert!(recorder.take_calls().is_empty());
+
+        // 4. Mid-workout alert setting change via Lookahead -> Alerts updates running timer
+        tap(&mut rt, "up_next_dock", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        tap(&mut rt, "lookahead_settings_btn", 0.45);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        rt.wheel(200.0, 400.0, -500.0);
+        rt.frame(0.48);
+        tap(&mut rt, "alert_mode_vibe_only", 0.5);
+        assert!(matches!(
+            recorder.take_calls().as_slice(),
+            [RecordedPlatformCall::UpdateTimer(spec)] if spec.alert_mode == RestAlertMode::VibeOnly
+        ));
+        tap(&mut rt, "overlay_close_btn", 0.55);
+
+        // 5. Complete block early cancels timer cleanly
+        tap(&mut rt, "up_next_dock", 0.6);
+        tap(&mut rt, "complete_early_btn", 0.65);
+        assert!(recorder
+            .take_calls()
+            .contains(&RecordedPlatformCall::CancelTimer));
+
+        // 6. Zero-second rest block starts and alerts cleanly without panicking
+        if let Some(active) = rt.state.active.as_mut() {
+            let b_idx = active.block_idx;
+            active.blocks[b_idx].execution_mode = ExecutionMode::Sequential;
+            active.blocks[b_idx].total_rounds = 2;
+            active.blocks[b_idx].current_round = 1;
+            active.blocks[b_idx].rest_between_sets_sec = 0;
+        }
+        let z_ms = near_end_ms + 5_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(z_ms as u64));
+        rt.frame(0.7);
+        tap(&mut rt, "log_set_btn", 0.75);
+        let z_tid = match recorder.take_calls().as_slice() {
+            [RecordedPlatformCall::StartTimer(spec)] => {
+                assert_eq!(spec.remaining_ms, 0);
+                spec.timer_id
+            }
+            other => panic!("expected zero-rest StartTimer, got {other:?}"),
+        };
+        assert!(rt.state.poll_timers(z_ms + 1_000, &mut Tx::default()));
+        assert_eq!(
+            recorder.take_calls(),
+            vec![RecordedPlatformCall::PlayAlert {
+                timer_id: z_tid,
+                kind: TimerKind::LongRest,
+                mode: RestAlertMode::VibeOnly,
+            }]
+        );
+
+        // 7. Superset slot A1 -> A2 does not start a rest timer; A2 -> LongRest does
+        rt.state.skip_rest(z_ms + 2_000, &mut Tx::default());
+        let _ = recorder.take_calls();
+        if let Some(active) = rt.state.active.as_mut() {
+            let b_idx = active.block_idx;
+            let slot0 = active.blocks[b_idx].slots[0].clone();
+            active.blocks[b_idx].execution_mode = ExecutionMode::Superset;
+            active.blocks[b_idx].slots = vec![slot0.clone(), slot0];
+            active.blocks[b_idx].active_slot = 0;
+            active.blocks[b_idx].current_round = 1;
+            active.blocks[b_idx].total_rounds = 2;
+            active.blocks[b_idx].rest_between_sets_sec = 60;
+        }
+        let ss_ms = z_ms + 5_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(ss_ms as u64));
+        rt.frame(0.8);
+        tap(&mut rt, "log_set_btn", 0.85);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert!(recorder.take_calls().is_empty());
+
+        let ss2_ms = ss_ms + 2_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(ss2_ms as u64));
+        rt.frame(0.9);
+        tap(&mut rt, "log_set_btn", 0.95);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert!(matches!(
+            recorder.take_calls().as_slice(),
+            [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest
+        ));
     }
 }

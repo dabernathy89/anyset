@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -21,6 +22,9 @@ import kotlin.math.sin
 /**
  * Distinct Field Instrument audio chimes and vibration patterns with transient music ducking
  * (`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`) so Spotify/YouTube Music dips briefly and resumes cleanly.
+ *
+ * Uses `AudioAttributes.USAGE_MEDIA` so chimes remain audible through Bluetooth earbuds / speaker
+ * even when the phone ringer is set to vibrate, and respects audio-focus denial (e.g. phone calls).
  */
 object TimerAlertPlayer {
 
@@ -49,10 +53,20 @@ object TimerAlertPlayer {
      * Fires the completion alert at most once per unique positive `timerId`, so whichever
      * side reaches 0 first (Foreground Service while locked, or Rust UI frame loop) plays
      * cleanly with zero double-beeps.
+     *
+     * Optional [onComplete] is always invoked once audio playback finishes (or immediately
+     * when silent / vibe-only / deduplicated) so callers can release bounded wake locks safely.
      */
-    fun playOnce(context: Context, timerId: Long, kind: Int, alertMode: Int) {
+    fun playOnce(
+        context: Context,
+        timerId: Long,
+        kind: Int,
+        alertMode: Int,
+        onComplete: (() -> Unit)? = null,
+    ) {
         synchronized(lock) {
             if (timerId > 0L && timerId == lastPlayedTimerId) {
+                onComplete?.invoke()
                 return
             }
             if (timerId > 0L) {
@@ -60,14 +74,21 @@ object TimerAlertPlayer {
             }
         }
         if (alertMode == ALERT_MODE_SILENT) {
+            onComplete?.invoke()
             return
         }
         val appCtx = context.applicationContext
         playVibration(appCtx, kind)
         if (alertMode == ALERT_MODE_SOUND_AND_VIBE) {
             audioExecutor.execute {
-                playDuckedChime(appCtx, kind)
+                try {
+                    playDuckedChime(appCtx, kind)
+                } finally {
+                    onComplete?.invoke()
+                }
             }
+        } else {
+            onComplete?.invoke()
         }
     }
 
@@ -102,8 +123,10 @@ object TimerAlertPlayer {
                 }
             }
             if (Build.VERSION.SDK_INT >= 33) {
+                // USAGE_ALARM ensures rest-complete haptics fire even when ringer is on silent;
+                // users who want zero haptics select Rest Alerts = Silent in Anyset Settings.
                 val attrs = VibrationAttributes.Builder()
-                    .setUsage(VibrationAttributes.USAGE_NOTIFICATION)
+                    .setUsage(VibrationAttributes.USAGE_ALARM)
                     .build()
                 vibrator.vibrate(effect, attrs)
             } else {
@@ -117,8 +140,10 @@ object TimerAlertPlayer {
 
     private fun playDuckedChime(context: Context, kind: Int) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        // USAGE_MEDIA routes alongside workout music (including Bluetooth earbuds) and remains
+        // audible even when the phone ringer is set to vibrate.
         val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
         val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -133,6 +158,10 @@ object TimerAlertPlayer {
             if (audioManager != null) {
                 val result = audioManager.requestAudioFocus(focusRequest)
                 focusGranted = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                if (!focusGranted) {
+                    // Respect audio focus denial (e.g. active phone call) by skipping audio chime.
+                    return
+                }
             }
             val pcm = if (kind == TIMER_KIND_SHORT_PAUSE) shortPausePcm else longRestPcm
             val bufferBytes = pcm.size * 2
@@ -149,11 +178,21 @@ object TimerAlertPlayer {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
 
-            track.write(pcm, 0, pcm.size)
+            val written = track.write(pcm, 0, pcm.size)
+            if (written <= 0) return
             track.play()
 
-            val durationMs = ((pcm.size.toLong() * 1000L) / SAMPLE_RATE) + 80L
-            Thread.sleep(durationMs)
+            // Wait on playback head progress (with bounded timeout) so cold Bluetooth outputs
+            // finish draining the entire chime before releasing the track and abandoning focus.
+            val nominalMs = (pcm.size.toLong() * 1000L) / SAMPLE_RATE
+            val deadlineMs = SystemClock.elapsedRealtime() + nominalMs + 800L
+            while (SystemClock.elapsedRealtime() < deadlineMs) {
+                if (track.playbackHeadPosition >= pcm.size) {
+                    break
+                }
+                Thread.sleep(20L)
+            }
+            Thread.sleep(40L)
         } catch (t: Throwable) {
             Log.w(TAG, "Audio chime playback failed", t)
         } finally {

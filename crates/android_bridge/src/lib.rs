@@ -4,11 +4,26 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "android")]
 mod android_jni;
 #[cfg(any(target_os = "android", test))]
 mod jni_abi;
+
+static PROCESS_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a strictly positive, process-wide unique timer ID so Activity / `State`
+/// recreations inside the same Android process never collide with `TimerAlertPlayer`'s
+/// `lastPlayedTimerId` deduplication state.
+pub fn next_process_timer_id() -> u64 {
+    let id = PROCESS_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        PROCESS_TIMER_ID.fetch_add(1, Ordering::Relaxed).max(1)
+    } else {
+        id
+    }
+}
 
 /// Distinct workout timer categories driving notification styling and completion alerts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,16 +84,20 @@ pub struct TimerNotificationSpec {
     pub alert_mode: RestAlertMode,
 }
 
-/// Actions dispatched back to Rust from Android notification quick-action buttons.
+/// Actions dispatched back to Rust from Android notification quick-action buttons,
+/// scoped to the `timer_id` that produced the notification so stale taps are dropped cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformTimerAction {
-    AdjustRestSec(i32),
-    SkipRest,
+    AdjustRestSec { timer_id: u64, delta_sec: i32 },
+    SkipRest { timer_id: u64 },
 }
 
 /// Platform abstraction for background timer foreground service, completion alerts,
-/// and keep-screen-on window flags.
+/// notification permission priming, and keep-screen-on window flags.
 pub trait PlatformBridge: Send + Sync {
+    /// Optionally requests runtime `POST_NOTIFICATIONS` permission on Android 13+ (one-time).
+    fn request_notification_permission(&self) {}
+
     /// Starts (or replaces) the foreground timer service and ongoing notification.
     fn start_timer(&self, spec: &TimerNotificationSpec);
 
@@ -159,5 +178,15 @@ mod tests {
             RestAlertMode::from_setting_str("unknown"),
             RestAlertMode::SoundAndVibe
         );
+    }
+
+    #[test]
+    fn process_timer_ids_are_strictly_monotonic_and_nonzero() {
+        let a = next_process_timer_id();
+        let b = next_process_timer_id();
+        let c = next_process_timer_id();
+        assert!(a > 0);
+        assert!(b > a);
+        assert!(c > b);
     }
 }
