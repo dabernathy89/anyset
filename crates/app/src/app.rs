@@ -92,6 +92,7 @@ pub enum Overlay {
     },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
+    WorkoutAlerts,
     ConfirmEndWorkout,
     RirHelp,
     Settings,
@@ -3961,13 +3962,13 @@ mod tests {
         assert!(!rt.state.poll_timers(near_end_ms + 500, &mut Tx::default()));
         assert!(recorder.take_calls().is_empty());
 
-        // 4. Mid-workout alert setting change via Lookahead -> Alerts updates running timer
+        // 4. Mid-workout alert setting change via Lookahead -> Alerts opens dedicated WorkoutAlerts sheet
         tap(&mut rt, "up_next_dock", 0.4);
         assert_eq!(rt.state.overlay, Overlay::Lookahead);
         tap(&mut rt, "lookahead_settings_btn", 0.45);
-        assert_eq!(rt.state.overlay, Overlay::Settings);
-        rt.wheel(200.0, 400.0, -500.0);
-        rt.frame(0.48);
+        assert_eq!(rt.state.overlay, Overlay::WorkoutAlerts);
+        assert!(rt.find("workout_alerts_sheet").is_some());
+        assert!(rt.find("sync_url_input").is_none());
         tap(&mut rt, "alert_mode_vibe_only", 0.5);
         assert!(matches!(
             recorder.take_calls().as_slice(),
@@ -4432,5 +4433,124 @@ mod tests {
         );
         assert!(reloaded.include_plyo);
         assert!(reloaded.include_cardio);
+    }
+
+    #[test]
+    fn lookahead_queue_bottom_sheet_wrapping_and_workout_alerts_layout() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let (vw, vh) = (360.0f32, 800.0f32);
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (vw, vh),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Start a workout without warmup so we land directly in ActiveSet
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        tap(&mut rt, "start_workout_btn", 0.05);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        // Use the longest-named exercise in the catalog on block 0 to stress-test complete_early_btn wrapping
+        if let Some(longest_id) = rt
+            .state
+            .catalog
+            .all()
+            .max_by_key(|e| e.name.len())
+            .map(|e| e.id.clone())
+        {
+            if let Some(slot) = rt
+                .state
+                .active
+                .as_mut()
+                .and_then(|a| a.blocks.first_mut())
+                .and_then(|b| b.slots.first_mut())
+            {
+                slot.exercise_id = longest_id;
+            }
+        }
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 1_000) as u64));
+        rt.frame(0.1);
+
+        let rect_of = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected rect for key `{key}`"))
+        };
+
+        let log_rect = rect_of(&rt, "log_set_btn");
+        let dock_rect = rect_of(&rt, "up_next_dock");
+
+        // Open Up Next Queue bottom sheet
+        tap(&mut rt, "up_next_dock", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+
+        let panel_rect = rect_of(&rt, "lookahead_sheet_panel");
+        let btn_rect = rect_of(&rt, "complete_early_btn");
+        let title_rect = rect_of(&rt, "complete_early_title");
+        let sub_rect = rect_of(&rt, "complete_early_sub");
+
+        // Bottom sheet must sit flush at the bottom of the viewport and cover both LOG SET and the dock
+        assert!(
+            ((panel_rect[1] + panel_rect[3]) - vh).abs() <= 1.0,
+            "lookahead panel should sit flush at viewport bottom: panel={panel_rect:?}, vh={vh}"
+        );
+        assert!(
+            panel_rect[1] <= log_rect[1] + 1.0,
+            "lookahead panel should cover log_set_btn instead of sitting above it: panel={panel_rect:?}, log={log_rect:?}"
+        );
+        assert!(
+            panel_rect[1] + panel_rect[3] >= dock_rect[1] + dock_rect[3] - 1.0,
+            "lookahead panel should cover up_next_dock cleanly: panel={panel_rect:?}, dock={dock_rect:?}"
+        );
+
+        // Complete-early button text must never overflow horizontally outside its button or viewport
+        assert!(
+            btn_rect[0] >= 0.0 && btn_rect[0] + btn_rect[2] <= vw + 0.5,
+            "complete_early_btn overflows viewport: btn={btn_rect:?}, vw={vw}"
+        );
+        assert!(
+            title_rect[0] >= btn_rect[0] - 0.5 && title_rect[0] + title_rect[2] <= btn_rect[0] + btn_rect[2] + 0.5,
+            "complete_early_title overflows button: title={title_rect:?}, btn={btn_rect:?}"
+        );
+        assert!(
+            sub_rect[0] >= btn_rect[0] - 0.5 && sub_rect[0] + sub_rect[2] <= btn_rect[0] + btn_rect[2] + 0.5,
+            "complete_early_sub overflows button: sub={sub_rect:?}, btn={btn_rect:?}"
+        );
+
+        // Tapping Alerts opens the dedicated WorkoutAlerts bottom sheet (NOT Sync & Export)
+        tap(&mut rt, "lookahead_settings_btn", 0.3);
+        assert_eq!(rt.state.overlay, Overlay::WorkoutAlerts);
+        assert!(rt.find("workout_alerts_sheet").is_some());
+        assert!(rt.find("sync_url_input").is_none());
+
+        for key in [
+            "alert_mode_sound_vibe",
+            "alert_mode_vibe_only",
+            "alert_mode_silent",
+            "keep_screen_on_toggle",
+        ] {
+            let r = rect_of(&rt, key);
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= vw + 0.5,
+                "{key} overflows narrow 360dp viewport: rect={r:?}"
+            );
+        }
+
+        // Tapping dimmed backdrop dismisses WorkoutAlerts cleanly; re-opening Queue and tapping backdrop dismisses Queue too
+        tap(&mut rt, "sheet_backdrop", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        tap(&mut rt, "up_next_dock", 0.5);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        tap(&mut rt, "sheet_backdrop", 0.6);
+        assert_eq!(rt.state.overlay, Overlay::None);
     }
 }
