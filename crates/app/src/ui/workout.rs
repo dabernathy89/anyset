@@ -225,6 +225,9 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     col()
         .key("warmup_screen")
+        .on_escape(move |st: &mut State, tx: &mut Tx| {
+            st.return_to_today_keeping_session(now_ms, tx);
+        })
         .w_full()
         .h_full()
         .gap(12.0)
@@ -366,6 +369,9 @@ pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     col()
         .key("workout_screen")
+        .on_escape(move |st: &mut State, tx: &mut Tx| {
+            st.return_to_today_keeping_session(now_ms, tx);
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -1188,6 +1194,9 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     col()
         .key("stretch_screen")
+        .on_escape(move |st: &mut State, tx: &mut Tx| {
+            st.return_to_today_keeping_session(now_ms, tx);
+        })
         .w_full()
         .h_full()
         .gap(12.0)
@@ -1244,7 +1253,8 @@ pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
     let Some(active) = &s.active else {
         return el();
     };
-    let elapsed_min = (((now_ms - active.started_at_ms) / 60_000).max(1)) as u32;
+    let ended_ms = active.ended_at_ms.unwrap_or(now_ms);
+    let elapsed_min = (((ended_ms - active.started_at_ms) / 60_000).max(1)) as u32;
     let total_sets = active.all_session_sets.len();
 
     // Credit effective sets per muscle using each set's own `exercise_id` (mid-block swap accurate!)

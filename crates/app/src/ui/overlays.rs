@@ -1145,7 +1145,7 @@ fn confirm_discard_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> 
         .gap(12.0)
         .child(
             text(format!(
-                "This will permanently discard your in-progress {} session and {logged_sets} logged {sets_word}.",
+                "This ends your {} session. Its {logged_sets} logged {sets_word} won't count toward your progress or recovery. This can't be undone.",
                 split_label(active.split_kind)
             ))
             .font(sans(14.0, 400.0))

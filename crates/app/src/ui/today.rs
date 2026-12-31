@@ -6,6 +6,7 @@ use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
     Overlay, State, WorkoutPhase, execution_mode_badge, format_lb, format_mmss,
+    format_relative_age,
     is_conditioning_mode, short_unit_label, split_label,
 };
 use crate::theme::{
@@ -286,7 +287,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                 st.open_planned_exercise_info(b_idx, s_idx, tx);
                             }),
                         )
-                        .child(
+                        .children(s.active.is_none().then(|| {
                             icon_keycap(
                                 format!("today_swap_{b_idx}_{s_idx}"),
                                 &ICON_SWAP,
@@ -300,8 +301,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     slot_idx: s_idx,
                                 };
                                 tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                            }),
-                        ),
+                            })
+                        })),
                 );
             card = card.child(row_el);
         }
@@ -461,7 +462,9 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         let cur_blk = (active.block_idx + 1).min(active.blocks.len().max(1));
         let total_blk = active.blocks.len().max(1);
 
+        let stale = active.is_stale(now_ms);
         let phase_badge: Option<(String, u32)> = match active.phase {
+            _ if stale => None,
             WorkoutPhase::LongRest => {
                 let rest_elapsed = ((now_ms - active.rest_started_at_ms) / 1000) as i32;
                 let rem_sec = active.rest_duration_sec - rest_elapsed;
@@ -482,10 +485,10 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             WorkoutPhase::ActiveSet => None,
         };
 
-        let status_note: Option<String> = if elapsed_sec >= 4 * 3600 {
-            let hrs = elapsed_sec / 3600;
+        let status_note: Option<String> = if stale {
             Some(format!(
-                "Started {hrs}h ago · Your {logged_count} logged {sets_word} are safe"
+                "Last active: {}",
+                format_relative_age(active.last_activity_ms() / 1000, now_ms / 1000)
             ))
         } else if s.active_recovered {
             Some("Recovered after restart · Your logged sets are safe".to_string())
@@ -499,10 +502,11 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .items_center()
             .gap(8.0)
             .child(
-                text(format!(
-                    "WORKOUT IN PROGRESS · {}",
-                    format_mmss(elapsed_sec)
-                ))
+                text(if stale {
+                    "UNFINISHED WORKOUT".to_string()
+                } else {
+                    format!("WORKOUT IN PROGRESS · {}", format_mmss(elapsed_sec))
+                })
                 .font(mono(11.0, 700.0))
                 .color(Color::srgb(SAFETY_ORANGE))
                 .grow(1.0)
@@ -583,6 +587,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         banner = banner.child(actions);
 
         let cta_label = match phase_badge {
+            _ if stale => "RESUME WORKOUT".to_string(),
             Some((badge, _)) => format!("RESUME  —  {badge}"),
             None => format!("RESUME WORKOUT  —  {}", format_mmss(elapsed_sec)),
         };

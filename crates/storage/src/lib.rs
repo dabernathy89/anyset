@@ -643,21 +643,6 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn latest_active_workout_session(&self) -> Result<Option<WorkoutSession>, StorageError> {
-        self.conn
-            .query_row(
-                "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status
-                 FROM workout_sessions
-                 WHERE status = 'active'
-                 ORDER BY started_at DESC
-                 LIMIT 1",
-                [],
-                map_workout_session_row,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub fn save_active_checkpoint(
         &mut self,
         session_id: &str,
@@ -775,11 +760,17 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Sets from discarded (`abandoned`) sessions are excluded, so they don't affect recovery or loads.
     pub fn list_sets_since(&self, since_epoch_sec: i64) -> Result<Vec<WorkoutSet>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
              FROM workout_sets
              WHERE completed_at >= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM exercise_blocks eb
+                   JOIN workout_sessions s ON s.id = eb.session_id
+                   WHERE eb.id = workout_sets.block_id AND s.status = 'abandoned'
+               )
              ORDER BY completed_at ASC",
         )?;
         let rows = stmt.query_map(params![since_epoch_sec], map_workout_set_row)?;
@@ -807,6 +798,7 @@ impl LocalStore {
              WHERE ws.exercise_id = ?1
                AND ws.completed_at IS NOT NULL
                AND ws.set_kind != 'warmup'
+               AND (s.status IS NULL OR s.status != 'abandoned')
              ORDER BY ws.completed_at DESC, ws.set_index DESC
              LIMIT ?2",
         )?;
@@ -1569,43 +1561,32 @@ mod tests {
     }
 
     #[test]
-    fn latest_active_workout_session_ignores_completed_sessions() {
-        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
-        let mk_sess = |id: &str, started_at: i64, status: &str| WorkoutSession {
-            id: id.into(),
-            location_id: "loc-home".into(),
-            started_at,
-            ended_at: if status == "active" {
-                None
-            } else {
-                Some(started_at + 1800)
-            },
-            target_duration_min: 45,
-            recommended_split: SplitKind::Upper,
-            chosen_split: SplitKind::Upper,
-            include_warmup: true,
-            include_plyo: false,
-            include_cardio: false,
-            include_stretch: false,
-            status: status.into(),
-        };
-
-        store
-            .upsert_workout_session(&mk_sess("sess-completed", 3000, "completed"), 3000)
-            .unwrap();
-        assert!(store.latest_active_workout_session().unwrap().is_none());
-
-        store
-            .upsert_workout_session(&mk_sess("sess-active-old", 1000, "active"), 1000)
-            .unwrap();
-        store
-            .upsert_workout_session(&mk_sess("sess-active-new", 2000, "active"), 2000)
-            .unwrap();
-        store
-            .upsert_workout_session(&mk_sess("sess-abandoned", 4000, "abandoned"), 4000)
-            .unwrap();
-
-        let latest = store.latest_active_workout_session().unwrap().unwrap();
-        assert_eq!(latest.id, "sess-active-new");
+    fn sets_from_abandoned_sessions_are_left_out_of_history() {
+        let store = LocalStore::open_in_memory("pixel-9").unwrap();
+        for (sid, status) in [("done", "completed"), ("dropped", "abandoned"), ("live", "active")] {
+            store
+                .conn
+                .execute_batch(&format!(
+                    "INSERT INTO workout_sessions (id, location_id, started_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                     VALUES ('{sid}', 'loc-home', 1000, 45, 'push', 'push', 0, 0, 0, 0, '{status}');
+                     INSERT INTO exercise_blocks (id, session_id, block_order, execution_mode, planned_exercise_id, rest_between_sets_sec)
+                     VALUES ('blk-{sid}', '{sid}', 0, 'sequential', 'db-bench-press', 90);
+                     INSERT INTO workout_sets (id, block_id, exercise_id, set_index, set_kind, actual_weight_lb, actual_reps, completed_at)
+                     VALUES ('set-{sid}', 'blk-{sid}', 'db-bench-press', 0, 'working', 100, 10, 1500);"
+                ))
+                .unwrap();
+        }
+        let mut recent: Vec<String> =
+            store.list_sets_since(0).unwrap().into_iter().map(|s| s.id).collect();
+        recent.sort();
+        assert_eq!(recent, ["set-done", "set-live"]);
+        let mut history: Vec<String> = store
+            .list_exercise_history("db-bench-press", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.set.id)
+            .collect();
+        history.sort();
+        assert_eq!(history, ["set-done", "set-live"]);
     }
 }

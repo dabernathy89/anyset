@@ -218,6 +218,10 @@ pub struct ActiveBlock {
     pub completed: bool,
 }
 
+/// An unfinished workout left alone this long is treated as abandoned-until-resumed: its running
+/// clocks are meaningless, so resuming restarts them and finishing dates it to the last set.
+pub const STALE_WORKOUT_IDLE_MS: i64 = 3 * 3600 * 1000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveWorkout {
     pub session_id: String,
@@ -260,6 +264,40 @@ pub struct ActiveWorkout {
     // Persisted session summary data
     pub all_session_sets: Vec<WorkoutSet>,
     pub openset_preview: Option<String>,
+    /// Set once the workout is finished, so Summary stops counting.
+    #[serde(default)]
+    pub ended_at_ms: Option<i64>,
+}
+
+impl ActiveWorkout {
+    fn last_logged_ms(&self) -> i64 {
+        self.all_session_sets
+            .iter()
+            .filter_map(|s| s.completed_at)
+            .max()
+            .map_or(self.started_at_ms, |sec| (sec * 1000).max(self.started_at_ms))
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.last_logged_ms()
+            .max(self.station_started_at_ms)
+            .max(self.stretch_started_at_ms.unwrap_or(0))
+    }
+
+    pub fn is_stale(&self, now_ms: i64) -> bool {
+        now_ms - self.last_activity_ms() >= STALE_WORKOUT_IDLE_MS
+    }
+
+    /// When the workout ended if it is closed now. One forgotten for hours or days ended at its
+    /// last logged set, not when the user got around to closing it.
+    fn end_ms_if_closed_at(&self, now_ms: i64) -> i64 {
+        let last_logged = self.last_logged_ms();
+        if now_ms - last_logged >= STALE_WORKOUT_IDLE_MS {
+            last_logged
+        } else {
+            now_ms
+        }
+    }
 }
 
 pub struct State {
@@ -506,30 +544,27 @@ impl State {
                         now_ms,
                     );
                     recovered_active = Some(active);
-                    active_recovered = true;
+                } else {
+                    // Written by a different app version: rebuild what we can from the logged sets.
+                    // Sessions without a checkpoint are never resumed. They may be running on another
+                    // synced device, or predate checkpoints and be months old.
+                    let eq_for_session = store
+                        .list_location_equipment(&session.location_id)
+                        .unwrap_or_default();
+                    recovered_active = build_fallback_active_workout(
+                        &catalog,
+                        &eq_for_session,
+                        &store,
+                        session,
+                    );
+                    if recovered_active.is_some() {
+                        active_location_id = session.location_id.clone();
+                    }
                 }
+                active_recovered = recovered_active.is_some();
             } else {
                 // Checkpoint refers to a completed/abandoned/missing session — clean it up.
                 let _ = store.clear_active_checkpoint();
-            }
-        }
-
-        if recovered_active.is_none() {
-            if let Ok(Some(session)) = store.latest_active_workout_session() {
-                let eq_for_session = store
-                    .list_location_equipment(&session.location_id)
-                    .unwrap_or_default();
-                if let Some(active) = build_fallback_active_workout(
-                    &catalog,
-                    &eq_for_session,
-                    &store,
-                    &session,
-                    now_ms,
-                ) {
-                    active_location_id = session.location_id.clone();
-                    recovered_active = Some(active);
-                    active_recovered = true;
-                }
             }
         }
 
@@ -627,6 +662,12 @@ impl State {
             last_keep_awake_sent: false,
         };
         state.sync_keep_screen_on();
+        // A recovered rest that is still counting down needs its notification and alert back.
+        if state.active.as_ref().is_some_and(|a| !a.rest_alert_fired) {
+            if let Some(spec) = state.build_timer_spec(now_ms) {
+                state.platform.start_timer(&spec);
+            }
+        }
         state
     }
 
@@ -766,9 +807,6 @@ impl State {
         let mut changed = false;
         let actions = self.platform.drain_actions();
         for action in actions {
-            if self.screen != Screen::Workout {
-                continue;
-            }
             let current = self.active.as_ref().map(|a| (a.phase, a.timer_id));
             match (action, current) {
                 (
@@ -799,7 +837,8 @@ impl State {
             }
         }
 
-        if self.screen == Screen::Workout {
+        // Rest keeps running while the user looks at Today, so this is not limited to the workout screen.
+        {
             let alert_to_fire = if let Some(active) = &mut self.active {
                 match active.phase {
                     WorkoutPhase::LongRest | WorkoutPhase::ShortPause => {
@@ -1951,6 +1990,7 @@ impl State {
             cta_lock_until_ms: 0,
             all_session_sets: Vec::new(),
             openset_preview: None,
+            ended_at_ms: None,
         };
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
@@ -2029,6 +2069,7 @@ impl State {
             return;
         };
         active.input_distance_m = (active.input_distance_m + delta_m).max(0.0);
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2038,6 +2079,7 @@ impl State {
         };
         active.input_rpe = ((active.input_rpe + delta) * 2.0).round() / 2.0;
         active.input_rpe = active.input_rpe.clamp(5.0, 10.0);
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2124,6 +2166,12 @@ impl State {
     }
 
     pub fn import_and_start_openset(&mut self, now_ms: i64, tx: &mut Tx) {
+        if self.active.is_some() && self.screen != Screen::Summary {
+            self.openset_import_error =
+                Some("Finish or discard your current workout before starting another.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
         let raw = self.openset_import_input.text.trim();
         if raw.is_empty() {
             self.openset_import_error = Some("Paste OpenSet v1 JSON or tap Load Sample first.".into());
@@ -2253,6 +2301,7 @@ impl State {
             cta_lock_until_ms: 0,
             all_session_sets: Vec::new(),
             openset_preview: None,
+            ended_at_ms: None,
         };
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
@@ -2358,6 +2407,7 @@ impl State {
             active.input_weight_lb =
                 round2_lb((active.input_weight_lb - active.weight_step_lb).max(0.0));
         }
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2401,6 +2451,7 @@ impl State {
         } else {
             active.input_weight_lb = round2_lb(active.input_weight_lb + active.weight_step_lb);
         }
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2409,6 +2460,7 @@ impl State {
             return;
         };
         active.input_reps = active.input_reps.saturating_sub(1).max(1);
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2417,6 +2469,7 @@ impl State {
             return;
         };
         active.input_reps = (active.input_reps + 1).min(60);
+        self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2735,7 +2788,7 @@ impl State {
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
                 Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
                 0u8
-            } else if self.include_stretch && !active.stretch_ids.is_empty() {
+            } else if !active.stretch_ids.is_empty() {
                 active.stretch_idx = 0;
                 active.stretch_started_at_ms = Some(now_ms);
                 active.last_active_screen = ActiveScreenKind::Stretch;
@@ -2790,7 +2843,7 @@ impl State {
         };
         if let Some(kind) = ActiveScreenKind::from_screen(self.screen) {
             active.last_active_screen = kind;
-        } else if self.screen != Screen::Today {
+        } else if self.screen == Screen::Summary {
             return;
         }
         let screen_tag = active.last_active_screen.as_tag();
@@ -2845,10 +2898,23 @@ impl State {
                 .store
                 .list_location_equipment(&self.active_location_id)
                 .unwrap_or_default();
+            self.refresh_active_weight_constraints();
         }
         self.overlay = Overlay::None;
         self.screen = target_screen;
         self.sync_keep_screen_on();
+        if let Some(active) = self.active.as_mut().filter(|a| a.is_stale(now_ms)) {
+            let was_resting = active.phase == WorkoutPhase::LongRest;
+            active.station_started_at_ms = now_ms;
+            if active.stretch_started_at_ms.is_some() {
+                active.stretch_started_at_ms = Some(now_ms);
+            }
+            if was_resting {
+                self.skip_rest(now_ms, tx);
+            } else {
+                self.persist_active_checkpoint(now_ms);
+            }
+        }
         if target_screen == Screen::Workout && rest_still_running {
             self.start_phase_timer(now_ms, tx);
         } else if target_screen == Screen::Stretch {
@@ -2875,15 +2941,25 @@ impl State {
         }
     }
 
-    pub fn discard_active_workout(&mut self, now_ms: i64, tx: &mut Tx) {
-        self.cancel_phase_timer();
-        let now_sec = now_ms / 1000;
-        if let Some(active) = &self.active {
-            let session = WorkoutSession {
+    /// Marks the session row closed, keeping the options it was started with even if Today's
+    /// toggles have changed since.
+    fn close_active_session(&mut self, status: &str, now_ms: i64) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let end_ms = active.end_ms_if_closed_at(now_ms);
+        active.ended_at_ms = Some(end_ms);
+        let mut session = self
+            .store
+            .list_workout_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.id == active.session_id)
+            .unwrap_or_else(|| WorkoutSession {
                 id: active.session_id.clone(),
                 location_id: active.location_id.clone(),
                 started_at: active.started_at_ms / 1000,
-                ended_at: Some(now_sec),
+                ended_at: None,
                 target_duration_min: active.target_duration_min,
                 recommended_split: active.recommended_split,
                 chosen_split: active.split_kind,
@@ -2891,10 +2967,16 @@ impl State {
                 include_plyo: self.include_plyo,
                 include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
-                status: "abandoned".into(),
-            };
-            let _ = self.store.upsert_workout_session(&session, now_sec);
-        }
+                status: String::new(),
+            });
+        session.ended_at = Some(end_ms / 1000);
+        session.status = status.into();
+        let _ = self.store.upsert_workout_session(&session, now_ms / 1000);
+    }
+
+    pub fn discard_active_workout(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.cancel_phase_timer();
+        self.close_active_session("abandoned", now_ms);
         self.clear_active_checkpoint();
         self.active = None;
         self.active_recovered = false;
@@ -2909,26 +2991,11 @@ impl State {
         self.cancel_phase_timer();
         self.clear_active_checkpoint();
         self.active_recovered = false;
-        let now_sec = now_ms / 1000;
+        self.close_active_session("completed", now_ms);
         if let Some(active) = &mut self.active {
             active.phase = WorkoutPhase::ActiveSet;
             active.timer_id = 0;
             active.rest_alert_fired = true;
-            let session = WorkoutSession {
-                id: active.session_id.clone(),
-                location_id: active.location_id.clone(),
-                started_at: active.started_at_ms / 1000,
-                ended_at: Some(now_sec),
-                target_duration_min: active.target_duration_min,
-                recommended_split: active.recommended_split,
-                chosen_split: active.split_kind,
-                include_warmup: self.include_warmup,
-                include_plyo: self.include_plyo,
-                include_cardio: self.include_cardio,
-                include_stretch: self.include_stretch,
-                status: "completed".into(),
-            };
-            let _ = self.store.upsert_workout_session(&session, now_sec);
 
             // Build lossless OpenSet v1 export preview
             let domain_blocks = self
@@ -3167,7 +3234,10 @@ impl State {
             .and_then(|b| b.exercises.get(slot_idx))
             .map(|e| e.exercise_id.clone())
         {
-            self.open_exercise_info(ex_id, Some(block_idx), Some(slot_idx), InfoReturn::None, tx);
+            // With a workout in progress, Today's rows only preview the next one, and swaps would
+            // land in the running workout instead. Leave the slot off so Info offers no swap.
+            let slot = self.active.is_none().then_some((block_idx, slot_idx));
+            self.open_exercise_info(ex_id, slot.map(|s| s.0), slot.map(|s| s.1), InfoReturn::None, tx);
         }
     }
 
@@ -3493,6 +3563,8 @@ fn reconcile_active_workout_from_store(
     }
 
     active.timer_id = next_process_timer_id();
+    active.cta_lock_until_ms = 0;
+    active.rest_alert_fired = true;
     if matches!(
         active.phase,
         WorkoutPhase::LongRest | WorkoutPhase::ShortPause
@@ -3518,7 +3590,6 @@ fn build_fallback_active_workout(
     location_equipment: &[LocationEquipment],
     store: &LocalStore,
     session: &WorkoutSession,
-    now_ms: i64,
 ) -> Option<ActiveWorkout> {
     let domain_blocks = store.list_exercise_blocks(&session.id).ok()?;
     if domain_blocks.is_empty() {
@@ -3545,7 +3616,14 @@ fn build_fallback_active_workout(
         all_session_sets.extend(sets);
 
         let slot = if let Some(spec) = catalog.get(&eb.planned_exercise_id) {
-            let e1rm = if spec.is_compound { 135.0 } else { 55.0 };
+            let past_sets: Vec<WorkoutSet> = store
+                .list_exercise_history(&spec.id, 60)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.set)
+                .collect();
+            let e1rm = anyset_engine::best_exercise_e1rm_lb(&spec.id, &past_sets)
+                .unwrap_or(if spec.is_compound { 135.0 } else { 55.0 });
             prescribe_exercise(catalog, spec, location_equipment, e1rm, 2.0)
         } else {
             PrescribedExercise {
@@ -3577,6 +3655,12 @@ fn build_fallback_active_workout(
         });
     }
 
+    let last_set_ms = all_session_sets
+        .iter()
+        .filter_map(|s: &WorkoutSet| s.completed_at)
+        .max()
+        .unwrap_or(session.started_at)
+        * 1000;
     let block_idx = first_incomplete_idx.unwrap_or_else(|| blocks.len().saturating_sub(1));
     let mut active = ActiveWorkout {
         session_id: session.id.clone(),
@@ -3599,21 +3683,22 @@ fn build_fallback_active_workout(
         input_rir: 2.0,
         max_display_weight_lb: None,
         weight_step_lb: 5.0,
-        station_started_at_ms: now_ms,
+        station_started_at_ms: last_set_ms,
         input_distance_m: 0.0,
         distance_step_m: 50.0,
         input_rpe: 8.0,
         hands_free_myo_reps: false,
-        rest_started_at_ms: now_ms,
+        rest_started_at_ms: last_set_ms,
         rest_duration_sec: 90,
         timer_id: next_process_timer_id(),
-        rest_alert_fired: false,
+        rest_alert_fired: true,
         short_pause_burst: 0,
         last_logged_set_id: all_session_sets.last().map(|s| s.id.clone()),
         last_logged_block_idx: Some(block_idx),
         cta_lock_until_ms: 0,
         all_session_sets,
         openset_preview: None,
+        ended_at_ms: None,
     };
     State::sync_inputs_for_current_slot(catalog, location_equipment, &mut active);
     Some(active)
@@ -6084,7 +6169,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_recovery_reconstructs_active_session_without_checkpoint() {
+    fn unreadable_checkpoint_rebuilds_workout_from_logged_sets() {
         let base_ms: i64 = 1_798_600_000_000;
         let now_sec = base_ms / 1000;
         let mut store = LocalStore::open_in_memory("test-fallback").unwrap();
@@ -6161,16 +6246,26 @@ mod tests {
             )
             .unwrap();
 
-        // No active_workout_checkpoint row present!
-        assert!(store.load_active_checkpoint().unwrap().is_none());
+        let relaunch = |store: LocalStore| {
+            State::from_store_with_label_and_platform(
+                load_catalog(),
+                store,
+                base_ms,
+                "Fallback test".into(),
+                default_platform_bridge(),
+            )
+        };
 
-        let state = State::from_store_with_label_and_platform(
-            load_catalog(),
-            store,
-            base_ms,
-            "Fallback test".into(),
-            default_platform_bridge(),
-        );
+        // Without a checkpoint the session may be running on another synced device, or be an old
+        // leftover from before checkpoints existed. It is not offered here.
+        let state = relaunch(store);
+        assert!(state.active.is_none());
+
+        let mut store = state.store;
+        store
+            .save_active_checkpoint("sess-orphan", "workout", r#"{"other":"version"}"#, now_sec)
+            .unwrap();
+        let state = relaunch(store);
         assert_eq!(state.screen, Screen::Today);
         assert!(state.active_recovered);
         let active = state.active.as_ref().expect("recovered fallback active workout");
@@ -6178,5 +6273,134 @@ mod tests {
         assert_eq!(active.all_session_sets.len(), 1);
         assert_eq!(active.blocks[0].logged_sets.len(), 1);
         assert_eq!(active.blocks[0].current_round, 2);
+    }
+
+    fn started_push_workout(base_ms: i64) -> State {
+        let mut tx = Tx::default();
+        let mut state = State::new_in_memory(base_ms);
+        state.include_warmup = false;
+        state.include_stretch = false;
+        state.set_split(SplitKind::Push, base_ms, &mut tx);
+        state.start_workout(base_ms, &mut tx);
+        assert_eq!(state.screen, Screen::Workout);
+        state
+    }
+
+    fn relaunch(state: State, now_ms: i64) -> State {
+        State::from_store_with_label_and_platform(
+            load_catalog(),
+            state.store,
+            now_ms,
+            "Relaunch".into(),
+            default_platform_bridge(),
+        )
+    }
+
+    #[test]
+    fn abandoned_workout_resumes_at_next_set_and_closes_at_last_logged_set() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let two_days_ms = base_ms + 2 * 86_400_000;
+        let mut tx = Tx::default();
+        let mut state = started_push_workout(base_ms);
+        state.log_current_set(base_ms + 60_000, &mut tx);
+        assert_eq!(state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+
+        // The day-old rest is over: go to the next set instead of showing a 48-hour overrun.
+        let mut state = relaunch(state, two_days_ms);
+        assert!(state.active.as_ref().unwrap().is_stale(two_days_ms));
+        state.resume_active_workout(two_days_ms, &mut tx);
+        let active = state.active.as_ref().unwrap();
+        assert_eq!(active.phase, WorkoutPhase::ActiveSet);
+        assert_eq!(active.blocks[0].current_round, 2);
+        assert_eq!(active.station_started_at_ms, two_days_ms);
+
+        // Finishing without another set keeps the workout's real length.
+        let session_id = active.session_id.clone();
+        state.finalize_workout(two_days_ms + 5_000, &mut tx);
+        let session = state
+            .store
+            .list_workout_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .unwrap();
+        assert_eq!(session.status, "completed");
+        assert_eq!(session.ended_at, Some((base_ms + 60_000) / 1000));
+    }
+
+    #[test]
+    fn stepper_changes_survive_relaunch() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let mut tx = Tx::default();
+        let mut state = started_push_workout(base_ms);
+        state.dec_weight(&mut tx);
+        state.inc_reps(&mut tx);
+        let (weight, reps) = {
+            let a = state.active.as_ref().unwrap();
+            (a.input_weight_lb, a.input_reps)
+        };
+        let state = relaunch(state, base_ms + 30_000);
+        let a = state.active.as_ref().unwrap();
+        assert_eq!((a.input_weight_lb, a.input_reps), (weight, reps));
+    }
+
+    #[test]
+    fn today_preview_and_import_cannot_change_the_running_workout() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let mut tx = Tx::default();
+        let state = started_push_workout(base_ms);
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Android Back leaves the workout running and returns to Today.
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.1);
+        assert_eq!(rt.state.screen, Screen::Today);
+        assert!(rt.find("resume_workout_btn").is_some());
+        assert!(rt.find("today_info_0_0").is_some());
+        assert!(rt.find("today_swap_0_0").is_none());
+        rt.state.open_planned_exercise_info(0, 0, &mut tx);
+        rt.frame(0.2);
+        assert!(rt.find("info_swap_btn").is_none());
+
+        let session_id = rt.state.active.as_ref().unwrap().session_id.clone();
+        rt.state.load_sample_conditioning_openset(&mut tx);
+        rt.state.import_and_start_openset(base_ms + 1_000, &mut tx);
+        assert!(rt.state.openset_import_error.is_some());
+        assert_eq!(rt.state.active.as_ref().unwrap().session_id, session_id);
+    }
+
+    #[test]
+    fn discarded_sets_do_not_count_and_session_keeps_its_original_options() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let mut tx = Tx::default();
+        let mut state = started_push_workout(base_ms);
+        state.log_current_set(base_ms + 60_000, &mut tx);
+        let active = state.active.as_ref().unwrap();
+        let session_id = active.session_id.clone();
+        let set_id = active.all_session_sets[0].id.clone();
+
+        state.return_to_today_keeping_session(base_ms + 61_000, &mut tx);
+        state.toggle_stretch(base_ms + 62_000, &mut tx);
+        assert!(state.include_stretch);
+        assert!(state.history.iter().any(|s| s.id == set_id));
+
+        state.discard_active_workout(base_ms + 63_000, &mut tx);
+        assert!(!state.history.iter().any(|s| s.id == set_id));
+        let session = state
+            .store
+            .list_workout_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .unwrap();
+        assert_eq!(session.status, "abandoned");
+        assert!(!session.include_stretch);
+        assert!(relaunch(state, base_ms + 64_000).active.is_none());
     }
 }
