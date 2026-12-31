@@ -226,7 +226,6 @@ pub struct State {
     // Today launchpad preferences
     pub target_duration_min: u16,
     pub split_override: Option<SplitKind>,
-    pub show_more_splits: bool,
     pub include_warmup: bool,
     pub include_plyo: bool,
     pub include_cardio: bool,
@@ -462,7 +461,6 @@ impl State {
             recovery,
             target_duration_min: 45,
             split_override: None,
-            show_more_splits: false,
             include_warmup,
             include_plyo,
             include_cardio,
@@ -1116,15 +1114,7 @@ impl State {
         } else {
             Some(split)
         };
-        if matches!(split, SplitKind::ArmsDelts | SplitKind::ChestBack) {
-            self.show_more_splits = true;
-        }
         self.recompute_plan(now_ms);
-        tx.haptic(Haptic::Selection);
-    }
-
-    pub fn toggle_more_splits(&mut self, tx: &mut Tx) {
-        self.show_more_splits = !self.show_more_splits;
         tx.haptic(Haptic::Selection);
     }
 
@@ -5219,18 +5209,14 @@ mod tests {
             assert_eq!(rt.state.target_duration_min, 90);
             assert_eq!(rt.state.plan.target_duration_min, 90);
 
-            // Expand More splits and select Arms & Delts
+            // All 8 splits (including Arms & Delts and Chest & Back) are directly visible without a toggle
             rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
             rt.frame(0.15);
-            assert!(rt.find("split_arms_delts").is_none());
-            tap(&mut rt, "split_more_toggle", 0.2);
-            assert!(rt.state.show_more_splits);
+            assert!(rt.find("split_more_toggle").is_none());
             assert!(rt.find("split_arms_delts").is_some());
             assert!(rt.find("split_chest_back").is_some());
 
-            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
-            rt.frame(0.25);
-            tap(&mut rt, "split_arms_delts", 0.3);
+            tap(&mut rt, "split_arms_delts", 0.25);
             assert_eq!(rt.state.plan.chosen_split, SplitKind::ArmsDelts);
             assert!(!rt.state.plan.blocks.is_empty());
             assert!(!rt.state.plan.reason_summary.is_empty());

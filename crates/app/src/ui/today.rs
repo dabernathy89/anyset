@@ -491,9 +491,10 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    // 3x2 Split Override keycap grid + expandable More splits row
+    // Split Override keycap grid (3 rows: 3 + 3 + 2, all splits directly visible)
     let mut split_row_1 = row().w_full().gap(6.0);
     let mut split_row_2 = row().w_full().gap(6.0);
+    let mut split_row_3 = row().w_full().gap(6.0);
     for (idx, &(kind, key, label)) in SPLIT_GRID.iter().enumerate() {
         let active = s.plan.chosen_split == kind;
         let btn = split_keycap(key, label, active)
@@ -504,74 +505,20 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             split_row_2 = split_row_2.child(btn);
         }
     }
+    for &(kind, key, label) in &EXTRA_SPLITS {
+        let active = s.plan.chosen_split == kind;
+        split_row_3 = split_row_3.child(
+            split_keycap(key, label, active)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.set_split(kind, now_ms, tx)),
+        );
+    }
 
-    let extra_active = matches!(
-        s.plan.chosen_split,
-        SplitKind::ArmsDelts | SplitKind::ChestBack
-    );
-    let more_open = s.show_more_splits || extra_active;
-    let more_label = if extra_active {
-        format!(
-            "Extra splits · {} active",
-            split_label(s.plan.chosen_split)
-        )
-    } else if more_open {
-        "Hide extra splits ▴".to_string()
-    } else {
-        "More splits: Arms & Delts, Chest & Back ▾".to_string()
-    };
-    let more_toggle = el()
-        .key("split_more_toggle")
-        .role("button")
-        .label(more_label.clone())
-        .focusable(true)
-        .w_full()
-        .h(48.0)
-        .px(10.0)
-        .radius(6.0)
-        .fill(Color::srgb(if more_open {
-            BG_KEYCAP_PRESSED
-        } else {
-            BG_KEYCAP
-        }))
-        .border_sides(
-            [1.0, 1.0, if more_open { 1.0 } else { 3.0 }, 1.0],
-            Color::srgb(if more_open {
-                BORDER_HAIRLINE
-            } else {
-                KEYCAP_LIP
-            }),
-        )
-        .center()
-        .child(
-            text(more_label)
-                .font(sans(13.0, 600.0))
-                .color(Color::srgb(if more_open {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                })),
-        )
-        .on_press(|st: &mut State, tx: &mut Tx| st.toggle_more_splits(tx));
-
-    let mut split_section = col()
+    let split_section = col()
         .w_full()
         .gap(6.0)
         .child(split_row_1)
         .child(split_row_2)
-        .child(more_toggle);
-
-    if more_open {
-        let mut split_row_3 = row().w_full().gap(6.0);
-        for &(kind, key, label) in &EXTRA_SPLITS {
-            let active = s.plan.chosen_split == kind;
-            split_row_3 = split_row_3.child(
-                split_keycap(key, label, active)
-                    .on_press(move |st: &mut State, tx: &mut Tx| st.set_split(kind, now_ms, tx)),
-            );
-        }
-        split_section = split_section.child(split_row_3);
-    }
+        .child(split_row_3);
 
     // 6-option Time Budget row (guaranteed zero overflow at 360dp: 52dp x 48dp each)
     let mut dur_row = row().w_full().gap(4.0);
