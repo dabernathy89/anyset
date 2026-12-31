@@ -756,6 +756,27 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Returns all completed sets ordered chronologically across all history
+    /// (used for recent and all-time e1RM and detraining re-acclimation,
+    /// while `compute_recovery` filters internally to its 7-day rolling window).
+    pub fn list_all_completed_sets(&self) -> Result<Vec<WorkoutSet>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
+             FROM workout_sets
+             WHERE completed_at IS NOT NULL
+             ORDER BY completed_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_workout_set_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn clear_workout_history(&mut self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "DELETE FROM workout_sets; DELETE FROM exercise_blocks; DELETE FROM workout_sessions;",
+        )?;
+        Ok(())
+    }
+
     /// Returns completed non-warmup sets for `exercise_id` ordered most-recent first (across all
     /// history, not limited to 14 days), joined with optional session and location context.
     pub fn list_exercise_history(
@@ -1533,6 +1554,12 @@ mod tests {
         assert_eq!(swap_hist.len(), 1);
         assert_eq!(swap_hist[0].set.id, "s-swap");
         assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
+
+        // list_all_completed_sets returns all completed sets chronologically across >30d
+        // while excluding uncompleted sets (completed_at IS NULL).
+        let all_completed = store.list_all_completed_sets().unwrap();
+        let ids: Vec<&str> = all_completed.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-wu", "s-old", "s-swap", "s-seed"]);
     }
 
     #[test]

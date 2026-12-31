@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use anyset_domain::{
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
     WarmupRampSet, compute_recovery, count_excluded_swaps, display_to_total_load, plan_workout,
-    prescribe_exercise, rank_similar_swaps,
+    prescribe_for_history, rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -230,6 +230,8 @@ pub struct State {
     pub include_plyo: bool,
     pub include_cardio: bool,
     pub include_stretch: bool,
+    pub reacclimation_dismissed: bool,
+    pub bypass_reacclimation: bool,
     pub plan: PlannedWorkout,
     // Active workout (when in Warmup / Workout / Stretch / Summary)
     pub active: Option<ActiveWorkout>,
@@ -266,6 +268,8 @@ pub struct State {
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
     last_keep_screen_on_applied: Option<bool>,
+    #[cfg(target_os = "ios")]
+    last_keep_awake_sent: bool,
     // Issue #19: Exercise preferences, opt-in advanced auto-picks, and swap mode
     pub exercise_preferences: HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
@@ -278,6 +282,12 @@ fn system_now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(1_798_500_000_000)
 }
+
+/// Sync client id stamped on ops recorded by this install.
+#[cfg(target_os = "ios")]
+const PRIMARY_CLIENT_ID: &str = "ios-primary";
+#[cfg(not(target_os = "ios"))]
+const PRIMARY_CLIENT_ID: &str = "android-primary";
 
 fn default_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ANYSET_DB_PATH") {
@@ -296,6 +306,10 @@ fn default_db_path() -> Option<PathBuf> {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
+        // On iOS `HOME` is the app's sandbox container, whose root is read-only on devices.
+        #[cfg(target_os = "ios")]
+        let dir = PathBuf::from(home).join("Library/Application Support/anyset");
+        #[cfg(not(target_os = "ios"))]
         let dir = PathBuf::from(home).join(".local/share/anyset");
         if std::fs::create_dir_all(&dir).is_ok() {
             return Some(dir.join("anyset.sqlite"));
@@ -304,19 +318,31 @@ fn default_db_path() -> Option<PathBuf> {
     None
 }
 
+/// Database path shown in Settings. The iOS sandbox container prefix is long and meaningless to
+/// the user, so it is dropped there.
+fn db_display_path(path: &Path) -> &Path {
+    #[cfg(target_os = "ios")]
+    if let Some(relative) =
+        std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok())
+    {
+        return relative;
+    }
+    path
+}
+
 impl State {
     pub fn new_live() -> Self {
         let now_ms = system_now_ms();
         let (store, db_label) = match default_db_path() {
-            Some(p) => match LocalStore::open(&p, "android-primary") {
-                Ok(s) => (s, format!("SQLite ({})", p.display())),
+            Some(p) => match LocalStore::open(&p, PRIMARY_CLIENT_ID) {
+                Ok(s) => (s, format!("SQLite ({})", db_display_path(&p).display())),
                 Err(_) => (
-                    LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                    LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                     "In-memory fallback".into(),
                 ),
             },
             None => (
-                LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                 "In-memory fallback".into(),
             ),
         };
@@ -413,9 +439,7 @@ impl State {
             .list_location_equipment(&active_location_id)
             .unwrap_or_default();
         let muscle_targets = store.list_muscle_targets().unwrap_or_default();
-        let history = store
-            .list_sets_since(now_sec - 56 * 86_400)
-            .unwrap_or_default();
+        let history = store.list_all_completed_sets().unwrap_or_default();
         let exercise_preferences = store.list_exercise_preferences().unwrap_or_default();
 
         let bool_setting = |store: &LocalStore, key: &str, default: bool| -> bool {
@@ -448,6 +472,7 @@ impl State {
                 allow_supersets: true,
                 exercise_preferences: &exercise_preferences,
                 include_advanced_lifts,
+                bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
             },
         );
@@ -474,6 +499,8 @@ impl State {
             include_plyo,
             include_cardio,
             include_stretch,
+            reacclimation_dismissed: false,
+            bypass_reacclimation: false,
             plan,
             active: None,
             new_band_lb: 25,
@@ -503,6 +530,8 @@ impl State {
             rest_alert_mode,
             keep_screen_on,
             last_keep_screen_on_applied: None,
+            #[cfg(target_os = "ios")]
+            last_keep_awake_sent: false,
             exercise_preferences,
             include_advanced_lifts,
             swap_prefer_mode: false,
@@ -707,7 +736,12 @@ impl State {
             if let Some((timer_id, kind, hands_free)) = alert_to_fire {
                 self.platform
                     .play_timer_alert(timer_id, kind, self.rest_alert_mode);
-                if hands_free && kind == TimerKind::ShortPause {
+                // iOS has no native alert bridge yet, so the completion pulse goes through Rune.
+                let ios_pulse =
+                    cfg!(target_os = "ios") && self.rest_alert_mode != RestAlertMode::Silent;
+                if ios_pulse && kind == TimerKind::LongRest {
+                    tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                } else if kind == TimerKind::ShortPause && (hands_free || ios_pulse) {
                     tx.haptic(Haptic::Impact(ImpactStrength::Medium));
                 }
                 changed = true;
@@ -720,6 +754,14 @@ impl State {
     pub fn poll_runtime(&mut self, now_ms: i64, tx: &mut Tx) -> bool {
         let sync_changed = self.poll_background_sync(now_ms);
         let timer_changed = self.poll_timers(now_ms, tx);
+        #[cfg(target_os = "ios")]
+        {
+            let keep_awake = self.last_keep_screen_on_applied == Some(true);
+            if self.last_keep_awake_sent != keep_awake {
+                self.last_keep_awake_sent = keep_awake;
+                tx.set_keep_awake(keep_awake);
+            }
+        }
         sync_changed || timer_changed
     }
 
@@ -1087,10 +1129,7 @@ impl State {
             .store
             .list_location_equipment(&self.active_location_id)
             .unwrap_or_default();
-        self.history = self
-            .store
-            .list_sets_since(now_sec - 56 * 86_400)
-            .unwrap_or_default();
+        self.history = self.store.list_all_completed_sets().unwrap_or_default();
         self.exercise_preferences = self.store.list_exercise_preferences().unwrap_or_default();
         self.recovery = compute_recovery(&self.catalog, &self.muscle_targets, &self.history, now_sec);
         self.plan = plan_workout(
@@ -1108,6 +1147,7 @@ impl State {
                 allow_supersets: true,
                 exercise_preferences: &self.exercise_preferences,
                 include_advanced_lifts: self.include_advanced_lifts,
+                bypass_reacclimation: self.bypass_reacclimation,
                 now_epoch_sec: now_sec,
             },
         );
@@ -1151,6 +1191,21 @@ impl State {
 
     pub fn set_swap_prefer_mode(&mut self, prefer: bool, tx: &mut Tx) {
         self.swap_prefer_mode = prefer;
+        tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // Re-acclimation after time off (issue #16)
+    // -------------------------------------------------------------------------
+
+    pub fn keep_reentry_loads(&mut self, tx: &mut Tx) {
+        self.reacclimation_dismissed = true;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn use_full_load_reacclimation(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.bypass_reacclimation = true;
+        self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
 
@@ -2108,6 +2163,10 @@ impl State {
                     cap_adaptation: None,
                     use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
                     suggested_band_boost_lb: None,
+                    working_e1rm_lb: None,
+                    all_time_pr_lb: None,
+                    reacclimation_pct: None,
+                    progression_cue: None,
                 }],
                 total_rounds: rounds,
                 current_round: 1,
@@ -2743,6 +2802,8 @@ impl State {
             &self.location_equipment,
             &self.history,
             &self.exercise_preferences,
+            self.now_ms / 1000,
+            self.bypass_reacclimation,
             6,
         );
 
@@ -2760,12 +2821,13 @@ impl State {
                     continue;
                 }
                 if alt.primary_muscles().any(|m| primary.contains(&m)) {
-                    let presc = prescribe_exercise(
+                    let presc = prescribe_for_history(
                         &self.catalog,
                         alt,
                         &self.location_equipment,
-                        if alt.is_compound { 135.0 } else { 55.0 },
-                        2.0,
+                        &self.history,
+                        self.now_ms / 1000,
+                        self.bypass_reacclimation,
                     );
                     cands.push(SwapCandidate {
                         exercise_id: alt.id.clone(),
@@ -2812,15 +2874,13 @@ impl State {
         let Some(spec) = self.catalog.get(new_exercise_id) else {
             return;
         };
-        let default_e1rm = if spec.is_compound { 135.0 } else { 55.0 };
-        let e1rm = anyset_engine::best_exercise_e1rm_lb(new_exercise_id, &self.history)
-            .unwrap_or(default_e1rm);
-        let prescribed = prescribe_exercise(
+        let prescribed = prescribe_for_history(
             &self.catalog,
             spec,
             &self.location_equipment,
-            e1rm,
-            2.0,
+            &self.history,
+            self.now_ms / 1000,
+            self.bypass_reacclimation,
         );
 
         let persist_favorite = self.swap_prefer_mode;
@@ -3153,6 +3213,39 @@ pub fn execution_mode_badge(mode: ExecutionMode) -> &'static str {
     }
 }
 
+fn seed_scene_sets(store: &mut LocalStore, samples: &[(&str, &str, f32, u16, f32, i64)]) {
+    for (i, (id, ex, w, reps, rir, ts)) in samples.iter().enumerate() {
+        let _ = store.upsert_workout_set(
+            &WorkoutSet {
+                id: (*id).into(),
+                block_id: format!("scene-blk-{id}"),
+                exercise_id: (*ex).into(),
+                set_index: i as u16,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(*w),
+                target_reps_min: Some(6),
+                target_reps_max: Some(10),
+                target_rir: Some(*rir),
+                actual_weight_lb: Some(*w),
+                actual_reps: Some(*reps),
+                actual_rir: Some(*rir),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: Some(120),
+                completed_at: Some(*ts),
+            },
+            *ts,
+        );
+    }
+}
+
 pub fn start() {
     #[cfg(target_os = "android")]
     anyset_android_bridge::init_android_runtime(
@@ -3172,6 +3265,46 @@ pub fn start() {
             ("today-history", |s| {
                 s.overlay = Overlay::History;
             }),
+            ("today-cap-note", |s| {
+                s.split_override = Some(SplitKind::ArmsDelts);
+                s.target_duration_min = 90;
+                s.include_stretch = false;
+                s.recompute_plan(s.now_ms);
+                if s.plan.volume_cap_note.is_none() {
+                    for st in s.recovery.muscles.values_mut() {
+                        if matches!(
+                            st.muscle,
+                            MuscleGroup::Biceps
+                                | MuscleGroup::Triceps
+                                | MuscleGroup::Forearms
+                                | MuscleGroup::FrontDelts
+                                | MuscleGroup::SideDelts
+                                | MuscleGroup::RearDelts
+                        ) {
+                            st.weekly_effective_sets = st.weekly_target_sets;
+                        }
+                    }
+                    s.plan = plan_workout(
+                        &s.catalog,
+                        &PlanRequest {
+                            location_equipment: &s.location_equipment,
+                            history: &s.history,
+                            recovery: &s.recovery,
+                            target_duration_min: 90,
+                            split_override: Some(SplitKind::ArmsDelts),
+                            include_warmup: s.include_warmup,
+                            include_plyo: s.include_plyo,
+                            include_cardio: s.include_cardio,
+                            include_stretch: false,
+                            allow_supersets: true,
+                            exercise_preferences: &s.exercise_preferences,
+                            include_advanced_lifts: s.include_advanced_lifts,
+                            bypass_reacclimation: false,
+                            now_epoch_sec: s.now_ms / 1000,
+                        },
+                    );
+                }
+            }),
             ("equipment", |s| s.screen = Screen::EquipmentManager),
             ("workout", |s| {
                 let mut tx = Tx::default();
@@ -3180,6 +3313,36 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("today-reacclimation", |s| {
+                let now_sec = s.now_ms / 1000;
+                let _ = s.store.clear_workout_history();
+                let samples = [
+                    ("ra-sq1", "squat", 275.0, 6, 2.0, now_sec - 18 * 86_400),
+                    ("ra-bp1", "db-bench-press", 130.0, 10, 2.0, now_sec - 18 * 86_400),
+                ];
+                seed_scene_sets(&mut s.store, &samples);
+                s.active_location_id = crate::seed::GYM_LOC_ID.into();
+                s.split_override = Some(SplitKind::Lower);
+                s.recompute_plan(s.now_ms);
+                let mut tx = Tx::default();
+                if !s.plan.blocks.is_empty() {
+                    s.apply_swap(0, 0, "squat", &mut tx);
+                }
+            }),
+            ("info-reacclimation", |s| {
+                let now_sec = s.now_ms / 1000;
+                let _ = s.store.clear_workout_history();
+                let samples = [
+                    ("inf-old", "db-bench-press", 130.0, 10, 2.0, now_sec - 60 * 86_400),
+                    ("inf-mid", "db-bench-press", 110.0, 10, 2.0, now_sec - 21 * 86_400),
+                ];
+                seed_scene_sets(&mut s.store, &samples);
+                s.active_location_id = crate::seed::GYM_LOC_ID.into();
+                s.split_override = Some(SplitKind::Push);
+                s.recompute_plan(s.now_ms);
+                let mut tx = Tx::default();
+                s.open_exercise_info("db-bench-press", None, None, InfoReturn::None, &mut tx);
             }),
         ],
         fonts: BUNDLED_FONTS,
@@ -3527,6 +3690,103 @@ mod tests {
             }
             prev_est = est;
         }
+    }
+
+    #[test]
+    fn today_displays_volume_cap_note_without_overflow_at_360() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::new_in_memory(base_ms);
+        state.split_override = Some(SplitKind::ArmsDelts);
+        state.target_duration_min = 90;
+        state.include_stretch = false;
+        state.recompute_plan(base_ms);
+        // If this equipment preset still had enough accessories to fill 90m, simulate met weekly targets
+        // so the test always asserts the rendered `today_volume_cap_note` widget at 360x800.
+        if state.plan.volume_cap_note.is_none() {
+            for st in state.recovery.muscles.values_mut() {
+                st.weekly_effective_sets = st.weekly_target_sets;
+            }
+            state.plan = plan_workout(
+                &state.catalog,
+                &PlanRequest {
+                    location_equipment: &state.location_equipment,
+                    history: &state.history,
+                    recovery: &state.recovery,
+                    target_duration_min: 90,
+                    split_override: Some(SplitKind::ArmsDelts),
+                    include_warmup: state.include_warmup,
+                    include_plyo: state.include_plyo,
+                    include_cardio: state.include_cardio,
+                    include_stretch: false,
+                    allow_supersets: true,
+                    exercise_preferences: &state.exercise_preferences,
+                    include_advanced_lifts: state.include_advanced_lifts,
+                    bypass_reacclimation: false,
+                    now_epoch_sec: base_ms / 1000,
+                },
+            );
+        }
+        assert!(state.plan.volume_cap_note.is_some());
+
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let note_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("today_volume_cap_note"))
+            .map(|e| e.rect)
+            .expect("today_volume_cap_note should render when volume_cap_note is Some");
+        assert!(note_rect[2] <= 360.0 && note_rect[0] + note_rect[2] <= 360.0);
+        assert!(note_rect[3] > 20.0);
+    }
+
+    #[test]
+    fn warmup_long_exercise_name_keeps_skip_button_on_screen_at_360() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+        tap(&mut rt, "start_workout_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Show the longest exercise name in the catalog as the opening lift
+        let longest = rt
+            .state
+            .catalog
+            .all()
+            .max_by_key(|e| e.name.len())
+            .map(|e| e.id.clone())
+            .unwrap();
+        let active = rt.state.active.as_mut().unwrap();
+        let main_idx = active
+            .blocks
+            .iter()
+            .position(|b| b.role == BlockRole::Main)
+            .unwrap_or(0);
+        active.blocks[main_idx].slots[0].exercise_id = longest;
+        rt.frame(0.2);
+
+        let skip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skip_warmup_btn"))
+            .map(|e| e.rect)
+            .expect("skip_warmup_btn should render");
+        assert!(skip[0] + skip[2] <= 360.0, "Skip overflowed right edge: {skip:?}");
     }
 
     #[test]
@@ -5320,5 +5580,142 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn squat_275x6_prescribes_similar_load_at_13_and_15_days_off_never_default() {
+        use crate::seed::GYM_LOC_ID;
+
+        let t0_sec: i64 = 1_750_000_000;
+        let t0_ms = t0_sec * 1000;
+        let mut state = State::new_in_memory(t0_ms);
+        state.store.clear_workout_history().unwrap();
+        seed_scene_sets(
+            &mut state.store,
+            &[("sq-275", "squat", 275.0, 6, 2.0, t0_sec)],
+        );
+        state.active_location_id = GYM_LOC_ID.into();
+        state.split_override = Some(SplitKind::Lower);
+
+        let prescribe_squat = |st: &mut State| {
+            let mut tx = Tx::default();
+            st.apply_swap(0, 0, "squat", &mut tx);
+            st.plan.blocks[0].exercises[0].clone()
+        };
+
+        // At 13 days off: zero detraining decay, full history preserved via list_all_completed_sets
+        state.recompute_plan((t0_sec + 13 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set at 13 days"
+        );
+        let sq_13 = prescribe_squat(&mut state);
+        assert!(
+            sq_13.working_e1rm_lb.unwrap() > 340.0,
+            "expected ~348 lb e1RM at 13d, got {:?}",
+            sq_13.working_e1rm_lb
+        );
+        assert_eq!(sq_13.reacclimation_pct, None);
+        assert!(
+            sq_13.display_setting_lb >= 245.0,
+            "expected squat working load near 260-275 lb at 13d, got {}",
+            sq_13.display_setting_lb
+        );
+        assert!(state.plan.reacclimation_notice.is_none());
+
+        // At 15 days off: previously DROPPED to 135 lb default because of 14-day truncation bug!
+        // Now history is loaded in full, load stays similar with modest ~1% re-acclimation.
+        state.recompute_plan((t0_sec + 15 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set past 14 days (15d off)"
+        );
+        let sq_15 = prescribe_squat(&mut state);
+        assert!(
+            sq_15.working_e1rm_lb.unwrap() > 335.0,
+            "expected ~346 lb e1RM at 15d, got {:?}",
+            sq_15.working_e1rm_lb
+        );
+        assert!(
+            sq_15.display_setting_lb >= sq_13.display_setting_lb * 0.96
+                && sq_15.display_setting_lb <= sq_13.display_setting_lb,
+            "expected 15d load {} to be similar to 13d load {} (modest decay, never default!)",
+            sq_15.display_setting_lb,
+            sq_13.display_setting_lb
+        );
+        assert_eq!(state.plan.reacclimation_notice.map(|n| n.days_inactive), Some(15));
+
+        // At 28 days off: modest ~7-8% reduction, still way above generic 135 lb default.
+        state.recompute_plan((t0_sec + 28 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set at 28 days off"
+        );
+        let sq_28 = prescribe_squat(&mut state);
+        assert!(
+            sq_28.display_setting_lb > 225.0 && sq_28.display_setting_lb < sq_13.display_setting_lb,
+            "expected modest reduction at 28d (>225 lb), got {} vs 13d {}",
+            sq_28.display_setting_lb,
+            sq_13.display_setting_lb
+        );
+
+        // Also verify weekly recovery volume window stays strictly 7 days (zero fatigue at 15d & 28d).
+        assert_eq!(state.recovery.muscles[&MuscleGroup::Quads].weekly_effective_sets, 0.0);
+
+        // User tapping "Use Full Load" clears re-acclimation scaling while keeping history.
+        let mut tx = Tx::default();
+        state.use_full_load_reacclimation((t0_sec + 28 * 86_400) * 1000, &mut tx);
+        let sq_bypass = prescribe_squat(&mut state);
+        assert_eq!(sq_bypass.reacclimation_pct, None);
+        assert!(
+            sq_bypass.display_setting_lb >= sq_28.display_setting_lb,
+            "bypassing re-acclimation should restore full working load"
+        );
+    }
+
+    #[test]
+    fn today_reacclimation_banner_keep_reentry_and_full_load_flow() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let now_sec = base_ms / 1000;
+        let returning = |days: i64| {
+            let mut state = State::new_in_memory(base_ms);
+            state.store.clear_workout_history().unwrap();
+            seed_scene_sets(
+                &mut state.store,
+                &[("bp", "db-bench-press", 100.0, 10, 2.0, now_sec - days * 86_400)],
+            );
+            state.recompute_plan(base_ms);
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
+            let mut rt = Runtime::new(state, view::view, (412.0, 915.0), env);
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+            rt
+        };
+
+        // Trained recently: no banner
+        assert!(returning(10).find("today_reacclimation_banner").is_none());
+
+        // "Keep Re-Entry" hides the banner and keeps the lighter loads
+        let mut rt = returning(28);
+        assert!(rt.find("today_reacclimation_banner").is_some());
+        tap(&mut rt, "reacclimation_keep_btn", 0.1);
+        assert!(rt.find("today_reacclimation_banner").is_none());
+        assert!(!rt.state.bypass_reacclimation);
+
+        // "Use Full Load" hides the banner and removes the reduction
+        let mut rt = returning(28);
+        tap(&mut rt, "reacclimation_full_load_btn", 0.1);
+        assert!(rt.find("today_reacclimation_banner").is_none());
+        assert!(rt.state.bypass_reacclimation);
+        assert!(rt
+            .state
+            .plan
+            .blocks
+            .iter()
+            .flat_map(|b| &b.exercises)
+            .all(|e| e.reacclimation_pct.is_none()));
     }
 }

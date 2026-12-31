@@ -763,12 +763,43 @@ fn info_sheet(
     let hist = s.exercise_history_summary(exercise_id);
     let now_sec = now_ms / 1000;
     let unit_tag = history_unit_tag(spec);
+    let working_est = spec.and_then(|sp| {
+        anyset_engine::working_exercise_e1rm(
+            exercise_id,
+            &s.history,
+            now_sec,
+            sp.default_rep_max,
+            2.0,
+        )
+    });
+    let working_e1rm = prescribed
+        .and_then(|p| p.working_e1rm_lb)
+        .or_else(|| working_est.as_ref().map(|e| e.working_e1rm_lb));
+    let all_time_pr = prescribed
+        .and_then(|p| p.all_time_pr_lb)
+        .or_else(|| working_est.as_ref().map(|e| e.all_time_pr_lb))
+        .or(hist.best_e1rm_lb);
+    let reaccl_pct = match prescribed {
+        Some(p) => p.reacclimation_pct,
+        None => working_est
+            .as_ref()
+            .and_then(|e| e.reacclimation_pct()),
+    };
+    let progression_cue = prescribed
+        .and_then(|p| p.progression_cue.as_deref())
+        .or_else(|| working_est.as_ref().and_then(|e| e.progression_cue.as_deref()));
 
-    let mut hist_header = row()
+    let e1rm_label = match (working_e1rm, all_time_pr) {
+        (Some(w), Some(pr)) if (pr - w).abs() >= 2.0 => {
+            Some(format!("WORKING {} LB · PR {} LB", format_lb(w.round()), format_lb(pr.round())))
+        }
+        (_, Some(pr)) => Some(format!("BEST {} LB e1RM", format_lb(pr.round()))),
+        _ => None,
+    };
+
+    let mut hist_header = col()
         .w_full()
-        .justify_between()
-        .items_center()
-        .gap(8.0)
+        .gap(2.0)
         .child(
             text(if hist.total_logged_sets > 0 {
                 format!("EXERCISE HISTORY ({} SETS)", hist.total_logged_sets)
@@ -778,11 +809,13 @@ fn info_sheet(
             .font(mono(12.0, 700.0))
             .color(Color::srgb(TEXT_SECONDARY)),
         );
-    if let Some(e1rm) = hist.best_e1rm_lb {
+    if let Some(lbl) = e1rm_label {
         hist_header = hist_header.child(
-            text(format!("BEST {} LB e1RM", format_lb(e1rm)))
+            text(lbl)
+                .key("info_e1rm_summary")
                 .font(mono(12.0, 700.0))
-                .color(Color::srgb(STATE_READY)),
+                .color(Color::srgb(STATE_READY))
+                .wrap(),
         );
     }
 
@@ -791,6 +824,46 @@ fn info_sheet(
         .w_full()
         .gap(6.0)
         .child(hist_header);
+
+    if let Some(pct) = reaccl_pct {
+        let gap_days = working_est
+            .as_ref()
+            .map(|e| e.days_since_last_exposure.floor() as u16)
+            .unwrap_or(15);
+        hist_section = hist_section.child(
+            col()
+                .key("info_progression_note")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                .child(
+                    text(format!("Scaled −{pct}% after {gap_days}-day gap for re-entry"))
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(SOLAR_YELLOW))
+                        .wrap(),
+                ),
+        );
+    } else if let Some(cue) = progression_cue {
+        hist_section = hist_section.child(
+            col()
+                .key("info_progression_note")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_READY))
+                .child(
+                    text(cue.to_string())
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(STATE_READY))
+                        .wrap(),
+                ),
+        );
+    }
 
     if hist.sessions.is_empty() {
         hist_section = hist_section.child(

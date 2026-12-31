@@ -79,6 +79,11 @@ pub fn compute_recovery(
         if set.set_kind == SetKind::Warmup {
             continue;
         }
+        // A myo-rep round is one opening set plus its short-pause mini-bursts, logged as separate
+        // rows. The opening set already credits the round, so bursts add no volume or fatigue.
+        if set.set_kind == SetKind::MyoMini {
+            continue;
+        }
         let age_sec = (now_epoch_sec - completed_at).max(0);
         if age_sec > seven_days_sec {
             continue;
@@ -168,11 +173,131 @@ pub fn compute_recovery(
     }
 }
 
-/// Computes the best recent RIR-normalized e1RM for a specific exercise ID across all locations.
+/// How far back from an exercise's latest session to look for its best recent set.
+const RECENT_BEST_WINDOW_SEC: i64 = 28 * 86_400;
+
+/// Current working strength for one exercise, alongside its all-time peak and any
+/// post-layoff reduction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkingE1rmEstimate {
+    /// `recent_best_e1rm_lb` after the re-acclimation factor.
+    pub working_e1rm_lb: f32,
+    /// Best e1RM in the 28 days up to the latest session of this exercise.
+    pub recent_best_e1rm_lb: f32,
+    /// All-time best e1RM across `history` (preserved for PRs).
+    pub all_time_pr_lb: f32,
+    /// Days since most recent completed working set for this exercise.
+    pub days_since_last_exposure: f32,
+    /// Multiplier applied for detraining re-acclimation (`1.0` = none, `0.85..=1.0` when inactive > 14d).
+    pub reacclimation_factor: f32,
+    /// Human-readable double-progression cue (e.g., "Hit top of rep range last time → step load up if uncapped").
+    pub progression_cue: Option<String>,
+}
+
+impl WorkingE1rmEstimate {
+    /// Whole-percent load reduction being applied, or `None` when there is none.
+    pub fn reacclimation_pct(&self) -> Option<u8> {
+        (self.reacclimation_factor < 0.999).then(|| reduction_pct(self.reacclimation_factor))
+    }
+}
+
+fn reduction_pct(factor: f32) -> u8 {
+    ((1.0 - factor) * 100.0).round().max(1.0) as u8
+}
+
+/// Shown when nothing has been trained for more than two weeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReacclimationNotice {
+    pub days_inactive: u16,
+    pub load_reduction_pct: u8,
+}
+
+/// Best set of one exercise on one day.
+#[derive(Debug, Clone, Copy)]
+struct ExerciseExposure {
+    exp_ts: i64,
+    exp_e1rm: f32,
+    best_reps: u16,
+    best_rir: Option<f32>,
+}
+
+/// Deterministic, continuous, monotonically non-increasing detraining factor:
+/// - `<= 14` days: `1.0` (no decay)
+/// - `14..=21` days: linear `1.0 -> 0.95` (`-5%`)
+/// - `21..=35` days: linear `0.95 -> 0.90` (`-10%`)
+/// - `35..=49` days: linear `0.90 -> 0.85` (`-15%`)
+/// - `> 49` days: clamped floor `0.85`
+pub fn reacclimation_factor_for_days(days_off: f32) -> f32 {
+    if !days_off.is_finite() || days_off <= 14.0 {
+        1.0
+    } else if days_off <= 21.0 {
+        1.0 - 0.05 * ((days_off - 14.0) / 7.0)
+    } else if days_off <= 35.0 {
+        0.95 - 0.05 * ((days_off - 21.0) / 14.0)
+    } else if days_off <= 49.0 {
+        0.90 - 0.05 * ((days_off - 35.0) / 14.0)
+    } else {
+        0.85
+    }
+}
+
+/// Groups an exercise's logged sets by day, newest first. Myo-rep mini-bursts are skipped: they are
+/// rest-pause fragments of the opening set, not sets that show strength on their own.
+fn collect_exercise_exposures(exercise_id: &str, history: &[WorkoutSet]) -> Vec<ExerciseExposure> {
+    let mut by_day: HashMap<i64, ExerciseExposure> = HashMap::new();
+    for set in history {
+        if set.exercise_id != exercise_id
+            || matches!(set.set_kind, SetKind::Warmup | SetKind::MyoMini)
+        {
+            continue;
+        }
+        let Some(completed_at) = set.completed_at else {
+            continue;
+        };
+        let (Some(w), Some(r)) = (set.actual_weight_lb, set.actual_reps) else {
+            continue;
+        };
+        if w <= 0.0 || r == 0 {
+            continue;
+        }
+        let rir = set.actual_rir.unwrap_or(2.0);
+        let e1rm = estimate_e1rm_epley(w, r, rir);
+        if e1rm <= 0.0 {
+            continue;
+        }
+        let day_bucket = completed_at.div_euclid(86_400);
+        by_day
+            .entry(day_bucket)
+            .and_modify(|exp| {
+                exp.exp_ts = exp.exp_ts.max(completed_at);
+                if e1rm > exp.exp_e1rm
+                    || ((e1rm - exp.exp_e1rm).abs() < 1e-4 && r > exp.best_reps)
+                {
+                    exp.exp_e1rm = e1rm;
+                    exp.best_reps = r;
+                    exp.best_rir = set.actual_rir;
+                }
+            })
+            .or_insert(ExerciseExposure {
+                exp_ts: completed_at,
+                exp_e1rm: e1rm,
+                best_reps: r,
+                best_rir: set.actual_rir,
+            });
+    }
+
+    let mut exposures: Vec<ExerciseExposure> = by_day.into_values().collect();
+    exposures.sort_by_key(|e| std::cmp::Reverse(e.exp_ts));
+    exposures
+}
+
+/// Computes the all-time best RIR-normalized e1RM for a specific exercise ID across all locations.
 pub fn best_exercise_e1rm_lb(exercise_id: &str, history: &[WorkoutSet]) -> Option<f32> {
     let mut best: Option<f32> = None;
     for set in history {
-        if set.exercise_id != exercise_id || set.set_kind == SetKind::Warmup {
+        if set.exercise_id != exercise_id
+            || matches!(set.set_kind, SetKind::Warmup | SetKind::MyoMini)
+        {
             continue;
         }
         if let (Some(w), Some(r)) = (set.actual_weight_lb, set.actual_reps) {
@@ -183,4 +308,70 @@ pub fn best_exercise_e1rm_lb(exercise_id: &str, history: &[WorkoutSet]) -> Optio
         }
     }
     best
+}
+
+/// Estimates current working strength as the best e1RM in the 28 days up to the latest session, then
+/// applies bounded detraining re-acclimation after >14 days off.
+///
+/// Best rather than average, so suggestions keep up with steady progress and one bad day doesn't
+/// lower them. The window ends at the latest session rather than today, so a layoff never empties it.
+pub fn working_exercise_e1rm(
+    exercise_id: &str,
+    history: &[WorkoutSet],
+    now_epoch_sec: i64,
+    rep_max_target: u16,
+    target_rir: f32,
+) -> Option<WorkingE1rmEstimate> {
+    let exposures = collect_exercise_exposures(exercise_id, history);
+    let newest = exposures.first()?;
+
+    let all_time_pr_lb = exposures
+        .iter()
+        .map(|e| e.exp_e1rm)
+        .fold(0.0f32, f32::max);
+
+    let recent_best_e1rm_lb = exposures
+        .iter()
+        .take_while(|e| newest.exp_ts - e.exp_ts <= RECENT_BEST_WINDOW_SEC)
+        .map(|e| e.exp_e1rm)
+        .fold(0.0f32, f32::max);
+
+    let days_since_last_exposure = ((now_epoch_sec - newest.exp_ts).max(0) as f32) / 86_400.0;
+    let reacclimation_factor = reacclimation_factor_for_days(days_since_last_exposure);
+    let working_e1rm_lb = recent_best_e1rm_lb * reacclimation_factor;
+
+    let progression_cue = if days_since_last_exposure <= 14.0
+        && newest.best_reps >= rep_max_target
+        && newest.best_rir.unwrap_or(2.0) >= target_rir - 0.5
+    {
+        Some("Hit top of rep range last time → step load up if uncapped".into())
+    } else {
+        None
+    };
+
+    Some(WorkingE1rmEstimate {
+        working_e1rm_lb,
+        recent_best_e1rm_lb,
+        all_time_pr_lb,
+        days_since_last_exposure,
+        reacclimation_factor,
+        progression_cue,
+    })
+}
+
+/// Reports a layoff when no exercise has been trained for 15 days or more.
+pub fn detect_reacclimation(
+    history: &[WorkoutSet],
+    now_epoch_sec: i64,
+) -> Option<ReacclimationNotice> {
+    let newest_completed_ts = history
+        .iter()
+        .filter(|s| s.set_kind != SetKind::Warmup)
+        .filter_map(|s| s.completed_at)
+        .max()?;
+    let days_off = ((now_epoch_sec - newest_completed_ts).max(0) as f32) / 86_400.0;
+    (days_off >= 15.0).then(|| ReacclimationNotice {
+        days_inactive: days_off as u16,
+        load_reduction_pct: reduction_pct(reacclimation_factor_for_days(days_off)),
+    })
 }
