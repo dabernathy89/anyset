@@ -3112,6 +3112,42 @@ pub fn start() {
             ("today-history", |s| {
                 s.overlay = Overlay::History;
             }),
+            ("today-cap-note", |s| {
+                s.split_override = Some(SplitKind::ArmsDelts);
+                s.target_duration_min = 90;
+                s.include_stretch = false;
+                s.recompute_plan(s.now_ms);
+                if s.plan.volume_cap_note.is_none() {
+                    for st in s.recovery.muscles.values_mut() {
+                        if matches!(
+                            st.muscle,
+                            MuscleGroup::Biceps
+                                | MuscleGroup::Triceps
+                                | MuscleGroup::Forearms
+                                | MuscleGroup::FrontDelts
+                                | MuscleGroup::SideDelts
+                                | MuscleGroup::RearDelts
+                        ) {
+                            st.weekly_effective_sets = st.weekly_target_sets;
+                        }
+                    }
+                    s.plan = plan_workout(
+                        &s.catalog,
+                        &PlanRequest {
+                            location_equipment: &s.location_equipment,
+                            history: &s.history,
+                            recovery: &s.recovery,
+                            target_duration_min: 90,
+                            split_override: Some(SplitKind::ArmsDelts),
+                            include_warmup: s.include_warmup,
+                            include_plyo: s.include_plyo,
+                            include_cardio: s.include_cardio,
+                            include_stretch: false,
+                            allow_supersets: true,
+                        },
+                    );
+                }
+            }),
             ("equipment", |s| s.screen = Screen::EquipmentManager),
             ("workout", |s| {
                 let mut tx = Tx::default();
@@ -3467,6 +3503,56 @@ mod tests {
             }
             prev_est = est;
         }
+    }
+
+    #[test]
+    fn today_displays_volume_cap_note_without_overflow_at_360() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::new_in_memory(base_ms);
+        state.split_override = Some(SplitKind::ArmsDelts);
+        state.target_duration_min = 90;
+        state.include_stretch = false;
+        state.recompute_plan(base_ms);
+        // If this equipment preset still had enough accessories to fill 90m, simulate met weekly targets
+        // so the test always asserts the rendered `today_volume_cap_note` widget at 360x800.
+        if state.plan.volume_cap_note.is_none() {
+            for st in state.recovery.muscles.values_mut() {
+                st.weekly_effective_sets = st.weekly_target_sets;
+            }
+            state.plan = plan_workout(
+                &state.catalog,
+                &PlanRequest {
+                    location_equipment: &state.location_equipment,
+                    history: &state.history,
+                    recovery: &state.recovery,
+                    target_duration_min: 90,
+                    split_override: Some(SplitKind::ArmsDelts),
+                    include_warmup: state.include_warmup,
+                    include_plyo: state.include_plyo,
+                    include_cardio: state.include_cardio,
+                    include_stretch: false,
+                    allow_supersets: true,
+                },
+            );
+        }
+        assert!(state.plan.volume_cap_note.is_some());
+
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let note_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("today_volume_cap_note"))
+            .map(|e| e.rect)
+            .expect("today_volume_cap_note should render when volume_cap_note is Some");
+        assert!(note_rect[2] <= 360.0 && note_rect[0] + note_rect[2] <= 360.0);
+        assert!(note_rect[3] > 20.0);
     }
 
     #[test]

@@ -79,6 +79,11 @@ pub fn compute_recovery(
         if set.set_kind == SetKind::Warmup {
             continue;
         }
+        // A myo-rep round is one opening set plus its short-pause mini-bursts, logged as separate
+        // rows. The opening set already credits the round, so bursts add no volume or fatigue.
+        if set.set_kind == SetKind::MyoMini {
+            continue;
+        }
         let age_sec = (now_epoch_sec - completed_at).max(0);
         if age_sec > seven_days_sec {
             continue;
