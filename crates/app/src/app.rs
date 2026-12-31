@@ -3306,8 +3306,9 @@ mod tests {
         // 1) Info sheet: side-by-side Start -> Peak Warm Bone illustrations above muscles/cues
         rt.state.overlay = Overlay::Info {
             exercise_id: "db-bench-press".into(),
-            block_idx: 0,
-            slot_idx: 0,
+            block_idx: Some(0),
+            slot_idx: Some(0),
+            return_to: InfoReturn::None,
         };
         rt.invalidate();
         rt.frame(0.1);
@@ -3378,8 +3379,9 @@ mod tests {
 
         rt.state.overlay = Overlay::Info {
             exercise_id: "db-bench-press".into(),
-            block_idx: 0,
-            slot_idx: 0,
+            block_idx: Some(0),
+            slot_idx: Some(0),
+            return_to: InfoReturn::None,
         };
         rt.invalidate();
         rt.frame(0.7);
