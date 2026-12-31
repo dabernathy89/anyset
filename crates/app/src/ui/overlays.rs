@@ -2453,10 +2453,9 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                         _ => sess.target_duration_min as i64,
                     };
                     let sets_n = set_counts.get(&sess.id).copied().unwrap_or(0);
-                    let overridden = sess.chosen_split != sess.recommended_split;
                     let sid_tap = sess.id.clone();
 
-                    let mut title_row = row().w_full().gap(8.0).items_center().child(
+                    let title_row = row().w_full().gap(8.0).items_center().child(
                         text(split_label(sess.chosen_split))
                             .font(sans(15.0, 700.0))
                             .color(Color::srgb(TEXT_PRIMARY))
@@ -2464,13 +2463,6 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                             .min_w(0.0)
                             .wrap(),
                     );
-                    if overridden {
-                        title_row = title_row.child(
-                            text("OVERRIDE")
-                                .font(mono(10.0, 700.0))
-                                .color(Color::srgb(SAFETY_ORANGE)),
-                        );
-                    }
 
                     scroll_body = scroll_body.child(
                         row()
@@ -2670,9 +2662,9 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                     let age = format_relative_age(trend.last_performed_at, now_sec);
                     let has_trend = trend.points_lb.len() >= 2;
                     let sub_line = if has_trend {
-                        format!("{age} · {} exposures", trend.points_lb.len())
+                        format!("{age} · {} sessions", trend.session_count)
                     } else {
-                        format!("{age} · First exposure")
+                        format!("{age} · First session")
                     };
                     let ex_id_tap = trend.exercise_id.clone();
 
@@ -2809,11 +2801,12 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
     if overridden {
         meta_top = meta_top.child(
             text(format!(
-                "OVERRIDE · REC: {}",
-                split_label(sess.recommended_split).to_uppercase()
+                "Anyset suggested {}",
+                split_label(sess.recommended_split)
             ))
-            .font(mono(11.0, 700.0))
-            .color(Color::srgb(SAFETY_ORANGE)),
+            .key("session_suggested_split")
+            .font(sans(12.0, 500.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
         );
     }
 

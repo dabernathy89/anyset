@@ -803,6 +803,7 @@ mod tests {
 
         let trend = compute_exercise_trend("db-bench-press", &history, now).unwrap();
         assert_eq!(trend.points_lb.len(), 8);
+        assert_eq!(trend.session_count, 10);
         assert_eq!(trend.last_performed_at, now - 86_400 + 120);
         // Oldest of the last 8 points corresponds to day 25 (110 lb x 10 @ 2 RIR -> 154 lb)
         let expected_d25 = estimate_e1rm_epley(110.0, 10, 2.0);

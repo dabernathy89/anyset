@@ -397,6 +397,8 @@ pub struct ExerciseTrendSummary {
     pub best_e1rm_lb: f32,
     pub delta_30d_lb: Option<f32>,
     pub last_performed_at: i64,
+    /// All days this exercise was trained, not just the ones in `points_lb`.
+    pub session_count: usize,
     /// Chronological (oldest -> newest) best-set e1RM points for up to the last 8 training days.
     pub points_lb: Vec<f32>,
 }
@@ -432,6 +434,7 @@ pub fn compute_exercise_trend<'a>(
         best_e1rm_lb: exposures.iter().map(|e| e.exp_e1rm).fold(0.0, f32::max),
         delta_30d_lb,
         last_performed_at: latest.exp_ts,
+        session_count: exposures.len(),
         points_lb: exposures.iter().take(8).rev().map(|e| e.exp_e1rm).collect(),
     })
 }

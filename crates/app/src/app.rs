@@ -5969,6 +5969,7 @@ mod tests {
             }
         );
         assert!(rt.find("session_swap_note_0").is_some());
+        assert!(rt.find("session_suggested_split").is_some());
 
         // Export per-session OpenSet v1 JSON
         tap(&mut rt, "session_share_openset_btn", 0.3);
