@@ -5,6 +5,7 @@ mod assets;
 mod seed;
 mod theme;
 mod ui;
+pub mod units;
 mod view;
 
 pub use app::{State, start};

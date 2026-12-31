@@ -5,8 +5,7 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    Overlay, State, execution_mode_badge, format_lb, is_conditioning_mode, short_unit_label,
-    split_label,
+    Overlay, State, execution_mode_badge, is_conditioning_mode, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
@@ -187,7 +186,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         for (s_idx, ex) in block.exercises.iter().enumerate() {
             let spec = s.catalog.get(&ex.exercise_id);
             let name = spec.map(|e| e.name.as_str()).unwrap_or(&ex.exercise_id);
-            let unit = short_unit_label(spec);
+            let unit = s.units.short_unit_label(spec);
             let prefix = if let Some(lbl) = &block.group_label {
                 format!("{lbl}{}  ", s_idx + 1)
             } else {
@@ -200,7 +199,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                         "{} rounds · {} @ {} {unit}",
                         block.sets,
                         badge,
-                        format_lb(ex.display_setting_lb)
+                        s.units.format_weight_value(ex.display_setting_lb)
                     )
                 } else {
                     format!("{} rounds · {badge}", block.sets)
@@ -211,7 +210,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                     block.sets,
                     ex.reps_min,
                     ex.reps_max,
-                    format_lb(ex.display_setting_lb)
+                    s.units.format_weight_value(ex.display_setting_lb)
                 )
             } else {
                 format!("{}×{}-{} reps", block.sets, ex.reps_min, ex.reps_max)
@@ -222,7 +221,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 ex.cap_adaptation.as_ref().map(|c| {
                     format!(
                         "Capped at {} — {}-{} reps",
-                        format_lb(c.capped_setting_lb),
+                        s.units.format_weight_with_unit(c.capped_setting_lb),
                         c.adapted_reps.0,
                         c.adapted_reps.1
                     )

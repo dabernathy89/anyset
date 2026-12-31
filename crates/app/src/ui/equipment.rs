@@ -6,6 +6,10 @@ use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::app::{Overlay, State, equipment_label, format_lb};
 use crate::assets::equipment_fallback_code;
+use crate::units::{
+    WeightUnit, default_coarse_delta_display, display_step_in_unit, display_weight,
+    equipment_step_presets, plate_max_delta_display, step_in_display_unit, to_canonical_lb,
+};
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
     KEYCAP_LIP, SAFETY_ORANGE, STATE_FATIGUED, STATE_READY, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -48,21 +52,22 @@ fn step_chip(
 
 fn custom_step_chip(
     key: impl Into<String>,
-    custom_value_lb: Option<f32>,
+    custom_value_display: Option<f32>,
+    unit: WeightUnit,
 ) -> El {
     let key_s = key.into();
-    let active = custom_value_lb.is_some();
+    let active = custom_value_display.is_some();
     let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
     let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
     let bottom_lip = if active { 1.0 } else { 3.0 };
     let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
 
-    let a11y_label = match custom_value_lb {
-        Some(v) => format!("Edit custom increment ({} lb)", format_lb(v)),
+    let a11y_label = match custom_value_display {
+        Some(v) => format!("Edit custom increment ({} {})", format_lb(v), unit.short()),
         None => "Custom increment".to_string(),
     };
 
-    let inner = match custom_value_lb {
+    let inner = match custom_value_display {
         Some(v) => col()
             .center()
             .gap(1.0)
@@ -141,35 +146,39 @@ fn editable_pin_keycap(key: impl Into<String>, label: impl Into<String>, active:
 
 fn increment_control_block(
     eq_id: &str,
-    section_label: &str,
-    presets: &[f32],
-    current_step: f32,
+    section_label: String,
+    unit: WeightUnit,
+    is_stack: bool,
+    current_step_lb: f32,
     is_discrete_list: bool,
     now_ms: i64,
 ) -> El {
+    let presets = equipment_step_presets(unit, is_stack);
+    let current_step_disp = display_step_in_unit(current_step_lb, unit);
     let matches_preset = !is_discrete_list
         && presets
             .iter()
-            .any(|&p| (p - current_step).abs() < 0.01);
+            .any(|&p| (p - current_step_disp).abs() < 0.01);
 
     let mut chips = row().w_full().gap(6.0).items_center();
     for &p in presets {
-        let active = !is_discrete_list && (p - current_step).abs() < 0.01;
+        let active = !is_discrete_list && (p - current_step_disp).abs() < 0.01;
         let id_owned = eq_id.to_string();
         let slug = preset_key_slug(p);
+        let canonical_lb = to_canonical_lb(p, unit);
         chips = chips.child(
             step_chip(format!("inc_preset_{eq_id}_{slug}"), format_lb(p), active)
                 .grow(1.0)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.set_equipment_increment(&id_owned, p, now_ms, tx);
+                    st.set_equipment_increment(&id_owned, canonical_lb, now_ms, tx);
                 }),
         );
     }
 
-    let custom_val = (!is_discrete_list && !matches_preset).then_some(current_step);
+    let custom_val = (!is_discrete_list && !matches_preset).then_some(current_step_disp);
     let id_custom = eq_id.to_string();
     chips = chips.child(
-        custom_step_chip(format!("inc_custom_{eq_id}"), custom_val)
+        custom_step_chip(format!("inc_custom_{eq_id}"), custom_val, unit)
             .grow(1.9)
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.open_increment_editor(&id_custom, tx);
@@ -180,7 +189,7 @@ fn increment_control_block(
         .w_full()
         .gap(4.0)
         .child(
-            text(section_label.to_string())
+            text(section_label)
                 .font(mono(11.0, 600.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
@@ -319,9 +328,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         let eq_id_aux = eq_id.clone();
         let title = equipment_label(&eq.equipment_id);
 
-        let subtitle = eq.notes.clone().unwrap_or_else(|| {
-            eq.constraint.load_model_tag().replace('_', " ")
-        });
+        let unit = s.units.weight;
+        let unit_s = unit.short();
+        let unit_u = unit.upper();
+        let subtitle = eq
+            .notes
+            .as_deref()
+            .filter(|n| unit == WeightUnit::Lb || (!n.contains(" lb") && !n.contains(" LB")))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| eq.constraint.load_model_tag().replace('_', " "));
         let eq_icon = s.assets.equipment_image(&eq.equipment_id, 44.0, scale);
 
         let mut card = col()
@@ -416,29 +431,31 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     5.0
                 };
+                let step_disp = step_in_display_unit(step, unit);
                 let is_discrete = discrete_lb.as_ref().is_some_and(|l| !l.is_empty());
                 let cap_summary = if let Some(list) = discrete_lb.as_ref().filter(|l| !l.is_empty())
                 {
                     let joined = list
                         .iter()
-                        .map(|w| format_lb(*w))
+                        .map(|w| s.units.format_weight_value(*w))
                         .collect::<Vec<_>>()
                         .join(" / ");
-                    format!("{joined} lb · discrete list")
+                    format!("{joined} {unit_s} · discrete list")
                 } else if *per_hand {
+                    let pair_disp = display_weight(*max_lb, unit) * 2.0;
                     format!(
-                        "{}–{} lb each ({} lb pair) · {} lb step",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(*max_lb * 2.0),
-                        format_lb(step)
+                        "{}–{} {unit_s} each ({} {unit_s} pair) · {} {unit_s} step",
+                        s.units.format_weight_value(*min_lb),
+                        s.units.format_weight_value(*max_lb),
+                        format_lb(pair_disp),
+                        format_lb(display_step_in_unit(step, unit))
                     )
                 } else {
                     format!(
-                        "{}–{} lb · {} lb step",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(step)
+                        "{}–{} {unit_s} · {} {unit_s} step",
+                        s.units.format_weight_value(*min_lb),
+                        s.units.format_weight_value(*max_lb),
+                        format_lb(display_step_in_unit(step, unit))
                     )
                 };
                 card = card
@@ -456,13 +473,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 keycap(
                                     format!("cap_dec_{}", eq.equipment_id),
-                                    format!("−{} lb", format_lb(step)),
+                                    format!("−{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     44.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_free_weight_cap(&eq_id_dec, -step, now_ms, tx);
+                                    st.adjust_free_weight_cap_in_unit(
+                                        &eq_id_dec, -step_disp, now_ms, tx,
+                                    );
                                 }),
                             )
                             .child(
@@ -476,8 +495,8 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     .center()
                                     .child(
                                         text(format!(
-                                            "MAX {} lb{}",
-                                            format_lb(*max_lb),
+                                            "MAX {} {unit_s}{}",
+                                            s.units.format_weight_value(*max_lb),
                                             if *per_hand { " ea" } else { "" }
                                         ))
                                         .font(mono(13.0, 700.0))
@@ -487,24 +506,27 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 keycap(
                                     format!("cap_inc_{}", eq.equipment_id),
-                                    format!("+{} lb", format_lb(step)),
+                                    format!("+{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     44.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_free_weight_cap(&eq_id_inc, step, now_ms, tx);
+                                    st.adjust_free_weight_cap_in_unit(
+                                        &eq_id_inc, step_disp, now_ms, tx,
+                                    );
                                 }),
                             ),
                     )
                     .child(increment_control_block(
                         &eq.equipment_id,
                         if *per_hand {
-                            "INCREMENT PER HAND (LB)"
+                            format!("INCREMENT PER HAND ({unit_u})")
                         } else {
-                            "WEIGHT INCREMENT (LB)"
+                            format!("WEIGHT INCREMENT ({unit_u})")
                         },
-                        &[1.0, 2.5, 5.0, 10.0],
+                        unit,
+                        false,
                         step,
                         is_discrete,
                         now_ms,
@@ -522,26 +544,27 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     10.0
                 };
+                let step_disp = step_in_display_unit(step, unit);
                 let ratio_label = match pulley_ratio {
                     anyset_domain::PulleyRatio::OneToOne => "Pulley: 1:1",
                     anyset_domain::PulleyRatio::TwoToOne => "Pulley: 2:1 (half)",
                 };
                 let pin_summary = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(pin) => format!("+{} lb pin", format_lb(pin)),
+                    Some(pin) => format!("+{} pin", s.units.format_weight_with_unit(pin)),
                     None => "no pin".to_string(),
                 };
                 let pin_btn_label = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(pin) => format!("Pin: +{} lb", format_lb(pin)),
+                    Some(pin) => format!("Pin: +{}", s.units.format_weight_with_unit(pin)),
                     None => "Pin: None".to_string(),
                 };
                 let eq_id_pin = eq.equipment_id.clone();
                 card = card
                     .child(
                         text(format!(
-                            "Stack {}–{} lb · {} lb step · {pin_summary}",
-                            format_lb(*min_lb),
-                            format_lb(*max_lb),
-                            format_lb(step),
+                            "Stack {}–{} {unit_s} · {} {unit_s} step · {pin_summary}",
+                            s.units.format_weight_value(*min_lb),
+                            s.units.format_weight_value(*max_lb),
+                            format_lb(display_step_in_unit(step, unit)),
                         ))
                         .font(mono(12.0, 500.0))
                         .color(Color::srgb(STATE_READY))
@@ -555,13 +578,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 keycap(
                                     format!("stack_dec_{}", eq.equipment_id),
-                                    format!("−{} lb", format_lb(step)),
+                                    format!("−{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_stack_cap(&eq_id_dec, -step, now_ms, tx);
+                                    st.adjust_stack_cap_in_unit(
+                                        &eq_id_dec, -step_disp, now_ms, tx,
+                                    );
                                 }),
                             )
                             .child(
@@ -574,28 +599,34 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
                                     .center()
                                     .child(
-                                        text(format!("MAX {} lb", format_lb(*max_lb)))
-                                            .font(mono(13.0, 700.0))
-                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                        text(format!(
+                                            "MAX {} {unit_s}",
+                                            s.units.format_weight_value(*max_lb)
+                                        ))
+                                        .font(mono(13.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
                                     ),
                             )
                             .child(
                                 keycap(
                                     format!("stack_inc_{}", eq.equipment_id),
-                                    format!("+{} lb", format_lb(step)),
+                                    format!("+{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_stack_cap(&eq_id_inc, step, now_ms, tx);
+                                    st.adjust_stack_cap_in_unit(
+                                        &eq_id_inc, step_disp, now_ms, tx,
+                                    );
                                 }),
                             ),
                     )
                     .child(increment_control_block(
                         &eq.equipment_id,
-                        "STACK STEP (LB)",
-                        &[5.0, 10.0, 15.0, 20.0],
+                        format!("STACK STEP ({unit_u})"),
+                        unit,
+                        true,
                         step,
                         false,
                         now_ms,
@@ -642,15 +673,16 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     5.0
                 };
-                let max_delta = step.max(25.0);
+                let max_delta = plate_max_delta_display(step, unit);
+                let step_disp = display_step_in_unit(step, unit);
                 card = card
                     .child(
                         text(format!(
-                            "Bar {} lb · Max {} lb · {} lb step ({}/side)",
-                            format_lb(*bar_weight_lb),
-                            format_lb(max_lb),
-                            format_lb(step),
-                            format_lb(step / 2.0),
+                            "Bar {} {unit_s} · Max {} {unit_s} · {} {unit_s} step ({}/side)",
+                            s.units.format_weight_value(*bar_weight_lb),
+                            s.units.format_weight_value(max_lb),
+                            format_lb(step_disp),
+                            format_lb(step_disp / 2.0),
                         ))
                         .font(mono(12.0, 500.0))
                         .color(Color::srgb(TEXT_SECONDARY))
@@ -664,13 +696,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 keycap(
                                     format!("plate_dec_{}", eq.equipment_id),
-                                    format!("−{} lb", format_lb(max_delta)),
+                                    format!("−{} {unit_s}", format_lb(max_delta)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_plate_max(&eq_id_dec, -max_delta, now_ms, tx);
+                                    st.adjust_plate_max_in_unit(
+                                        &eq_id_dec, -max_delta, now_ms, tx,
+                                    );
                                 }),
                             )
                             .child(
@@ -681,28 +715,34 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     .fill(Color::srgb(BG_RECESS))
                                     .center()
                                     .child(
-                                        text(format!("MAX {} lb", format_lb(max_lb)))
-                                            .font(mono(13.0, 700.0))
-                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                        text(format!(
+                                            "MAX {} {unit_s}",
+                                            s.units.format_weight_value(max_lb)
+                                        ))
+                                        .font(mono(13.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
                                     ),
                             )
                             .child(
                                 keycap(
                                     format!("plate_inc_{}", eq.equipment_id),
-                                    format!("+{} lb", format_lb(max_delta)),
+                                    format!("+{} {unit_s}", format_lb(max_delta)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_plate_max(&eq_id_inc, max_delta, now_ms, tx);
+                                    st.adjust_plate_max_in_unit(
+                                        &eq_id_inc, max_delta, now_ms, tx,
+                                    );
                                 }),
                             ),
                     )
                     .child(increment_control_block(
                         &eq.equipment_id,
-                        "MIN JUMP — BOTH SIDES (LB)",
-                        &[1.0, 2.5, 5.0, 10.0],
+                        format!("MIN JUMP — BOTH SIDES ({unit_u})"),
+                        unit,
+                        false,
                         step,
                         false,
                         now_ms,
@@ -716,9 +756,9 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 let max_stack = eq.constraint.max_setting_lb().unwrap_or(0.0);
                 card = card.child(
                     text(format!(
-                        "{} bands · Max stack {} lb",
+                        "{} bands · Max stack {}",
                         bands.len(),
-                        format_lb(max_stack)
+                        s.units.format_weight_with_unit(max_stack)
                     ))
                     .font(mono(12.0, 700.0))
                     .color(Color::srgb(STATE_READY))
@@ -728,7 +768,11 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 for b in bands {
                     let b_id = b.id.clone();
                     let range_txt = match (b.min_lb, b.max_lb) {
-                        (Some(lo), Some(hi)) => format!(" ({}–{} lb)", format_lb(lo), format_lb(hi)),
+                        (Some(lo), Some(hi)) => format!(
+                            " ({}–{} {unit_s})",
+                            s.units.format_weight_value(lo),
+                            s.units.format_weight_value(hi)
+                        ),
                         _ => String::new(),
                     };
                     let color_txt = b
@@ -749,8 +793,8 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .items_center()
                             .child(
                                 text(format!(
-                                    "{} lb{range_txt}{color_txt}",
-                                    format_lb(b.effective_lb)
+                                    "{}{range_txt}{color_txt}",
+                                    s.units.format_weight_with_unit(b.effective_lb)
                                 ))
                                 .font(mono(13.0, 700.0))
                                 .color(Color::srgb(TEXT_PRIMARY))
@@ -769,6 +813,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 }
 
                 // Add new weighted band row
+                let band_delta = default_coarse_delta_display(unit);
                 card = card
                     .child(
                         row()
@@ -776,9 +821,15 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .gap(6.0)
                             .items_center()
                             .child(
-                                keycap("band_new_dec", "−5", false, 42.0).on_press(
-                                    |st: &mut State, tx: &mut Tx| st.adjust_new_band_lb(-5, tx),
-                                ),
+                                keycap(
+                                    "band_new_dec",
+                                    format!("−{}", format_lb(band_delta)),
+                                    false,
+                                    42.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_new_band_in_unit(-band_delta, tx);
+                                }),
                             )
                             .child(
                                 el().grow(1.0)
@@ -788,15 +839,24 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     .fill(Color::srgb(BG_RECESS))
                                     .center()
                                     .child(
-                                        text(format!("{} lb band", s.new_band_lb))
-                                            .font(mono(13.0, 700.0))
-                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                        text(format!(
+                                            "{} band",
+                                            s.units.format_weight_with_unit(s.new_band_lb)
+                                        ))
+                                        .font(mono(13.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
                                     ),
                             )
                             .child(
-                                keycap("band_new_inc", "+5", false, 42.0).on_press(
-                                    |st: &mut State, tx: &mut Tx| st.adjust_new_band_lb(5, tx),
-                                ),
+                                keycap(
+                                    "band_new_inc",
+                                    format!("+{}", format_lb(band_delta)),
+                                    false,
+                                    42.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_new_band_in_unit(band_delta, tx);
+                                }),
                             )
                             .child(
                                 keycap("band_add_btn", "+ Add", false, 42.0).on_press(
@@ -854,12 +914,13 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                 let step = added_weight_increment_lb
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(5.0);
+                let step_disp = step_in_display_unit(step, unit);
                 card = card
                     .child(
                         text(format!(
-                            "Added weight 0–{} lb · {} lb step",
-                            format_lb(max_lb),
-                            format_lb(step),
+                            "Added weight 0–{} {unit_s} · {} {unit_s} step",
+                            s.units.format_weight_value(max_lb),
+                            format_lb(display_step_in_unit(step, unit)),
                         ))
                         .font(mono(12.0, 500.0))
                         .color(Color::srgb(STATE_READY))
@@ -873,14 +934,14 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .child(
                                 keycap(
                                     format!("station_dec_{}", eq.equipment_id),
-                                    format!("−{} lb", format_lb(step)),
+                                    format!("−{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_station_max_added_weight(
-                                        &eq_id_dec, -step, now_ms, tx,
+                                    st.adjust_station_max_added_weight_in_unit(
+                                        &eq_id_dec, -step_disp, now_ms, tx,
                                     );
                                 }),
                             )
@@ -894,30 +955,34 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
                                     .center()
                                     .child(
-                                        text(format!("MAX +{} lb", format_lb(max_lb)))
-                                            .font(mono(13.0, 700.0))
-                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                        text(format!(
+                                            "MAX +{} {unit_s}",
+                                            s.units.format_weight_value(max_lb)
+                                        ))
+                                        .font(mono(13.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
                                     ),
                             )
                             .child(
                                 keycap(
                                     format!("station_inc_{}", eq.equipment_id),
-                                    format!("+{} lb", format_lb(step)),
+                                    format!("+{} {unit_s}", format_lb(step_disp)),
                                     false,
                                     40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.adjust_station_max_added_weight(
-                                        &eq_id_inc, step, now_ms, tx,
+                                    st.adjust_station_max_added_weight_in_unit(
+                                        &eq_id_inc, step_disp, now_ms, tx,
                                     );
                                 }),
                             ),
                     )
                     .child(increment_control_block(
                         &eq.equipment_id,
-                        "ADDED WEIGHT STEP (LB)",
-                        &[1.0, 2.5, 5.0, 10.0],
+                        format!("ADDED WEIGHT STEP ({unit_u})"),
+                        unit,
+                        false,
                         step,
                         false,
                         now_ms,

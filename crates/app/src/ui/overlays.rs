@@ -8,8 +8,11 @@ use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input}
 
 use crate::app::{
     InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
-    history_display_weight_lb, history_unit_tag, muscle_label, pattern_label, short_unit_label,
-    split_label,
+    history_display_weight_lb, muscle_label, pattern_label, split_label,
+};
+use crate::units::{
+    DistanceUnit, WeightUnit, default_coarse_delta_display, display_step_in_unit, display_weight,
+    sheet_pin_presets, sheet_step_presets, to_canonical_lb,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
@@ -595,8 +598,8 @@ fn info_sheet(
                     "{sets_prefix}{}-{} @ {} {} · {} RIR",
                     p.reps_min,
                     p.reps_max,
-                    format_lb(p.display_setting_lb),
-                    short_unit_label(spec),
+                    s.units.format_weight_value(p.display_setting_lb),
+                    s.units.short_unit_label(spec),
                     format_lb(p.target_rir)
                 )
             } else {
@@ -651,10 +654,10 @@ fn info_sheet(
                 .child(
                     text(format!(
                         "Uncapped target was {} {}. Location cap is {} {}, so reps expanded from {}-{} to {}-{} at {} RIR.",
-                        format_lb(cap.uncapped_setting_lb),
-                        short_unit_label(spec),
-                        format_lb(cap.capped_setting_lb),
-                        short_unit_label(spec),
+                        s.units.format_weight_value(cap.uncapped_setting_lb),
+                        s.units.short_unit_label(spec),
+                        s.units.format_weight_value(cap.capped_setting_lb),
+                        s.units.short_unit_label(spec),
                         cap.baseline_reps.0,
                         cap.baseline_reps.1,
                         cap.adapted_reps.0,
@@ -668,8 +671,8 @@ fn info_sheet(
             if let Some(band_lb) = p.suggested_band_boost_lb {
                 cap_box = cap_box.child(
                     text(format!(
-                        "Band boost option: add your {} lb resistance band across your back.",
-                        format_lb(band_lb)
+                        "Band boost option: add your {} resistance band across your back.",
+                        s.units.format_weight_with_unit(band_lb)
                     ))
                     .font(mono(12.0, 600.0))
                     .color(Color::srgb(STATE_READY))
@@ -683,7 +686,7 @@ fn info_sheet(
     // Exercise history (all-time SQLite sessions + cross-location best e1RM)
     let hist = s.exercise_history_summary(exercise_id);
     let now_sec = now_ms / 1000;
-    let unit_tag = history_unit_tag(spec);
+    let unit_tag = s.units.history_unit_tag(spec);
 
     let mut hist_header = row()
         .w_full()
@@ -701,9 +704,13 @@ fn info_sheet(
         );
     if let Some(e1rm) = hist.best_e1rm_lb {
         hist_header = hist_header.child(
-            text(format!("BEST {} LB e1RM", format_lb(e1rm)))
-                .font(mono(12.0, 700.0))
-                .color(Color::srgb(STATE_READY)),
+            text(format!(
+                "BEST {} {} e1RM",
+                s.units.format_weight_value(e1rm),
+                s.units.weight_upper()
+            ))
+            .font(mono(12.0, 700.0))
+            .color(Color::srgb(STATE_READY)),
         );
     }
 
@@ -791,7 +798,7 @@ fn info_sheet(
                 {
                     let disp_w = history_display_weight_lb(w_total, spec);
                     let metric = if disp_w > 0.0 {
-                        format!("{} × {}", format_lb(disp_w), reps)
+                        format!("{} × {}", s.units.format_weight_value(disp_w), reps)
                     } else {
                         format!("BW × {reps}")
                     };
@@ -809,7 +816,7 @@ fn info_sheet(
                 } else {
                     let mut parts = Vec::new();
                     if let Some(d) = ws.actual_distance_m {
-                        parts.push(format!("{}m", format_lb(d)));
+                        parts.push(s.units.format_distance(d));
                     }
                     if let Some(dur) = ws.actual_duration_sec {
                         parts.push(format_mmss_sec(dur));
@@ -944,8 +951,8 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
             let target_str = if cand.prescribed.display_setting_lb > 0.0 {
                 format!(
                     "{} {} × {}-{} reps",
-                    format_lb(cand.prescribed.display_setting_lb),
-                    short_unit_label(spec),
+                    s.units.format_weight_value(cand.prescribed.display_setting_lb),
+                    s.units.short_unit_label(spec),
                     cand.prescribed.reps_min,
                     cand.prescribed.reps_max
                 )
@@ -1418,26 +1425,31 @@ fn sheet_chip(key: impl Into<String>, label: impl Into<String>, active: bool) ->
         )
 }
 
-fn preview_settings_summary(constraint: &EquipmentConstraint, unit_suffix: &str) -> (usize, String) {
+fn preview_settings_summary(
+    constraint: &EquipmentConstraint,
+    unit: WeightUnit,
+    unit_suffix: &str,
+) -> (usize, String) {
     let vals = constraint.available_settings_lb();
     let count = vals.len();
     if vals.is_empty() {
         return (0, "No achievable settings".into());
     }
+    let fmt = |w: f32| format_lb(display_weight(w, unit));
     let formatted = if count <= 7 {
         vals.iter()
-            .map(|w| format_lb(*w))
+            .map(|w| fmt(*w))
             .collect::<Vec<_>>()
             .join(", ")
     } else {
         let head = vals[..4]
             .iter()
-            .map(|w| format_lb(*w))
+            .map(|w| fmt(*w))
             .collect::<Vec<_>>()
             .join(", ");
         let tail = vals[count - 2..]
             .iter()
-            .map(|w| format_lb(*w))
+            .map(|w| fmt(*w))
             .collect::<Vec<_>>()
             .join(", ");
         format!("{head} … {tail}")
@@ -1468,78 +1480,98 @@ fn edit_weight_increment_sheet(
         );
     };
 
-    let current_step = eq.constraint.weight_increment_lb().unwrap_or(5.0);
-    let typed_step = s
+    let unit = s.units.weight;
+    let unit_s = unit.short();
+    let unit_u = unit.upper();
+    let (min_step, max_step) = unit.increment_bounds();
+    let (min_pin, max_pin) = unit.pin_bounds();
+
+    let current_step_lb = eq.constraint.weight_increment_lb().unwrap_or(5.0);
+    let current_step_disp = display_step_in_unit(current_step_lb, unit);
+    let typed_step_disp = s
         .increment_input
         .text
         .trim()
         .parse::<f32>()
         .ok()
-        .filter(|v| v.is_finite() && (0.25..=100.0).contains(v));
+        .filter(|v| v.is_finite() && (min_step..=max_step).contains(v));
 
-    let typed_pin = {
+    let typed_pin_disp = {
         let raw = s.pin_input.text.trim();
         if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
             Some(None)
         } else {
             raw.parse::<f32>()
                 .ok()
-                .filter(|v| v.is_finite() && (0.0..=50.0).contains(v))
-                .map(|v| if v == 0.0 { None } else { Some(v) })
+                .filter(|v| v.is_finite() && (0.0..=max_pin).contains(v))
+                .map(|v| {
+                    if v == 0.0 {
+                        None
+                    } else if v >= min_pin {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
         }
     };
 
-    let (subtitle, presets, unit_suffix, is_plate_loaded, is_stack, current_pin) =
-        match &eq.constraint {
-            EquipmentConstraint::FreeWeight { per_hand: true, .. } => (
-                "Step between dumbbell weights (per hand). Enter any increment from 0.25 to 100 lb.",
-                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
-                " lb ea",
-                false,
-                false,
-                None,
+    let (subtitle, unit_suffix, is_plate_loaded, is_stack, current_pin_lb) = match &eq.constraint {
+        EquipmentConstraint::FreeWeight { per_hand: true, .. } => (
+            format!(
+                "Step between dumbbell weights (per hand). Enter any increment from {} to {} {unit_s}.",
+                format_lb(min_step),
+                format_lb(max_step)
             ),
-            EquipmentConstraint::FreeWeight { .. } => (
-                "Step between weights. Enter any increment from 0.25 to 100 lb.",
-                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
-                " lb",
-                false,
-                false,
-                None,
+            format!(" {unit_s} ea"),
+            false,
+            false,
+            None,
+        ),
+        EquipmentConstraint::FreeWeight { .. } => (
+            format!(
+                "Step between weights. Enter any increment from {} to {} {unit_s}.",
+                format_lb(min_step),
+                format_lb(max_step)
             ),
-            EquipmentConstraint::PlateLoaded { .. } => (
-                "Smallest plate jump, both sides together (e.g. 2.5 lb = two 1.25 lb micro-plates).",
-                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
-                " lb",
-                true,
-                false,
-                None,
+            format!(" {unit_s}"),
+            false,
+            false,
+            None,
+        ),
+        EquipmentConstraint::PlateLoaded { .. } => (
+            format!(
+                "Smallest plate jump, both sides together (e.g. 2.5 {unit_s} = two 1.25 {unit_s} micro-plates)."
             ),
-            EquipmentConstraint::SelectorizedStack { add_on_pin_lb, .. } => (
-                "Weight step between stack plates, plus an optional add-on pin.",
-                vec![5.0f32, 7.5, 10.0, 12.5, 15.0, 20.0],
-                " lb",
-                false,
-                true,
-                add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0),
-            ),
-            EquipmentConstraint::Station { .. } => (
-                "Step between added dip-belt or vest weights.",
-                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
-                " lb",
-                false,
-                false,
-                None,
-            ),
-            EquipmentConstraint::ResistanceBands { .. } => (
-                "Weight increment.",
-                vec![1.0f32, 2.5, 5.0, 10.0],
-                " lb",
-                false,
-                false,
-                None,
-            ),
-        };
+            format!(" {unit_s}"),
+            true,
+            false,
+            None,
+        ),
+        EquipmentConstraint::SelectorizedStack { add_on_pin_lb, .. } => (
+            "Weight step between stack plates, plus an optional add-on pin.".to_string(),
+            format!(" {unit_s}"),
+            false,
+            true,
+            add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0),
+        ),
+        EquipmentConstraint::Station { .. } => (
+            "Step between added dip-belt or vest weights.".to_string(),
+            format!(" {unit_s}"),
+            false,
+            false,
+            None,
+        ),
+        EquipmentConstraint::ResistanceBands { .. } => (
+            "Weight increment.".to_string(),
+            format!(" {unit_s}"),
+            false,
+            false,
+            None,
+        ),
+    };
+    let presets = sheet_step_presets(unit, is_stack);
+    let current_pin_disp = current_pin_lb.map(|p| display_weight(p, unit));
 
     // Quick-pick preset row (split cleanly into 2 rows of 3 if >4 presets so nothing crowds)
     let mut preset_block = col().w_full().gap(6.0);
@@ -1547,17 +1579,18 @@ fn edit_weight_increment_sheet(
         let mut r = row().w_full().gap(6.0).items_center();
         for &val in chunk {
             let eq_id_owned = equipment_id.to_string();
-            let active = (typed_step.unwrap_or(current_step) - val).abs() < 0.01;
+            let active = (typed_step_disp.unwrap_or(current_step_disp) - val).abs() < 0.01;
             let slug = format_lb(val).replace('.', "_");
+            let canonical_lb = to_canonical_lb(val, unit);
             r = r.child(
                 sheet_chip(
                     format!("sheet_inc_preset_{slug}"),
-                    format!("{} lb", format_lb(val)),
+                    format!("{} {unit_s}", format_lb(val)),
                     active,
                 )
                 .grow(1.0)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.set_equipment_increment(&eq_id_owned, val, now_ms, tx);
+                    st.set_equipment_increment(&eq_id_owned, canonical_lb, now_ms, tx);
                 }),
             );
         }
@@ -1579,12 +1612,19 @@ fn edit_weight_increment_sheet(
                 .grow(1.0)
                 .min_w(0.0)
                 .single_line()
-                .placeholder("e.g. 1.25, 2, 2.5, 7.5", Color::srgb(TEXT_SECONDARY))
+                .placeholder(
+                    if unit == WeightUnit::Kg {
+                        "e.g. 0.5, 1.25, 2.5, 5"
+                    } else {
+                        "e.g. 1.25, 2, 2.5, 7.5"
+                    },
+                    Color::srgb(TEXT_SECONDARY),
+                )
                 .color(Color::srgb(TEXT_PRIMARY))
                 .on_edit(|st: &mut State| &mut st.increment_input),
         )
         .child(
-            text("lb")
+            text(unit_s)
                 .font(mono(13.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         );
@@ -1612,11 +1652,11 @@ fn edit_weight_increment_sheet(
         .child(preset_block)
         .child(
             text(if is_plate_loaded {
-                "CUSTOM STEP — BOTH SIDES TOGETHER (LB)"
+                format!("CUSTOM STEP — BOTH SIDES TOGETHER ({unit_u})")
             } else if is_stack {
-                "CUSTOM STACK STEP (LB)"
+                format!("CUSTOM STACK STEP ({unit_u})")
             } else {
-                "CUSTOM INCREMENT (LB)"
+                format!("CUSTOM INCREMENT ({unit_u})")
             })
             .font(mono(11.0, 700.0))
             .color(Color::srgb(TEXT_SECONDARY)),
@@ -1624,10 +1664,10 @@ fn edit_weight_increment_sheet(
         .child(step_input_box);
 
     if is_plate_loaded {
-        let per_side = typed_step.unwrap_or(current_step) / 2.0;
+        let per_side = typed_step_disp.unwrap_or(current_step_disp) / 2.0;
         body = body.child(
             text(format!(
-                "Smallest plate per side: {} lb",
+                "Smallest plate per side: {} {unit_s}",
                 format_lb(per_side)
             ))
             .font(mono(12.0, 500.0))
@@ -1637,7 +1677,7 @@ fn edit_weight_increment_sheet(
     }
 
     if is_stack {
-        let active_pin = typed_pin.unwrap_or(current_pin);
+        let active_pin = typed_pin_disp.unwrap_or(current_pin_disp);
         let mut pin_presets = row().w_full().gap(6.0).items_center();
         let eq_none = equipment_id.to_string();
         pin_presets = pin_presets.child(
@@ -1647,10 +1687,11 @@ fn edit_weight_increment_sheet(
                     st.set_stack_add_on_pin(&eq_none, None, now_ms, tx);
                 }),
         );
-        for val in [2.5f32, 5.0, 7.5] {
+        for &val in sheet_pin_presets(unit) {
             let eq_p = equipment_id.to_string();
             let slug = format_lb(val).replace('.', "_");
             let active = active_pin.is_some_and(|p| (p - val).abs() < 0.01);
+            let canonical_pin_lb = to_canonical_lb(val, unit);
             pin_presets = pin_presets.child(
                 sheet_chip(
                     format!("pin_preset_{slug}"),
@@ -1659,7 +1700,7 @@ fn edit_weight_increment_sheet(
                 )
                 .grow(1.0)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.set_stack_add_on_pin(&eq_p, Some(val), now_ms, tx);
+                    st.set_stack_add_on_pin(&eq_p, Some(canonical_pin_lb), now_ms, tx);
                 }),
             );
         }
@@ -1679,12 +1720,19 @@ fn edit_weight_increment_sheet(
                     .grow(1.0)
                     .min_w(0.0)
                     .single_line()
-                    .placeholder("Blank or 0 for none (e.g. 2.5, 3.3)", Color::srgb(TEXT_SECONDARY))
+                    .placeholder(
+                        if unit == WeightUnit::Kg {
+                            "Blank or 0 for none (e.g. 1.25, 2.5)"
+                        } else {
+                            "Blank or 0 for none (e.g. 2.5, 3.3)"
+                        },
+                        Color::srgb(TEXT_SECONDARY),
+                    )
                     .color(Color::srgb(TEXT_PRIMARY))
                     .on_edit(|st: &mut State| &mut st.pin_input),
             )
             .child(
-                text("lb")
+                text(unit_s)
                     .font(mono(13.0, 700.0))
                     .color(Color::srgb(TEXT_SECONDARY)),
             );
@@ -1701,30 +1749,31 @@ fn edit_weight_increment_sheet(
 
     // Build live preview constraint from current input
     let mut preview_constraint = eq.constraint.clone();
-    if let Some(step) = typed_step {
+    if let Some(step_disp) = typed_step_disp {
+        let step_lb = to_canonical_lb(step_disp, unit);
         match &mut preview_constraint {
             EquipmentConstraint::FreeWeight {
                 increment_lb,
                 discrete_lb,
                 ..
             } => {
-                *increment_lb = step;
+                *increment_lb = step_lb;
                 *discrete_lb = None;
             }
             EquipmentConstraint::PlateLoaded {
                 smallest_plate_pair_lb,
                 ..
             } => {
-                *smallest_plate_pair_lb = step;
+                *smallest_plate_pair_lb = step_lb;
             }
             EquipmentConstraint::SelectorizedStack {
                 increment_lb,
                 add_on_pin_lb,
                 ..
             } => {
-                *increment_lb = step;
-                if let Some(pin_val) = typed_pin {
-                    *add_on_pin_lb = pin_val;
+                *increment_lb = step_lb;
+                if let Some(pin_val_disp) = typed_pin_disp {
+                    *add_on_pin_lb = pin_val_disp.map(|v| to_canonical_lb(v, unit));
                 }
             }
             EquipmentConstraint::Station {
@@ -1732,12 +1781,12 @@ fn edit_weight_increment_sheet(
                 added_weight_increment_lb,
                 ..
             } => {
-                *added_weight_increment_lb = Some(step);
+                *added_weight_increment_lb = Some(step_lb);
             }
             _ => {}
         }
     }
-    let (count, preview_text) = preview_settings_summary(&preview_constraint, unit_suffix);
+    let (count, preview_text) = preview_settings_summary(&preview_constraint, unit, &unit_suffix);
     body = body.child(
         col()
             .w_full()
@@ -1810,12 +1859,105 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             .child(input)
     };
 
+    let units_section = col()
+        .key("settings_units_section")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .child(
+            text("UNITS")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            text("Weight")
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    keycap(
+                        "unit_weight_lb",
+                        "LB (Pounds)",
+                        s.units.weight == WeightUnit::Lb,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_weight_unit(WeightUnit::Lb, tx);
+                    }),
+                )
+                .child(
+                    keycap(
+                        "unit_weight_kg",
+                        "KG (Kilograms)",
+                        s.units.weight == WeightUnit::Kg,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_weight_unit(WeightUnit::Kg, tx);
+                    }),
+                ),
+        )
+        .child(
+            text("Distance & Pace")
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    keycap(
+                        "unit_dist_metric",
+                        "KM / M",
+                        s.units.distance == DistanceUnit::Metric,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_distance_unit(DistanceUnit::Metric, tx);
+                    }),
+                )
+                .child(
+                    keycap(
+                        "unit_dist_imperial",
+                        "MI / FT",
+                        s.units.distance == DistanceUnit::Imperial,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_distance_unit(DistanceUnit::Imperial, tx);
+                    }),
+                ),
+        )
+        .child(
+            text("SkiErg & RowErg always display /500m pace")
+                .font(sans(12.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+
     let mut body = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(10.0)
         .scroll(ScrollSpec::default())
+        .child(units_section)
         .child(
             col()
                 .w_full()
@@ -1946,7 +2088,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             .wrap(),
     );
 
-    modal_shell("settings_sync_sheet", "Sync & Export", insets, body)
+    modal_shell("settings_sync_sheet", "Settings", insets, body)
 }
 
 fn history_sheet(s: &State, insets: SafeInsets) -> El {
@@ -2023,9 +2165,13 @@ fn history_sheet(s: &State, insets: SafeInsets) -> El {
                             .wrap(),
                     )
                     .child(
-                        text(format!("{} lb e1RM  ›", format_lb(e1rm)))
-                            .font(mono(13.0, 700.0))
-                            .color(Color::srgb(STATE_READY)),
+                        text(format!(
+                            "{} {} e1RM  ›",
+                            s.units.format_weight_value(e1rm),
+                            s.units.weight_short()
+                        ))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
                     ),
             );
         }
@@ -2286,9 +2432,9 @@ fn vision_scan_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                             )
                                             .child(
                                                 text(format!(
-                                                    "Confidence {:.0}% · {} lb each",
+                                                    "Confidence {:.0}% · {} each",
                                                     cap.confidence * 100.0,
-                                                    format_lb(*db_cap_lb)
+                                                    s.units.format_weight_with_unit(*db_cap_lb)
                                                 ))
                                                 .font(mono(13.0, 700.0))
                                                 .color(Color::srgb(TEXT_PRIMARY))
@@ -2307,25 +2453,37 @@ fn vision_scan_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                         }),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let db_delta = default_coarse_delta_display(s.units.weight);
+                                let unit_s = s.units.weight_short();
                                 row()
                                     .w_full()
                                     .gap(6.0)
                                     .child(
-                                        keycap("vision_cap_dec", "−5 lb", false, 38.0)
-                                            .grow(1.0)
-                                            .on_press(|st: &mut State, tx: &mut Tx| {
-                                                st.adjust_vision_db_cap(-5.0, tx);
-                                            }),
+                                        keycap(
+                                            "vision_cap_dec",
+                                            format!("−{} {unit_s}", format_lb(db_delta)),
+                                            false,
+                                            38.0,
+                                        )
+                                        .grow(1.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_vision_db_cap(-db_delta, tx);
+                                        }),
                                     )
                                     .child(
-                                        keycap("vision_cap_inc", "+5 lb", false, 38.0)
-                                            .grow(1.0)
-                                            .on_press(|st: &mut State, tx: &mut Tx| {
-                                                st.adjust_vision_db_cap(5.0, tx);
-                                            }),
-                                    ),
-                            ),
+                                        keycap(
+                                            "vision_cap_inc",
+                                            format!("+{} {unit_s}", format_lb(db_delta)),
+                                            false,
+                                            38.0,
+                                        )
+                                        .grow(1.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_vision_db_cap(db_delta, tx);
+                                        }),
+                                    )
+                            }),
                     );
                 }
             }
