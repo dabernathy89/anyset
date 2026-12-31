@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108" role="img" aria-label="Anyset mark">
+  <!-- Upper A chevron (Warm Bone #F0EDE6) -->
+  <path d="M 47 26 L 61 26 L 67.92 54.2 L 57.72 54.2 L 54 39.05 L 50.28 54.2 L 40.08 54.2 Z" fill="#F0EDE6" />
+  <!-- Lower stance feet -->
+  <path d="M 37.24 65.8 L 47.44 65.8 L 44.2 79 L 34 79 Z" fill="#F0EDE6" />
+  <path d="M 60.56 65.8 L 70.76 65.8 L 74 79 L 63.8 79 Z" fill="#F0EDE6" />
+
+  <!-- Loaded Olympic barbell crossbar (Safety Orange #FF5A1F + tactile #8F2C08 lip) -->
+  <rect x="35.3" y="58.4" width="37.4" height="5.4" rx="1.4" fill="#8F2C08" />
+  <rect x="35.3" y="57.0" width="37.4" height="5.4" rx="1.4" fill="#FF5A1F" />
+  <line x1="36.7" y1="57.55" x2="71.3" y2="57.55" stroke="#FF8A5C" stroke-width="0.45" stroke-linecap="round" opacity="0.35" />
+
+  <!-- Left stacked bumper plates -->
+  <rect x="29.0" y="52.7" width="5.3" height="17.2" rx="1.5" fill="#8F2C08" />
+  <rect x="29.0" y="51.1" width="5.3" height="17.2" rx="1.5" fill="#FF5A1F" />
+  <rect x="23.8" y="55.2" width="3.6" height="12.2" rx="1.2" fill="#8F2C08" />
+  <rect x="23.8" y="53.6" width="3.6" height="12.2" rx="1.2" fill="#FF5A1F" />
+
+  <!-- Right stacked bumper plates -->
+  <rect x="73.7" y="52.7" width="5.3" height="17.2" rx="1.5" fill="#8F2C08" />
+  <rect x="73.7" y="51.1" width="5.3" height="17.2" rx="1.5" fill="#FF5A1F" />
+  <rect x="80.6" y="55.2" width="3.6" height="12.2" rx="1.2" fill="#8F2C08" />
+  <rect x="80.6" y="53.6" width="3.6" height="12.2" rx="1.2" fill="#FF5A1F" />
+</svg>
