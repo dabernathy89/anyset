@@ -15,7 +15,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Fetching RepDB/exercise-dataset (sparse: exercises.json, images/flat, images/equipment)..."
 git clone --depth 1 --filter=blob:none --sparse https://github.com/RepDB/exercise-dataset.git "$TMP_DIR/repdb"
-git -C "$TMP_DIR/repdb" sparse-checkout set exercises.json images/flat images/equipment
+git -C "$TMP_DIR/repdb" sparse-checkout set images/flat images/equipment
 
 mkdir -p "$REPO_ROOT/data/sources/repdb/images/flat" "$REPO_ROOT/data/sources/repdb/images/equipment"
 cp "$TMP_DIR/repdb/exercises.json" "$REPO_ROOT/data/sources/repdb/exercises.json"
