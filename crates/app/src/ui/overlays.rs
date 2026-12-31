@@ -1137,7 +1137,7 @@ fn confirm_discard_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> 
     };
     let logged_sets = active.all_session_sets.len();
     let sets_word = if logged_sets == 1 { "set" } else { "sets" };
-    let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
+    let elapsed_sec = ((active.end_ms_if_closed_at(now_ms) - active.started_at_ms) / 1000).max(0);
     let elapsed_str = crate::app::format_mmss(elapsed_sec);
 
     let body = col()

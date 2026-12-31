@@ -290,7 +290,7 @@ impl ActiveWorkout {
 
     /// When the workout ended if it is closed now. One forgotten for hours or days ended at its
     /// last logged set, not when the user got around to closing it.
-    fn end_ms_if_closed_at(&self, now_ms: i64) -> i64 {
+    pub fn end_ms_if_closed_at(&self, now_ms: i64) -> i64 {
         let last_logged = self.last_logged_ms();
         if now_ms - last_logged >= STALE_WORKOUT_IDLE_MS {
             last_logged
