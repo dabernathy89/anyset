@@ -2,6 +2,16 @@
 
 Anyset is an offline-first native Android training app for strength, hypertrophy, cardio, plyometrics, conditioning, and hybrid race prep such as Hyrox. The Android client runs on Anomaly's Rune with Rust and `wgpu`. Cross-device sync uses Cloudflare Durable Objects with embedded SQLite. Workout execution modes follow OpenSet, and gym equipment scanning uses Gemini Decision 2.
 
+## Screenshots
+
+| Today | Active set | Long rest |
+| :---: | :---: | :---: |
+| <img src="assets/screenshots/today.png" alt="Today screen showing muscle recovery gauges, planned Pull workout, and split overrides" width="260"> | <img src="assets/screenshots/workout.png" alt="Active set screen for Arnold Press with per-hand dumbbell weight, rep target, steppers, and Log Set button" width="260"> | <img src="assets/screenshots/rest.png" alt="Long rest timer in Signal Teal with next-set setup preview and RIR adjustment" width="260"> |
+
+| Exercise info | Equipment manager | Exercise swap |
+| :---: | :---: | :---: |
+| <img src="assets/screenshots/info.png" alt="Exercise info sheet with Start and Peak illustrations, equipment weight-cap adaptation, and form cues" width="260"> | <img src="assets/screenshots/equipment.png" alt="Equipment manager for Home Gym with dumbbell weight cap and stackable weighted bands" width="260"> | <img src="assets/screenshots/swap.png" alt="Swap exercise sheet listing ranked alternatives that avoid the dumbbell weight cap" width="260"> |
+
 ## Core principles
 
 - The planner generates each session from your recovery state, location, equipment weight caps, and time budget. You can override any exercise or set in one tap.
