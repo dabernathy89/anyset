@@ -42,6 +42,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
+        Overlay::ConfirmEndWorkout => Some(confirm_end_workout_sheet(s, now_ms, insets)),
         Overlay::Info {
             exercise_id,
             block_idx,
@@ -560,6 +561,95 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, insets: SafeInsets) 
     }
 
     modal_shell("swap_sheet", "Swap Exercise", insets, list)
+}
+
+fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let logged_sets = active.all_session_sets.len();
+    let total_blocks = active.blocks.len();
+    let completed_blocks = active.blocks.iter().filter(|b| b.completed).count();
+    let remaining_blocks = total_blocks.saturating_sub(completed_blocks);
+    let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
+    let elapsed_str = format!("{}:{:02}", elapsed_sec / 60, elapsed_sec % 60);
+
+    let title = if remaining_blocks > 0 {
+        "End workout early?"
+    } else {
+        "End workout?"
+    };
+    let detail = if logged_sets == 0 {
+        "No working sets logged yet. Ending now will finish the session early and take you to the summary."
+    } else if remaining_blocks > 0 {
+        "Your logged sets will be saved to the session summary. Remaining exercises will be skipped."
+    } else {
+        "Your logged sets will be saved and this session will be marked complete."
+    };
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(detail)
+                .font(sans(14.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!(
+                        "{logged_sets} {} · {completed_blocks}/{total_blocks} blocks",
+                        if logged_sets == 1 { "set" } else { "sets" }
+                    ))
+                    .font(mono(13.0, 600.0))
+                    .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(elapsed_str)
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            keycap("cancel_end_workout_btn", "KEEP TRAINING", false, 54.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::None;
+                    tx.haptic(rune::Haptic::Selection);
+                }),
+        )
+        .child(
+            el().key("confirm_end_workout_btn")
+                .role("button")
+                .label("End workout")
+                .focusable(true)
+                .w_full()
+                .h(54.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| st.finalize_workout(now_ms, tx))
+                .child(
+                    text("END WORKOUT")
+                        .font(mono(15.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
+                ),
+        );
+
+    bottom_sheet("confirm_end_workout_sheet", title, insets, body)
 }
 
 fn rir_help_sheet(insets: SafeInsets) -> El {

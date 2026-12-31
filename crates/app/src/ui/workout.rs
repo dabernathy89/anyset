@@ -67,7 +67,10 @@ fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
                 .radius(4.0)
                 .fill(Color::srgb(BG_KEYCAP))
                 .center()
-                .on_press(move |st: &mut State, tx: &mut Tx| st.finalize_workout(now_ms, tx))
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::ConfirmEndWorkout;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                })
                 .child(
                     text("End")
                         .font(sans(12.0, 700.0))

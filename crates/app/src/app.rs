@@ -79,6 +79,7 @@ pub enum Overlay {
     Info { exercise_id: String, block_idx: usize, slot_idx: usize },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
+    ConfirmEndWorkout,
     RirHelp,
     Settings,
 }
@@ -2550,14 +2551,25 @@ mod tests {
         tap(&mut rt, "complete_early_btn", 1.5);
         assert!(rt.state.active.as_ref().unwrap().blocks[0].completed);
 
-        // Finish session -> Summary has OpenSet export + SQLite outbox entries
+        // Finish session -> End requires confirmation; cancelling keeps workout active
         tap(&mut rt, "end_session_btn", 1.6);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        tap(&mut rt, "cancel_end_workout_btn", 1.65);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Confirming End finishes session -> Summary has OpenSet export + SQLite outbox entries
+        tap(&mut rt, "end_session_btn", 1.7);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        tap(&mut rt, "confirm_end_workout_btn", 1.75);
         assert_eq!(rt.state.screen, Screen::Summary);
+        assert_eq!(rt.state.overlay, Overlay::None);
         assert!(rt.state.active.as_ref().unwrap().openset_preview.is_some());
         assert!(!rt.state.store.pending_outbox(100).unwrap().is_empty());
 
         // Done returns cleanly to Today
-        tap(&mut rt, "summary_done_btn", 1.7);
+        tap(&mut rt, "summary_done_btn", 1.8);
         assert_eq!(rt.state.screen, Screen::Today);
     }
 
@@ -3269,8 +3281,16 @@ mod tests {
             other => panic!("expected LongRest StartTimer, got {other:?}"),
         };
 
+        // Tapping End opens confirmation without cancelling active timer or keep-screen-on
         tap(&mut rt, "end_session_btn", 0.8);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(recorder.take_calls().is_empty());
+
+        // Confirming End finishes workout, cancels timer, and clears keep-screen-on
+        tap(&mut rt, "confirm_end_workout_btn", 0.85);
         assert_eq!(rt.state.screen, Screen::Summary);
+        assert_eq!(rt.state.overlay, Overlay::None);
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
         assert_eq!(
             recorder.take_calls(),
@@ -3595,5 +3615,93 @@ mod tests {
             recorder.take_calls().as_slice(),
             [RecordedPlatformCall::StartTimer(spec)] if spec.kind == TimerKind::LongRest
         ));
+    }
+
+    #[test]
+    fn end_workout_requires_confirmation_and_supports_all_dismiss_paths() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Start a workout -> enters Warm-up
+        tap(&mut rt, "split_push", 0.1);
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Warm-up: tapping End opens confirmation without leaving Warm-up; Escape dismisses
+        tap(&mut rt, "end_session_btn", 0.3);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.35);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Move into Active Set and log Set 1 -> enters LongRest
+        tap(&mut rt, "skip_warmup_btn", 0.4);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 2_000) as u64));
+        rt.frame(0.5);
+        tap(&mut rt, "log_set_btn", 0.55);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert_eq!(rt.state.active.as_ref().unwrap().all_session_sets.len(), 1);
+
+        // Dismiss via "KEEP TRAINING" button
+        tap(&mut rt, "end_session_btn", 0.6);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        let (cx, cy) = rt
+            .find("cancel_end_workout_btn")
+            .expect("cancel_end_workout_btn present");
+        let (ex, ey) = rt
+            .find("confirm_end_workout_btn")
+            .expect("confirm_end_workout_btn present");
+        assert!(cx > 0.0 && cx < 412.0 && cy > 0.0 && cy < 915.0);
+        assert!(ex > 0.0 && ex < 412.0 && ey > 0.0 && ey < 915.0);
+        assert!(ey - cy >= 54.0, "confirmation buttons should be clearly separated: cy={cy}, ey={ey}");
+        tap(&mut rt, "cancel_end_workout_btn", 0.65);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert_eq!(rt.state.active.as_ref().unwrap().all_session_sets.len(), 1);
+
+        // Dismiss via Close header button
+        tap(&mut rt, "end_session_btn", 0.7);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        tap(&mut rt, "overlay_close_btn", 0.75);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Dismiss via dimmed backdrop tap
+        tap(&mut rt, "end_session_btn", 0.8);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        tap(&mut rt, "sheet_backdrop", 0.85);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Dismiss via Android Back (Key::Escape)
+        tap(&mut rt, "end_session_btn", 0.9);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.95);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Confirming via "END WORKOUT" finishes the session cleanly
+        tap(&mut rt, "end_session_btn", 1.0);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmEndWorkout);
+        tap(&mut rt, "confirm_end_workout_btn", 1.05);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Summary);
+        assert_eq!(rt.state.active.as_ref().unwrap().all_session_sets.len(), 1);
     }
 }
