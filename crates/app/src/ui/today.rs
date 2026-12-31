@@ -5,8 +5,9 @@ use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{Overlay, State, format_lb, short_unit_label, split_label};
 use crate::theme::{
-    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SUPERSET_VIOLET,
-    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, keycap, mono, primary_cta, recovery_gauge, sans,
+    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO, ICON_SWAP, KEYCAP_LIP,
+    SAFETY_ORANGE, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap,
+    keycap, mono, primary_cta, recovery_gauge, sans,
 };
 
 const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
@@ -227,20 +228,32 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(6.0)
                         .items_center()
                         .child(
-                            keycap(format!("today_info_{b_idx}_{s_idx}"), "Info", false, 36.0)
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.open_planned_exercise_info(b_idx, s_idx, tx);
-                                }),
+                            icon_keycap(
+                                format!("today_info_{b_idx}_{s_idx}"),
+                                &ICON_INFO,
+                                format!("Exercise info for {name}"),
+                                38.0,
+                                18.0,
+                            )
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_planned_exercise_info(b_idx, s_idx, tx);
+                            }),
                         )
                         .child(
-                            keycap(format!("today_swap_{b_idx}_{s_idx}"), "Swap", false, 36.0)
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.overlay = Overlay::Swap {
-                                        block_idx: b_idx,
-                                        slot_idx: s_idx,
-                                    };
-                                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                                }),
+                            icon_keycap(
+                                format!("today_swap_{b_idx}_{s_idx}"),
+                                &ICON_SWAP,
+                                format!("Swap {name}"),
+                                38.0,
+                                18.0,
+                            )
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.overlay = Overlay::Swap {
+                                    block_idx: b_idx,
+                                    slot_idx: s_idx,
+                                };
+                                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                            }),
                         ),
                 );
             card = card.child(row_el);
