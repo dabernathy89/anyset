@@ -8,17 +8,18 @@ use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input}
 
 use crate::app::{
     InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
-    history_display_weight_lb, history_unit_tag, muscle_label, pattern_label, short_unit_label,
-    split_label,
+    history_display_weight_lb, history_unit_tag, matches_equipment_filter, muscle_label,
+    pattern_label, short_unit_label, split_label,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
-    SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
-    bone_faceplate, header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate,
-    thumbnail_faceplate,
+    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP,
+    SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY,
+    TEXT_SECONDARY, bone_faceplate, header_keycap, keycap, mono, primary_cta, sans,
+    start_peak_faceplate, thumbnail_faceplate,
 };
+use crate::ui::equipment::{category_filter_grid, equipment_search_bar};
 
 #[derive(Clone, Copy)]
 struct SafeInsets {
@@ -81,8 +82,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
 
 fn close_overlay_btn() -> El {
     header_keycap("overlay_close_btn", "Close").on_press(|st: &mut State, tx: &mut Tx| {
-        st.overlay = Overlay::None;
-        tx.haptic(rune::Haptic::Selection);
+        st.dismiss_current_overlay(tx);
     })
 }
 
@@ -157,8 +157,7 @@ fn bottom_sheet_with_header_actions(
         .key(key)
         .role("dialog")
         .modal_tx(false, |st: &mut State, tx: &mut Tx| {
-            st.overlay = Overlay::None;
-            tx.haptic(rune::Haptic::Selection);
+            st.dismiss_current_overlay(tx);
         })
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
@@ -172,8 +171,7 @@ fn bottom_sheet_with_header_actions(
                 .w_full()
                 .grow(1.0)
                 .on_press(|st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::None;
-                    tx.haptic(rune::Haptic::Selection);
+                    st.dismiss_current_overlay(tx);
                 }),
         )
         .child(
@@ -1096,8 +1094,7 @@ fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             keycap("cancel_end_workout_btn", "KEEP TRAINING", false, 54.0)
                 .w_full()
                 .on_press(|st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::None;
-                    tx.haptic(rune::Haptic::Selection);
+                    st.dismiss_current_overlay(tx);
                 }),
         )
         .child(
@@ -1158,66 +1155,226 @@ fn location_picker_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     let can_delete = s.locations.len() > 1;
     let mut list = col()
         .w_full()
-        .max_h(340.0)
+        .max_h(440.0)
         .min_h(0.0)
         .gap(8.0)
         .scroll(ScrollSpec::default());
 
     for loc in &s.locations {
         let id = loc.id.clone();
+        let id_rename = loc.id.clone();
+        let id_default = loc.id.clone();
         let id_del = loc.id.clone();
         let active = loc.id == s.active_location_id;
-        let mut r = row()
+        let is_renaming = s.renaming_location_id.as_deref() == Some(loc.id.as_str());
+
+        let slab_border = if active || is_renaming {
+            SAFETY_ORANGE
+        } else {
+            BORDER_HAIRLINE
+        };
+
+        let mut slab = col()
             .key(format!("loc_row_{}", loc.id))
             .w_full()
-            .gap(6.0)
-            .items_center()
-            .child(
-                keycap(
-                    format!("loc_pick_{}", loc.id),
-                    format!("{}{}", loc.name, if active { "  ✓" } else { "" }),
-                    active,
-                    48.0,
+            .px(10.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(slab_border));
+
+        if is_renaming {
+            slab = slab
+                .child(
+                    text("RENAME LOCATION")
+                        .key(format!("loc_rename_lbl_{}", loc.id))
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
                 )
-                .grow(1.0)
-                .on_press(move |st: &mut State, tx: &mut Tx| st.select_location(&id, now_ms, tx)),
-            );
-        if can_delete {
-            r = r.child(
-                el().key(format!("loc_del_{}", loc.id))
-                    .role("button")
-                    .label(format!("Delete {}", loc.name))
-                    .focusable(true)
-                    .h(48.0)
-                    .px(12.0)
-                    .radius(6.0)
-                    .fill(Color::srgb(BG_RECESS))
-                    .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
-                    .center()
+                .child(
+                    el().key(format!("loc_rename_box_{}", loc.id))
+                        .w_full()
+                        .h(48.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_CANVAS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+                        .items_center()
+                        .child(
+                            text_input(&s.rename_location_input, sans(15.0, 600.0))
+                                .key("loc_rename_input")
+                                .label("Location name")
+                                .w_full()
+                                .single_line()
+                                .placeholder("Location name", Color::srgb(TEXT_SECONDARY))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .on_edit(|st: &mut State| &mut st.rename_location_input),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(format!("loc_rename_actions_{}", loc.id))
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            el().key("loc_rename_save_btn")
+                                .role("button")
+                                .label("Save location name")
+                                .focusable(true)
+                                .grow(1.2)
+                                .min_w(0.0)
+                                .h(44.0)
+                                .px(10.0)
+                                .radius(6.0)
+                                .fill(Color::srgb(SAFETY_ORANGE))
+                                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                                .center()
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.commit_rename_location(now_ms, tx);
+                                })
+                                .child(
+                                    text("Save")
+                                        .font(sans(13.0, 700.0))
+                                        .color(Color::srgb(BG_CANVAS)),
+                                ),
+                        )
+                        .child(
+                            keycap("loc_rename_cancel_btn", "Cancel", false, 44.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_press(|st: &mut State, tx: &mut Tx| {
+                                    st.cancel_rename_location(tx);
+                                }),
+                        ),
+                );
+        } else {
+            let mut top_row = row()
+                .key(format!("loc_top_row_{}", loc.id))
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    keycap(
+                        format!("loc_pick_{}", loc.id),
+                        format!("{}{}", loc.name, if active { "  ✓" } else { "" }),
+                        active,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.delete_location_by_id(&id_del, now_ms, tx);
-                    })
-                    .child(
-                        text("Delete")
-                            .font(sans(12.0, 700.0))
-                            .color(Color::srgb(STATE_FATIGUED)),
-                    ),
-            );
+                        st.select_location(&id, now_ms, tx);
+                    }),
+                );
+
+            if loc.is_default {
+                top_row = top_row.child(
+                    el().key(format!("loc_default_badge_{}", loc.id))
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(4.0)
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_READY))
+                        .center()
+                        .child(
+                            text("DEFAULT")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(STATE_READY)),
+                        ),
+                );
+            }
+
+            let mut action_row = row()
+                .key(format!("loc_actions_{}", loc.id))
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    keycap(format!("loc_rename_{}", loc.id), "Rename", false, 44.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.start_rename_location(&id_rename, tx);
+                        }),
+                );
+
+            if !loc.is_default {
+                action_row = action_row.child(
+                    keycap(
+                        format!("loc_set_default_{}", loc.id),
+                        "Set Default",
+                        false,
+                        44.0,
+                    )
+                    .grow(1.2)
+                    .min_w(0.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_default_location(&id_default, now_ms, tx);
+                    }),
+                );
+            }
+
+            if can_delete {
+                action_row = action_row.child(
+                    el().key(format!("loc_del_{}", loc.id))
+                        .role("button")
+                        .label(format!("Delete {}", loc.name))
+                        .focusable(true)
+                        .h(44.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_KEYCAP))
+                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.delete_location_by_id(&id_del, now_ms, tx);
+                        })
+                        .child(
+                            text("Delete")
+                                .font(sans(12.0, 700.0))
+                                .color(Color::srgb(STATE_FATIGUED)),
+                        ),
+                );
+            }
+
+            slab = slab.child(top_row).child(action_row);
         }
-        list = list.child(r);
+
+        list = list.child(slab);
     }
+
+    let is_any_renaming = s.renaming_location_id.is_some();
+    let create_loc_btn = if is_any_renaming {
+        keycap("loc_new_btn", "+ CREATE NEW LOCATION", false, 48.0)
+            .w_full()
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.renaming_location_id = None;
+                st.rename_location_input = rune::TextEdit::default();
+                st.overlay = Overlay::NewLocation;
+                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+            })
+    } else {
+        primary_cta("loc_new_btn", "+ CREATE NEW LOCATION", false).on_press(
+            |st: &mut State, tx: &mut Tx| {
+                st.renaming_location_id = None;
+                st.rename_location_input = rune::TextEdit::default();
+                st.overlay = Overlay::NewLocation;
+                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+            },
+        )
+    };
 
     let footer = col()
         .w_full()
         .gap(8.0)
         .child(
-            primary_cta("loc_new_btn", "+ CREATE NEW LOCATION", false).on_press(
-                |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::NewLocation;
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                },
-            ),
+            text("DEFAULT location opens automatically on launch.")
+                .font(mono(11.0, 500.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
         )
+        .child(create_loc_btn)
         .child(
             keycap("loc_manage_eq", "Edit Active Gym Equipment →", false, 46.0)
                 .w_full()
@@ -1230,7 +1387,7 @@ fn location_picker_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         insets,
         col()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(list)
             .child(footer),
     )
@@ -1309,6 +1466,47 @@ fn add_equipment_sheet(s: &State, now_ms: i64, scale: f32, insets: SafeInsets) -
         .map(|e| e.equipment_id.as_str())
         .collect();
 
+    let remaining_templates: Vec<_> = EQUIPMENT_CATALOG
+        .iter()
+        .filter(|tmpl| !existing.contains(tmpl.id))
+        .collect();
+    let remaining_count = remaining_templates.len();
+    let filtered_templates: Vec<_> = remaining_templates
+        .into_iter()
+        .filter(|tmpl| {
+            matches_equipment_filter(
+                tmpl.id,
+                tmpl.name,
+                Some(tmpl.summary),
+                &s.add_eq_search.text,
+                s.add_eq_category,
+            )
+        })
+        .collect();
+    let filtered_count = filtered_templates.len();
+
+    let filter_header = col()
+        .w_full()
+        .gap(8.0)
+        .child(equipment_search_bar(
+            &s.add_eq_search,
+            "add_eq_search_input",
+            "add_eq_search_clear",
+            true,
+        ))
+        .child(category_filter_grid(
+            s.add_eq_category,
+            "add_eq_cat",
+            true,
+        ))
+        .child(
+            text(format!(
+                "Showing {filtered_count} of {remaining_count} available to add"
+            ))
+            .font(mono(11.0, 600.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+
     let mut list = col()
         .w_full()
         .grow(1.0)
@@ -1316,80 +1514,120 @@ fn add_equipment_sheet(s: &State, now_ms: i64, scale: f32, insets: SafeInsets) -
         .gap(8.0)
         .scroll(ScrollSpec::default());
 
-    let mut last_cat = "";
-    let mut added_any = false;
-    for tmpl in EQUIPMENT_CATALOG {
-        if existing.contains(tmpl.id) {
-            continue;
-        }
-        added_any = true;
-        if tmpl.category != last_cat {
-            last_cat = tmpl.category;
-            list = list.child(
-                text(tmpl.category.to_uppercase())
-                    .font(mono(11.0, 700.0))
-                    .color(Color::srgb(SAFETY_ORANGE)),
-            );
-        }
-        let eq_id = tmpl.id;
-        let icon = s.assets.equipment_image(eq_id, 42.0, scale);
-        list = list.child(
-            row()
-                .key(format!("add_eq_row_{eq_id}"))
-                .w_full()
-                .px(10.0)
-                .py(10.0)
-                .gap(10.0)
-                .radius(6.0)
-                .fill(Color::srgb(BG_RECESS))
-                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
-                .justify_between()
-                .items_center()
-                .child(thumbnail_faceplate(
-                    format!("add_eq_icon_{eq_id}"),
-                    icon.as_ref(),
-                    equipment_fallback_code(eq_id),
-                    format!("{} icon", tmpl.name),
-                    42.0,
-                ))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(tmpl.name)
-                                .font(sans(15.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY))
-                                .wrap(),
-                        )
-                        .child(
-                            text(tmpl.summary)
-                                .font(sans(12.0, 400.0))
-                                .color(Color::srgb(TEXT_SECONDARY))
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    keycap(format!("add_eq_btn_{eq_id}"), "+ Add", false, 38.0).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            st.add_equipment_to_location(eq_id, now_ms, tx);
-                        },
-                    ),
-                ),
-        );
-    }
-
-    if !added_any {
+    if remaining_count == 0 {
         list = list.child(
             text("Every equipment item in the catalog is already added to this location.")
                 .font(sans(14.0, 500.0))
                 .color(Color::srgb(STATE_READY))
                 .wrap(),
         );
+    } else if filtered_templates.is_empty() {
+        let query = s.add_eq_search.text.trim();
+        let empty_title = if !query.is_empty() {
+            format!("No equipment matches \"{query}\"")
+        } else {
+            format!("No equipment left in {}", s.add_eq_category.label())
+        };
+        list = list.child(
+            col()
+                .key("add_eq_filter_empty")
+                .w_full()
+                .px(14.0)
+                .py(18.0)
+                .gap(10.0)
+                .radius(8.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text(empty_title)
+                        .font(sans(15.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text("Clear filters to browse all remaining equipment.")
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    keycap("add_eq_clear_filters_btn", "Clear Filters", false, 48.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.clear_add_eq_filters(tx);
+                        }),
+                ),
+        );
+    } else {
+        let mut last_cat = "";
+        for tmpl in filtered_templates {
+            if tmpl.category != last_cat {
+                last_cat = tmpl.category;
+                list = list.child(
+                    text(tmpl.category.to_uppercase())
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
+                );
+            }
+            let eq_id = tmpl.id;
+            let icon = s.assets.equipment_image(eq_id, 42.0, scale);
+            list = list.child(
+                row()
+                    .key(format!("add_eq_row_{eq_id}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .justify_between()
+                    .items_center()
+                    .child(thumbnail_faceplate(
+                        format!("add_eq_icon_{eq_id}"),
+                        icon.as_ref(),
+                        equipment_fallback_code(eq_id),
+                        format!("{} icon", tmpl.name),
+                        42.0,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(tmpl.name)
+                                    .font(sans(15.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            )
+                            .child(
+                                text(tmpl.summary)
+                                    .font(sans(12.0, 400.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        keycap(format!("add_eq_btn_{eq_id}"), "+ Add", false, 44.0).on_press(
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.add_equipment_to_location(eq_id, now_ms, tx);
+                            },
+                        ),
+                    ),
+            );
+        }
     }
 
-    modal_shell("add_equipment_sheet", "Add Equipment", insets, list)
+    let content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(filter_header)
+        .child(list);
+
+    modal_shell("add_equipment_sheet", "Add Equipment", insets, content)
 }
 
 fn sheet_chip(key: impl Into<String>, label: impl Into<String>, active: bool) -> El {

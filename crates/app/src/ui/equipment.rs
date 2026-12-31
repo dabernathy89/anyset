@@ -2,9 +2,11 @@
 //! add/remove equipment, typed load caps, and independent weighted-band settings.
 
 use anyset_domain::EquipmentConstraint;
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
 
-use crate::app::{Overlay, State, equipment_label, format_lb};
+use crate::app::{
+    EquipmentFilterCategory, Overlay, State, equipment_label, format_lb, matches_equipment_filter,
+};
 use crate::assets::equipment_fallback_code;
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
@@ -187,6 +189,123 @@ fn increment_control_block(
         .child(chips)
 }
 
+pub fn equipment_search_bar(
+    edit: &TextEdit,
+    input_key: &'static str,
+    clear_key: &'static str,
+    is_add_modal: bool,
+) -> El {
+    let mut bar = row()
+        .w_full()
+        .h(48.0)
+        .pl(12.0)
+        .pr(if edit.text.is_empty() { 12.0 } else { 4.0 })
+        .gap(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .items_center()
+        .child(
+            text_input(edit, sans(14.0, 500.0))
+                .key(input_key)
+                .label(if is_add_modal {
+                    "Search equipment to add"
+                } else {
+                    "Search equipment"
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .placeholder("Search equipment…", Color::srgb(TEXT_SECONDARY))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .on_edit(move |st: &mut State| {
+                    if is_add_modal {
+                        &mut st.add_eq_search
+                    } else {
+                        &mut st.eq_search
+                    }
+                }),
+        );
+
+    if !edit.text.is_empty() {
+        bar = bar.child(
+            el().key(clear_key)
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .w(40.0)
+                .h(40.0)
+                .radius(6.0)
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    if is_add_modal {
+                        st.clear_add_eq_search(tx);
+                    } else {
+                        st.clear_eq_search(tx);
+                    }
+                })
+                .child(
+                    text("×")
+                        .font(mono(18.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        );
+    }
+
+    bar
+}
+
+pub fn category_filter_grid(
+    selected: EquipmentFilterCategory,
+    key_prefix: &'static str,
+    is_add_modal: bool,
+) -> El {
+    let build_row = |cats: &[EquipmentFilterCategory]| -> El {
+        let mut r = row().w_full().gap(6.0).items_center();
+        for &cat in cats {
+            let active = selected == cat;
+            let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+            let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+            let bottom_lip = if active { 1.0 } else { 3.0 };
+            let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+            let key = format!("{key_prefix}_{}", cat.key_suffix());
+            r = r.child(
+                el().key(key)
+                    .role("button")
+                    .label(cat.label())
+                    .focusable(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(44.0)
+                    .px(4.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(fill))
+                    .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+                    .center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        if is_add_modal {
+                            st.set_add_eq_category(cat, tx);
+                        } else {
+                            st.set_eq_category(cat, tx);
+                        }
+                    })
+                    .child(
+                        text(cat.label())
+                            .font(sans(12.0, 700.0))
+                            .color(Color::srgb(fg)),
+                    ),
+            );
+        }
+        r
+    };
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(build_row(&EquipmentFilterCategory::ALL[0..3]))
+        .child(build_row(&EquipmentFilterCategory::ALL[3..6]))
+}
+
 pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
     let scale = cx.env().scale;
@@ -262,6 +381,42 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         ),
     );
 
+    let total_count = s.location_equipment.len();
+    let available_count = s.location_equipment.iter().filter(|e| e.available).count();
+    let filtered_equipment: Vec<_> = s
+        .location_equipment
+        .iter()
+        .filter(|eq| {
+            let title = equipment_label(&eq.equipment_id);
+            matches_equipment_filter(
+                &eq.equipment_id,
+                title,
+                eq.notes.as_deref(),
+                &s.eq_search.text,
+                s.eq_category,
+            )
+        })
+        .collect();
+    let filtered_count = filtered_equipment.len();
+
+    let filter_header = col()
+        .w_full()
+        .gap(8.0)
+        .child(equipment_search_bar(
+            &s.eq_search,
+            "eq_search_input",
+            "eq_search_clear",
+            false,
+        ))
+        .child(category_filter_grid(s.eq_category, "eq_cat", false))
+        .child(
+            text(format!(
+                "{available_count} of {total_count} on · Showing {filtered_count}"
+            ))
+            .font(mono(11.0, 600.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        );
+
     let mut list = col()
         .key("eq_scroll")
         .w_full()
@@ -309,9 +464,62 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                     ),
                 ),
         );
+    } else if filtered_equipment.is_empty() {
+        let query = s.eq_search.text.trim();
+        let empty_title = if !query.is_empty() {
+            format!("No equipment matches \"{query}\"")
+        } else {
+            format!("No equipment in {}", s.eq_category.label())
+        };
+        let empty_hint = if !query.is_empty() && s.eq_category != EquipmentFilterCategory::All {
+            format!(
+                "Try clearing the \"{}\" filter or searching all equipment.",
+                s.eq_category.label()
+            )
+        } else {
+            "Clear filters to see everything in this gym, or add new equipment.".to_string()
+        };
+        list = list.child(
+            col()
+                .key("eq_filter_empty")
+                .w_full()
+                .px(14.0)
+                .py(18.0)
+                .gap(10.0)
+                .radius(8.0)
+                .fill(Color::srgb(BG_SLAB))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text(empty_title)
+                        .font(sans(16.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text(empty_hint)
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    keycap("eq_clear_filters_btn", "Clear Filters", false, 48.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.clear_eq_filters(tx);
+                        }),
+                )
+                .child(
+                    keycap("eq_empty_filter_add_btn", "+ Add Equipment", false, 48.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::AddEquipment;
+                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                        }),
+                ),
+        );
     }
 
-    for eq in &s.location_equipment {
+    for eq in filtered_equipment {
         let eq_id = eq.equipment_id.clone();
         let eq_id_rm = eq_id.clone();
         let eq_id_dec = eq_id.clone();
@@ -953,5 +1161,6 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         .fill(Color::srgb(BG_CANVAS))
         .child(top_bar)
         .child(loc_strip)
+        .child(filter_header)
         .child(list)
 }

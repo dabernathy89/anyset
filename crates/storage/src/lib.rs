@@ -222,6 +222,34 @@ impl LocalStore {
         Ok(op)
     }
 
+    pub fn rename_location(
+        &mut self,
+        location_id: &str,
+        new_name: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE locations SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_name, now, location_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_default_location(
+        &mut self,
+        location_id: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE locations SET is_default = 0 WHERE is_default != 0", [])?;
+        tx.execute(
+            "UPDATE locations SET is_default = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, location_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_location_equipment(
         &mut self,
         location_id: &str,
@@ -1481,5 +1509,53 @@ mod tests {
         assert_eq!(swap_hist.len(), 1);
         assert_eq!(swap_hist[0].set.id, "s-swap");
         assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
+    }
+
+    #[test]
+    fn rename_and_set_default_location_updates_sqlite_atomically() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        store
+            .upsert_location(&Location {
+                id: "loc-a".into(),
+                name: "Home Gym".into(),
+                kind: "home".into(),
+                is_default: true,
+                updated_at: 1000,
+            })
+            .unwrap();
+        store
+            .upsert_location(&Location {
+                id: "loc-b".into(),
+                name: "Commercial Gym".into(),
+                kind: "commercial".into(),
+                is_default: false,
+                updated_at: 1001,
+            })
+            .unwrap();
+
+        store
+            .rename_location("loc-b", "Lifetime Fitness", 1050)
+            .unwrap();
+        store.set_default_location("loc-b", 1051).unwrap();
+
+        let locs = store.list_locations().unwrap();
+        assert_eq!(locs.len(), 2);
+        // list_locations orders by is_default DESC, updated_at DESC
+        assert_eq!(locs[0].id, "loc-b");
+        assert_eq!(locs[0].name, "Lifetime Fitness");
+        assert!(locs[0].is_default);
+        assert_eq!(locs[0].updated_at, 1051);
+
+        assert_eq!(locs[1].id, "loc-a");
+        assert_eq!(locs[1].name, "Home Gym");
+        assert!(!locs[1].is_default);
+
+        // Switching default back clears loc-b and sets loc-a cleanly
+        store.set_default_location("loc-a", 1060).unwrap();
+        let locs2 = store.list_locations().unwrap();
+        let defaults: Vec<&Location> = locs2.iter().filter(|l| l.is_default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].id, "loc-a");
     }
 }
