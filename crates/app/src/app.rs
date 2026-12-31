@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -312,12 +312,24 @@ fn default_db_path() -> Option<PathBuf> {
     None
 }
 
+/// Database path shown in Settings. The iOS sandbox container prefix is long and meaningless to
+/// the user, so it is dropped there.
+fn db_display_path(path: &Path) -> &Path {
+    #[cfg(target_os = "ios")]
+    if let Some(relative) =
+        std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok())
+    {
+        return relative;
+    }
+    path
+}
+
 impl State {
     pub fn new_live() -> Self {
         let now_ms = system_now_ms();
         let (store, db_label) = match default_db_path() {
             Some(p) => match LocalStore::open(&p, PRIMARY_CLIENT_ID) {
-                Ok(s) => (s, format!("SQLite ({})", p.display())),
+                Ok(s) => (s, format!("SQLite ({})", db_display_path(&p).display())),
                 Err(_) => (
                     LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                     "In-memory fallback".into(),
