@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -266,6 +266,8 @@ pub struct State {
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
     last_keep_screen_on_applied: Option<bool>,
+    #[cfg(target_os = "ios")]
+    last_keep_awake_sent: bool,
 }
 
 fn system_now_ms() -> i64 {
@@ -274,6 +276,12 @@ fn system_now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(1_798_500_000_000)
 }
+
+/// Sync client id stamped on ops recorded by this install.
+#[cfg(target_os = "ios")]
+const PRIMARY_CLIENT_ID: &str = "ios-primary";
+#[cfg(not(target_os = "ios"))]
+const PRIMARY_CLIENT_ID: &str = "android-primary";
 
 fn default_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ANYSET_DB_PATH") {
@@ -292,6 +300,10 @@ fn default_db_path() -> Option<PathBuf> {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
+        // On iOS `HOME` is the app's sandbox container, whose root is read-only on devices.
+        #[cfg(target_os = "ios")]
+        let dir = PathBuf::from(home).join("Library/Application Support/anyset");
+        #[cfg(not(target_os = "ios"))]
         let dir = PathBuf::from(home).join(".local/share/anyset");
         if std::fs::create_dir_all(&dir).is_ok() {
             return Some(dir.join("anyset.sqlite"));
@@ -300,19 +312,31 @@ fn default_db_path() -> Option<PathBuf> {
     None
 }
 
+/// Database path shown in Settings. The iOS sandbox container prefix is long and meaningless to
+/// the user, so it is dropped there.
+fn db_display_path(path: &Path) -> &Path {
+    #[cfg(target_os = "ios")]
+    if let Some(relative) =
+        std::env::var_os("HOME").and_then(|home| path.strip_prefix(home).ok())
+    {
+        return relative;
+    }
+    path
+}
+
 impl State {
     pub fn new_live() -> Self {
         let now_ms = system_now_ms();
         let (store, db_label) = match default_db_path() {
-            Some(p) => match LocalStore::open(&p, "android-primary") {
-                Ok(s) => (s, format!("SQLite ({})", p.display())),
+            Some(p) => match LocalStore::open(&p, PRIMARY_CLIENT_ID) {
+                Ok(s) => (s, format!("SQLite ({})", db_display_path(&p).display())),
                 Err(_) => (
-                    LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                    LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                     "In-memory fallback".into(),
                 ),
             },
             None => (
-                LocalStore::open_in_memory("android-primary").expect("sqlite memory"),
+                LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                 "In-memory fallback".into(),
             ),
         };
@@ -494,6 +518,8 @@ impl State {
             rest_alert_mode,
             keep_screen_on,
             last_keep_screen_on_applied: None,
+            #[cfg(target_os = "ios")]
+            last_keep_awake_sent: false,
         };
         state.sync_keep_screen_on();
         state
@@ -695,7 +721,12 @@ impl State {
             if let Some((timer_id, kind, hands_free)) = alert_to_fire {
                 self.platform
                     .play_timer_alert(timer_id, kind, self.rest_alert_mode);
-                if hands_free && kind == TimerKind::ShortPause {
+                // iOS has no native alert bridge yet, so the completion pulse goes through Rune.
+                let ios_pulse =
+                    cfg!(target_os = "ios") && self.rest_alert_mode != RestAlertMode::Silent;
+                if ios_pulse && kind == TimerKind::LongRest {
+                    tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                } else if kind == TimerKind::ShortPause && (hands_free || ios_pulse) {
                     tx.haptic(Haptic::Impact(ImpactStrength::Medium));
                 }
                 changed = true;
@@ -708,6 +739,14 @@ impl State {
     pub fn poll_runtime(&mut self, now_ms: i64, tx: &mut Tx) -> bool {
         let sync_changed = self.poll_background_sync(now_ms);
         let timer_changed = self.poll_timers(now_ms, tx);
+        #[cfg(target_os = "ios")]
+        {
+            let keep_awake = self.last_keep_screen_on_applied == Some(true);
+            if self.last_keep_awake_sent != keep_awake {
+                self.last_keep_awake_sent = keep_awake;
+                tx.set_keep_awake(keep_awake);
+            }
+        }
         sync_changed || timer_changed
     }
 
@@ -3514,6 +3553,49 @@ mod tests {
             .expect("today_volume_cap_note should render when volume_cap_note is Some");
         assert!(note_rect[2] <= 360.0 && note_rect[0] + note_rect[2] <= 360.0);
         assert!(note_rect[3] > 20.0);
+    }
+
+    #[test]
+    fn warmup_long_exercise_name_keeps_skip_button_on_screen_at_360() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+        tap(&mut rt, "start_workout_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+
+        // Show the longest exercise name in the catalog as the opening lift
+        let longest = rt
+            .state
+            .catalog
+            .all()
+            .max_by_key(|e| e.name.len())
+            .map(|e| e.id.clone())
+            .unwrap();
+        let active = rt.state.active.as_mut().unwrap();
+        let main_idx = active
+            .blocks
+            .iter()
+            .position(|b| b.role == BlockRole::Main)
+            .unwrap_or(0);
+        active.blocks[main_idx].slots[0].exercise_id = longest;
+        rt.frame(0.2);
+
+        let skip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skip_warmup_btn"))
+            .map(|e| e.rect)
+            .expect("skip_warmup_btn should render");
+        assert!(skip[0] + skip[2] <= 360.0, "Skip overflowed right edge: {skip:?}");
     }
 
     #[test]
