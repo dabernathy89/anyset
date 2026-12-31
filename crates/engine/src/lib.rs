@@ -7,8 +7,9 @@ pub mod prescription;
 pub mod recovery;
 
 pub use planner::{
-    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, exercise_available,
-    plan_workout, rank_similar_swaps, recommend_split,
+    BlockRole, HARD_SESSION_MUSCLE_CAP, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate,
+    effective_session_muscle_cap, exercise_available, per_session_muscle_cap, plan_workout,
+    rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
@@ -33,17 +34,22 @@ mod tests {
     use super::*;
 
     fn load_real_catalog() -> ExerciseCatalog {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        ExerciseCatalog::from_files(
-            &root.join("data/sources/repdb/exercises.json"),
-            Some(&root.join("data/overrides/enrichment.toml")),
-        )
-        .expect("real RepDB catalog loads")
+        static REAL_CAT: std::sync::OnceLock<ExerciseCatalog> = std::sync::OnceLock::new();
+        REAL_CAT
+            .get_or_init(|| {
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
+                ExerciseCatalog::from_files(
+                    &root.join("data/sources/repdb/exercises.json"),
+                    Some(&root.join("data/overrides/enrichment.toml")),
+                )
+                .expect("real RepDB catalog loads")
+            })
+            .clone()
     }
 
     fn home_gym_equipment() -> Vec<LocationEquipment> {
@@ -717,5 +723,409 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    fn commercial_gym_equipment() -> Vec<LocationEquipment> {
+        let station = |id: &str| LocationEquipment {
+            location_id: "comm".into(),
+            equipment_id: id.into(),
+            available: true,
+            constraint: EquipmentConstraint::Station {
+                supports_added_weight: false,
+                max_added_weight_lb: None,
+                added_weight_increment_lb: None,
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1,
+        };
+        let mut eq = vec![
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "dumbbell_pair".into(),
+                available: true,
+                constraint: EquipmentConstraint::FreeWeight {
+                    per_hand: true,
+                    min_lb: 5.0,
+                    max_lb: 120.0,
+                    increment_lb: 5.0,
+                    discrete_lb: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "olympic_barbell".into(),
+                available: true,
+                constraint: EquipmentConstraint::PlateLoaded {
+                    bar_weight_lb: 45.0,
+                    max_total_lb: Some(500.0),
+                    smallest_plate_pair_lb: 5.0,
+                    plate_pairs: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "cable_stack".into(),
+                available: true,
+                constraint: EquipmentConstraint::SelectorizedStack {
+                    min_lb: 10.0,
+                    max_lb: 200.0,
+                    increment_lb: 10.0,
+                    add_on_pin_lb: Some(5.0),
+                    pulley_ratio: PulleyRatio::TwoToOne,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "lat_pulldown_stack".into(),
+                available: true,
+                constraint: EquipmentConstraint::SelectorizedStack {
+                    min_lb: 10.0,
+                    max_lb: 250.0,
+                    increment_lb: 10.0,
+                    add_on_pin_lb: Some(5.0),
+                    pulley_ratio: PulleyRatio::OneToOne,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "selectorized_machine".into(),
+                available: true,
+                constraint: EquipmentConstraint::SelectorizedStack {
+                    min_lb: 10.0,
+                    max_lb: 300.0,
+                    increment_lb: 10.0,
+                    add_on_pin_lb: Some(5.0),
+                    pulley_ratio: PulleyRatio::OneToOne,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "leg_press".into(),
+                available: true,
+                constraint: EquipmentConstraint::PlateLoaded {
+                    bar_weight_lb: 90.0,
+                    max_total_lb: Some(900.0),
+                    smallest_plate_pair_lb: 5.0,
+                    plate_pairs: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "smith_machine".into(),
+                available: true,
+                constraint: EquipmentConstraint::PlateLoaded {
+                    bar_weight_lb: 25.0,
+                    max_total_lb: Some(450.0),
+                    smallest_plate_pair_lb: 5.0,
+                    plate_pairs: None,
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+        ];
+        for id in [
+            "adjustable_bench",
+            "squat_rack",
+            "pullup_bar",
+            "dip_station",
+            "back_extension",
+            "ez_bar",
+            "kettlebells",
+            "resistance_bands",
+        ] {
+            eq.push(station(id));
+        }
+        eq
+    }
+
+    #[test]
+    fn long_upper_lower_push_pull_sessions_respect_per_muscle_session_caps() {
+        let cat = load_real_catalog();
+        let eq = commercial_gym_equipment();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+
+        for split in [
+            SplitKind::Upper,
+            SplitKind::Lower,
+            SplitKind::Push,
+            SplitKind::Pull,
+            SplitKind::FullBody,
+        ] {
+            for duration in [60u16, 75, 90] {
+                let plan = plan_workout(
+                    &cat,
+                    &PlanRequest {
+                        location_equipment: &eq,
+                        history: &[],
+                        recovery: &rec,
+                        target_duration_min: duration,
+                        split_override: Some(split),
+                        include_warmup: true,
+                        include_plyo: false,
+                        include_cardio: false,
+                        include_stretch: true,
+                        allow_supersets: true,
+                    },
+                );
+                assert!(!plan.blocks.is_empty());
+                assert!(!plan.planned_muscle_sets.is_empty());
+                for (&muscle, &sets) in &plan.planned_muscle_sets {
+                    let cap = per_session_muscle_cap(muscle, &rec);
+                    assert!(
+                        sets <= cap + 1e-3,
+                        "split={split:?} dur={duration}m muscle={muscle:?}: planned {sets:.2} > cap {cap:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_split_long_duration_avoids_junk_volume_and_explains_cap() {
+        let cat = load_real_catalog();
+        let home = home_gym_equipment();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 90,
+                split_override: Some(SplitKind::ArmsDelts),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+        assert_eq!(plan.chosen_split, SplitKind::ArmsDelts);
+        assert!(!plan.blocks.is_empty());
+        for (&muscle, &sets) in &plan.planned_muscle_sets {
+            let cap = per_session_muscle_cap(muscle, &rec);
+            assert!(
+                sets <= cap + 1e-3,
+                "ArmsDelts 90m muscle={muscle:?}: planned {sets:.2} > cap {cap:.2}"
+            );
+        }
+        assert!(
+            plan.volume_cap_note.is_some(),
+            "expected volume_cap_note on 90m ArmsDelts at Home Gym (est={}m)",
+            plan.estimated_duration_min
+        );
+
+        let note = plan.volume_cap_note.unwrap();
+        assert!(note.contains("Arms & Delts"));
+        assert!(note.contains("90m"));
+
+        // Conditioning split skips hypertrophy working-set capping
+        let cond = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Conditioning),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+            },
+        );
+        assert!(cond.planned_muscle_sets.is_empty());
+        assert!(cond.volume_cap_note.is_none());
+    }
+
+    #[test]
+    fn weekly_target_cutoff_stops_completed_muscles_and_fills_undertrained_or_ends_early() {
+        let cat = load_real_catalog();
+        let eq = commercial_gym_equipment();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let mut rec = compute_recovery(&cat, &targets, &[], now);
+
+        // Chest, FrontDelts, and Triceps already met their weekly targets!
+        for m in [
+            MuscleGroup::Chest,
+            MuscleGroup::FrontDelts,
+            MuscleGroup::Triceps,
+        ] {
+            if let Some(st) = rec.muscles.get_mut(&m) {
+                st.weekly_effective_sets = st.weekly_target_sets;
+            }
+        }
+
+        // Request a 75m Push day: must NOT add Chest/FrontDelts/Triceps sets; fills with undertrained muscles instead.
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 75,
+                split_override: Some(SplitKind::Push),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+        for m in [
+            MuscleGroup::Chest,
+            MuscleGroup::FrontDelts,
+            MuscleGroup::Triceps,
+        ] {
+            let planned = plan.planned_muscle_sets.get(&m).copied().unwrap_or(0.0);
+            assert!(
+                planned <= 1e-3,
+                "expected 0 sets for {m:?} after weekly target met, got {planned:.2}"
+            );
+        }
+        // Undertrained muscles (e.g. SideDelts or Pass 3 Abs/Calves/Legs) filled the session instead
+        assert!(!plan.blocks.is_empty());
+        for (&m, &sets) in &plan.planned_muscle_sets {
+            let st = &rec.muscles[&m];
+            assert!(sets <= HARD_SESSION_MUSCLE_CAP + 1e-3);
+            assert!(
+                st.weekly_effective_sets + sets <= st.weekly_target_sets + 1e-3,
+                "muscle {m:?}: weekly {} + planned {sets:.2} > target {}",
+                st.weekly_effective_sets,
+                st.weekly_target_sets
+            );
+        }
+
+        // Now mark ALL muscles as having met their weekly target: must end cleanly with zero sets & note.
+        for st in rec.muscles.values_mut() {
+            st.weekly_effective_sets = st.weekly_target_sets;
+        }
+        let full_week = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: true,
+                allow_supersets: true,
+            },
+        );
+        assert!(full_week.planned_muscle_sets.is_empty());
+        assert!(full_week.volume_cap_note.is_some());
+        assert!(full_week.volume_cap_note.unwrap().contains("weekly"));
+    }
+
+    proptest! {
+        #[test]
+        fn planned_workouts_never_exceed_session_or_weekly_caps(
+            duration in prop_oneof![
+                Just(20u16),
+                Just(30u16),
+                Just(45u16),
+                Just(60u16),
+                Just(75u16),
+                Just(90u16),
+            ],
+            split in prop_oneof![
+                Just(SplitKind::Lower),
+                Just(SplitKind::Upper),
+                Just(SplitKind::Push),
+                Just(SplitKind::Pull),
+                Just(SplitKind::FullBody),
+                Just(SplitKind::ArmsDelts),
+                Just(SplitKind::ChestBack),
+            ],
+            use_commercial in any::<bool>(),
+            allow_supersets in any::<bool>(),
+            prior_fraction in 0.0f32..1.05f32,
+        ) {
+            let cat = load_real_catalog();
+            let eq = if use_commercial {
+                commercial_gym_equipment()
+            } else {
+                home_gym_equipment()
+            };
+            let now = 1_700_000_000i64;
+            let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+                .iter()
+                .map(|&m| MuscleTarget::standard(m, now))
+                .collect();
+            let mut rec = compute_recovery(&cat, &targets, &[], now);
+            // Simulate partial-to-complete weekly volume already logged
+            for st in rec.muscles.values_mut() {
+                st.weekly_effective_sets = (st.weekly_target_sets * prior_fraction).round();
+            }
+
+            let plan = plan_workout(
+                &cat,
+                &PlanRequest {
+                    location_equipment: &eq,
+                    history: &[],
+                    recovery: &rec,
+                    target_duration_min: duration,
+                    split_override: Some(split),
+                    include_warmup: true,
+                    include_plyo: false,
+                    include_cardio: false,
+                    include_stretch: true,
+                    allow_supersets,
+                },
+            );
+
+            for (&muscle, &sets) in &plan.planned_muscle_sets {
+                let session_cap = per_session_muscle_cap(muscle, &rec);
+                let eff_cap = effective_session_muscle_cap(muscle, &rec);
+                prop_assert!(sets <= HARD_SESSION_MUSCLE_CAP + 1e-3);
+                prop_assert!(
+                    sets <= session_cap + 1e-3,
+                    "split={split:?} dur={duration}m commercial={use_commercial} ss={allow_supersets} prior={prior_fraction:.2} muscle={muscle:?}: {sets:.2} > session_cap {session_cap:.2}"
+                );
+                prop_assert!(
+                    sets <= eff_cap + 1e-3,
+                    "split={split:?} dur={duration}m commercial={use_commercial} ss={allow_supersets} prior={prior_fraction:.2} muscle={muscle:?}: {sets:.2} > eff_cap {eff_cap:.2}"
+                );
+            }
+        }
     }
 }

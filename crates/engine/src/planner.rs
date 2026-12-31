@@ -43,6 +43,11 @@ pub struct PlannedWorkout {
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub blocks: Vec<PlannedBlock>,
     pub stretch_exercise_ids: Vec<String>,
+    /// Planned fractional working sets per muscle across all main lifting blocks.
+    pub planned_muscle_sets: HashMap<MuscleGroup, f32>,
+    /// Concise note shown when a long duration on a narrow split hit per-session volume caps
+    /// rather than prescribing junk volume.
+    pub volume_cap_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +138,188 @@ fn muscle_matches_split(m: MuscleGroup, split: SplitKind) -> bool {
         ),
         SplitKind::Conditioning => true,
     }
+}
+
+fn is_conditioning_mode(mode: ExecutionMode) -> bool {
+    matches!(
+        mode,
+        ExecutionMode::ForTime
+            | ExecutionMode::Interval
+            | ExecutionMode::Emom
+            | ExecutionMode::Amrap
+            | ExecutionMode::Circuit
+    )
+}
+
+fn split_short_name(split: SplitKind) -> &'static str {
+    match split {
+        SplitKind::Lower => "Lower",
+        SplitKind::Upper => "Upper",
+        SplitKind::FullBody => "Full Body",
+        SplitKind::Push => "Push",
+        SplitKind::Pull => "Pull",
+        SplitKind::ArmsDelts => "Arms & Delts",
+        SplitKind::ChestBack => "Chest & Back",
+        SplitKind::Conditioning => "Conditioning",
+    }
+}
+
+/// Absolute safety ceiling on fractional hard sets per muscle in a single session.
+/// Normal planning targets 6.0–8.0 sets per muscle (`per_session_muscle_cap`).
+pub const HARD_SESSION_MUSCLE_CAP: f32 = 10.0;
+
+/// Per-session fractional hard-set cap per muscle group.
+/// Large movers and specialized/high-target muscles allow up to 8.0 sets/session;
+/// smaller or secondary groups cap at 6.0 sets/session (always `<= HARD_SESSION_MUSCLE_CAP`).
+pub fn per_session_muscle_cap(muscle: MuscleGroup, recovery: &RecoverySnapshot) -> f32 {
+    let is_large = matches!(
+        muscle,
+        MuscleGroup::Chest
+            | MuscleGroup::Lats
+            | MuscleGroup::UpperBack
+            | MuscleGroup::Quads
+            | MuscleGroup::Hamstrings
+            | MuscleGroup::Glutes
+    );
+    let high_weekly_target = recovery
+        .muscles
+        .get(&muscle)
+        .is_some_and(|m| m.weekly_target_sets >= 14.0 || m.due_score >= 16.0);
+    let cap: f32 = if is_large || high_weekly_target {
+        8.0
+    } else {
+        6.0
+    };
+    cap.min(HARD_SESSION_MUSCLE_CAP)
+}
+
+/// Remaining fractional hard sets allowed for `muscle` in this session, respecting BOTH
+/// the per-session cap (`6.0..=8.0`, hard ceiling `10.0`) and the remaining weekly target
+/// (`weekly_target_sets - weekly_effective_sets`).
+pub fn effective_session_muscle_cap(muscle: MuscleGroup, recovery: &RecoverySnapshot) -> f32 {
+    let session_cap = per_session_muscle_cap(muscle, recovery);
+    match recovery.muscles.get(&muscle) {
+        Some(st) if st.weekly_target_sets > 0.0 => {
+            let weekly_remaining = (st.weekly_target_sets - st.weekly_effective_sets).max(0.0);
+            session_cap.min(weekly_remaining)
+        }
+        _ => session_cap,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapBlockReason {
+    None,
+    SessionCap,
+    WeeklyCap,
+    Both,
+}
+
+impl CapBlockReason {
+    fn merge(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (a, b) if a == b => a,
+            _ => Self::Both,
+        };
+    }
+}
+
+fn max_fitting_sets_under_cap(
+    ex: &ExerciseSpec,
+    desired_sets: u8,
+    session_muscle_sets: &HashMap<MuscleGroup, f32>,
+    recovery: &RecoverySnapshot,
+    cap_multiplier: f32,
+) -> (u8, CapBlockReason) {
+    let mut max_sets = desired_sets;
+    let mut reason = CapBlockReason::None;
+    for c in &ex.muscles {
+        // Only enforce strict cap on meaningful contributions (>= 0.45) so trace weights don't block.
+        if c.weight < 0.45 {
+            continue;
+        }
+        let cur = session_muscle_sets.get(&c.muscle).copied().unwrap_or(0.0);
+        let session_cap =
+            (per_session_muscle_cap(c.muscle, recovery) * cap_multiplier).min(HARD_SESSION_MUSCLE_CAP);
+        let weekly_remaining = recovery
+            .muscles
+            .get(&c.muscle)
+            .filter(|st| st.weekly_target_sets > 0.0)
+            .map(|st| (st.weekly_target_sets - st.weekly_effective_sets).max(0.0));
+        let cap = match weekly_remaining {
+            Some(wr) => session_cap.min(wr),
+            None => session_cap,
+        };
+        let remaining = (cap + 1e-3) - cur;
+        let fit = if remaining <= 0.0 {
+            0
+        } else {
+            (remaining / c.weight).floor().max(0.0) as u8
+        };
+        if fit < desired_sets {
+            let limiting_weekly = weekly_remaining.is_some_and(|wr| wr <= session_cap + 1e-3);
+            let limiting_session = weekly_remaining.is_none_or(|wr| session_cap <= wr + 1e-3);
+            if limiting_weekly && limiting_session {
+                reason.merge(CapBlockReason::Both);
+            } else if limiting_weekly {
+                reason.merge(CapBlockReason::WeeklyCap);
+            } else {
+                reason.merge(CapBlockReason::SessionCap);
+            }
+        }
+        max_sets = max_sets.min(fit);
+    }
+    (max_sets, reason)
+}
+
+fn add_exercise_muscle_sets(
+    ex: &ExerciseSpec,
+    sets: u8,
+    session_muscle_sets: &mut HashMap<MuscleGroup, f32>,
+) {
+    let sets_f = sets as f32;
+    for c in &ex.muscles {
+        *session_muscle_sets.entry(c.muscle).or_insert(0.0) += c.weight * sets_f;
+    }
+}
+
+fn recompute_session_muscle_sets(
+    catalog: &ExerciseCatalog,
+    main_blocks: &[PlannedBlock],
+) -> HashMap<MuscleGroup, f32> {
+    let mut totals: HashMap<MuscleGroup, f32> = HashMap::new();
+    for b in main_blocks {
+        if b.role != BlockRole::Main || is_conditioning_mode(b.execution_mode) {
+            continue;
+        }
+        let sets_f = b.sets as f32;
+        for p in &b.exercises {
+            if let Some(spec) = catalog.get(&p.exercise_id) {
+                for c in &spec.muscles {
+                    *totals.entry(c.muscle).or_insert(0.0) += c.weight * sets_f;
+                }
+            }
+        }
+    }
+    totals
+}
+
+fn is_complementary_accessory(ex: &ExerciseSpec) -> bool {
+    let mut has_primary = false;
+    for m in ex.primary_muscles() {
+        has_primary = true;
+        if !matches!(
+            m,
+            MuscleGroup::Abs
+                | MuscleGroup::Calves
+                | MuscleGroup::RearDelts
+                | MuscleGroup::Forearms
+        ) {
+            return false;
+        }
+    }
+    has_primary
 }
 
 fn is_conditioning_equipment(eq: &str) -> bool {
@@ -585,13 +772,20 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
     };
 
-    // Two-pass greedy selection:
+    // Two-pass greedy selection (+ Pass 3 undertrained muscle fill when capped):
     // Pass 1 guarantees movement-pattern diversity first (never stalls on 2-3 pattern splits like Lower/Push).
     // Pass 2 fills remaining time budget with complementary variations & accessories.
+    // Pass 3 fills leftover budget with recovered, undertrained muscles (first low-fatigue accessories like
+    //        abs/calves/rear delts/forearms, then any recovered undertrained strength muscle if still open)
+    //        rather than exceeding per-session caps (6–8 target, hard stop 10) or weekly targets.
+    let enforce_volume_cap = chosen_split != SplitKind::Conditioning;
     let mut chosen: Vec<&ExerciseSpec> = Vec::new();
+    let mut chosen_sets: Vec<u8> = Vec::new();
     let mut chosen_ids: HashSet<&str> = HashSet::new();
     let mut used_patterns = HashSet::new();
     let mut muscle_hits: HashMap<MuscleGroup, usize> = HashMap::new();
+    let mut session_muscle_sets: HashMap<MuscleGroup, f32> = HashMap::new();
+    let mut cap_reason = CapBlockReason::None;
     let mut used_min = 0.0f32;
 
     for pass in 0..2 {
@@ -612,7 +806,27 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 continue;
             }
 
-            let sets = base_sets_for(ex);
+            let desired_sets = base_sets_for(ex);
+            let sets = if enforce_volume_cap {
+                let (allowed, reason) = max_fitting_sets_under_cap(
+                    ex,
+                    desired_sets,
+                    &session_muscle_sets,
+                    req.recovery,
+                    1.0,
+                );
+                if allowed < 2 {
+                    cap_reason.merge(reason);
+                    continue;
+                }
+                if reason != CapBlockReason::None {
+                    cap_reason.merge(reason);
+                }
+                allowed
+            } else {
+                desired_sets
+            };
+
             let mode = if chosen_split == SplitKind::Conditioning {
                 conditioning_mode_for(ex)
             } else {
@@ -626,7 +840,117 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 for m in ex.primary_muscles() {
                     *muscle_hits.entry(m).or_insert(0) += 1;
                 }
+                if enforce_volume_cap {
+                    add_exercise_muscle_sets(ex, sets, &mut session_muscle_sets);
+                }
                 chosen.push(*ex);
+                chosen_sets.push(sets);
+            }
+        }
+    }
+
+    // Pass 3: Undertrained muscle fill when split muscles hit session or weekly caps
+    // and substantial budget (>= 8 min) remains (or split had zero eligible exercises left).
+    if enforce_volume_cap
+        && cap_reason != CapBlockReason::None
+        && (chosen.is_empty() || (work_budget - used_min >= 8.0 && chosen.len() < max_exercises))
+    {
+        for tier in 0..2 {
+            if tier == 1 && !chosen.is_empty() && work_budget - used_min < 12.0 {
+                break;
+            }
+            let min_ready = if tier == 0 { 0.65 } else { 0.70 };
+            let mut acc_candidates: Vec<(&ExerciseSpec, f32)> = catalog
+                .all()
+                .filter(|ex| {
+                    if reserved_ids.contains(&ex.id)
+                        || chosen_ids.contains(ex.id.as_str())
+                        || ex.category != ExerciseCategory::Strength
+                        || !exercise_available(ex, req.location_equipment)
+                    {
+                        return false;
+                    }
+                    if tier == 0 && !is_complementary_accessory(ex) {
+                        return false;
+                    }
+                    let mut has_primary = false;
+                    let all_ready_and_undertrained = ex.primary_muscles().all(|m| {
+                        has_primary = true;
+                        match req.recovery.muscles.get(&m) {
+                            Some(st) => {
+                                let undertrained = st.weekly_target_sets <= 0.0
+                                    || st.weekly_effective_sets < st.weekly_target_sets;
+                                st.readiness >= min_ready && undertrained
+                            }
+                            None => true,
+                        }
+                    });
+                    has_primary && all_ready_and_undertrained
+                })
+                .map(|ex| {
+                    let score: f32 = ex
+                        .primary_muscles()
+                        .map(|m| {
+                            let st = req.recovery.muscles.get(&m);
+                            let remaining_ratio = st
+                                .filter(|s| s.weekly_target_sets > 0.0)
+                                .map(|s| {
+                                    ((s.weekly_target_sets - s.weekly_effective_sets)
+                                        / s.weekly_target_sets)
+                                        .max(0.0)
+                                })
+                                .unwrap_or(1.0);
+                            let due = st.map(|s| s.due_score).unwrap_or(5.0);
+                            let ready = st.map(|s| s.readiness).unwrap_or(0.8);
+                            due * (0.5 + remaining_ratio) + 2.0 * ready
+                        })
+                        .sum();
+                    let compound_bonus = if tier == 1 && ex.is_compound { 1.25 } else { 1.0 };
+                    (ex, score * compound_bonus)
+                })
+                .collect();
+
+            acc_candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+
+            for (ex, _) in acc_candidates {
+                if chosen.len() >= max_exercises || (!chosen.is_empty() && work_budget - used_min < 2.5)
+                {
+                    break;
+                }
+                let primary_overused = ex
+                    .primary_muscles()
+                    .any(|m| muscle_hits.get(&m).copied().unwrap_or(0) >= max_per_muscle);
+                if primary_overused {
+                    continue;
+                }
+                let desired_sets = base_sets_for(ex);
+                let (allowed, _) = max_fitting_sets_under_cap(
+                    ex,
+                    desired_sets,
+                    &session_muscle_sets,
+                    req.recovery,
+                    1.0,
+                );
+                if allowed < 2 {
+                    continue;
+                }
+                let cost = estimate_block_min_for_mode(
+                    ExecutionMode::Sequential,
+                    allowed,
+                    1,
+                    ex.default_rest_sec,
+                );
+                if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
+                    used_min += cost;
+                    used_patterns.insert(ex.pattern);
+                    chosen_ids.insert(ex.id.as_str());
+                    for m in ex.primary_muscles() {
+                        *muscle_hits.entry(m).or_insert(0) += 1;
+                    }
+                    add_exercise_muscle_sets(ex, allowed, &mut session_muscle_sets);
+                    chosen.push(ex);
+                    chosen_sets.push(allowed);
+                }
             }
         }
     }
@@ -642,7 +966,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
         let ex_a = chosen[idx];
         let presc_a = prescribe_for_history(catalog, ex_a, req.location_equipment, req.history);
-        let sets_a = base_sets_for(ex_a);
+        let sets_a = chosen_sets[idx];
 
         // Pair antagonist superset for slots after the primary opener when allowed
         let partner = if req.allow_supersets && chosen_split != SplitKind::Conditioning && idx > 0 {
@@ -665,7 +989,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 role: BlockRole::Main,
                 group_label: Some(label),
                 exercises: vec![presc_a, presc_b],
-                sets: sets_a.min(3),
+                sets: sets_a.min(chosen_sets[j]).min(3),
                 rest_between_sets_sec: 90,
             });
         } else {
@@ -688,8 +1012,15 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
     }
 
+    // Recompute exact fractional sets from constructed main blocks before fine-tuning
+    let mut session_muscle_sets = if enforce_volume_cap {
+        recompute_session_muscle_sets(catalog, &main_blocks)
+    } else {
+        HashMap::new()
+    };
+
     // Fine-tune main block set counts so the planned workout actually hits the selected time budget:
-    // - If under budget (e.g. 60m/75m or sparse gym), add sets up to 5 on compounds/blocks.
+    // - If under budget (e.g. 60m/75m or sparse gym), add sets up to 5 while respecting per-muscle caps.
     // - If over budget (e.g. tight 20m or when Plyo + Cardio are active), trim sets down to 2 starting from trailing accessories.
     if !main_blocks.is_empty() {
         let mut safety = 0usize;
@@ -710,11 +1041,61 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                         b.exercises.len(),
                         b.rest_between_sets_sec,
                     );
-                    if current_min + delta <= work_budget + 2.0 {
-                        b.sets += 1;
-                        grew = true;
-                        break;
+                    if current_min + delta > work_budget + 2.0 {
+                        continue;
                     }
+                    if enforce_volume_cap && !is_conditioning_mode(b.execution_mode) {
+                        let mut needed: HashMap<MuscleGroup, f32> = HashMap::new();
+                        for p in &b.exercises {
+                            if let Some(spec) = catalog.get(&p.exercise_id) {
+                                for c in &spec.muscles {
+                                    if c.weight >= 0.45 {
+                                        *needed.entry(c.muscle).or_insert(0.0) += c.weight;
+                                    }
+                                }
+                            }
+                        }
+                        let mut limiting = CapBlockReason::None;
+                        let exceeds = needed.iter().any(|(&m, &add)| {
+                            let cur = session_muscle_sets.get(&m).copied().unwrap_or(0.0);
+                            let session_cap = per_session_muscle_cap(m, req.recovery);
+                            let weekly_remaining = req
+                                .recovery
+                                .muscles
+                                .get(&m)
+                                .filter(|st| st.weekly_target_sets > 0.0)
+                                .map(|st| (st.weekly_target_sets - st.weekly_effective_sets).max(0.0));
+                            let cap = match weekly_remaining {
+                                Some(wr) => session_cap.min(wr),
+                                None => session_cap,
+                            };
+                            if cur + add > cap + 1e-3 {
+                                if weekly_remaining.is_some_and(|wr| wr <= session_cap + 1e-3) {
+                                    limiting.merge(CapBlockReason::WeeklyCap);
+                                }
+                                if weekly_remaining.is_none_or(|wr| session_cap <= wr + 1e-3) {
+                                    limiting.merge(CapBlockReason::SessionCap);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if exceeds {
+                            cap_reason.merge(limiting);
+                            continue;
+                        }
+                        b.sets += 1;
+                        for p in &b.exercises {
+                            if let Some(spec) = catalog.get(&p.exercise_id) {
+                                add_exercise_muscle_sets(spec, 1, &mut session_muscle_sets);
+                            }
+                        }
+                    } else {
+                        b.sets += 1;
+                    }
+                    grew = true;
+                    break;
                 }
             }
             if !grew {
@@ -738,6 +1119,99 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             }
         }
     }
+
+    // Post-superset fill: superset pairing can compress total work time well below `work_budget`
+    // while primary split muscles are already at their per-session/weekly cap. Add recovered,
+    // uncapped complementary accessories (Abs, Calves, RearDelts, Forearms) so budgets like 60m/75m
+    // still deliver useful training time without junk volume on already-capped movers.
+    if enforce_volume_cap
+        && cap_reason != CapBlockReason::None
+        && total_work_min(&main_blocks) + 5.0 < work_budget
+        && main_blocks.len() < max_exercises
+    {
+        let mut session_muscle_sets = recompute_session_muscle_sets(catalog, &main_blocks);
+        let mut post_candidates: Vec<(&ExerciseSpec, f32)> = catalog
+            .all()
+            .filter(|ex| {
+                !reserved_ids.contains(&ex.id)
+                    && !chosen_ids.contains(ex.id.as_str())
+                    && ex.category == ExerciseCategory::Strength
+                    && exercise_available(ex, req.location_equipment)
+                    && is_complementary_accessory(ex)
+                    && ex.primary_muscles().all(|m| match req.recovery.muscles.get(&m) {
+                        Some(st) => {
+                            let undertrained = st.weekly_target_sets <= 0.0
+                                || st.weekly_effective_sets < st.weekly_target_sets;
+                            st.readiness >= 0.65 && undertrained
+                        }
+                        None => true,
+                    })
+            })
+            .map(|ex| {
+                let score: f32 = ex
+                    .primary_muscles()
+                    .map(|m| {
+                        let st = req.recovery.muscles.get(&m);
+                        let due = st.map(|s| s.due_score).unwrap_or(5.0);
+                        let ready = st.map(|s| s.readiness).unwrap_or(0.8);
+                        due + 2.0 * ready
+                    })
+                    .sum();
+                (ex, score)
+            })
+            .collect();
+        post_candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+
+        for (ex, _) in post_candidates {
+            let current_min = total_work_min(&main_blocks);
+            if main_blocks.len() >= max_exercises || current_min + 3.0 >= work_budget {
+                break;
+            }
+            let primary_overused = ex
+                .primary_muscles()
+                .any(|m| muscle_hits.get(&m).copied().unwrap_or(0) >= max_per_muscle);
+            if primary_overused {
+                continue;
+            }
+            let desired_sets = base_sets_for(ex);
+            let (allowed, _) = max_fitting_sets_under_cap(
+                ex,
+                desired_sets,
+                &session_muscle_sets,
+                req.recovery,
+                1.0,
+            );
+            if allowed < 2 {
+                continue;
+            }
+            let cost =
+                estimate_block_min_for_mode(ExecutionMode::Sequential, allowed, 1, ex.default_rest_sec);
+            if current_min + cost <= work_budget + 2.0 {
+                let presc =
+                    prescribe_for_history(catalog, ex, req.location_equipment, req.history);
+                chosen_ids.insert(ex.id.as_str());
+                for m in ex.primary_muscles() {
+                    *muscle_hits.entry(m).or_insert(0) += 1;
+                }
+                add_exercise_muscle_sets(ex, allowed, &mut session_muscle_sets);
+                main_blocks.push(PlannedBlock {
+                    execution_mode: if presc.use_myo_reps {
+                        ExecutionMode::Cluster
+                    } else {
+                        ExecutionMode::Sequential
+                    },
+                    role: BlockRole::Main,
+                    group_label: None,
+                    exercises: vec![presc],
+                    sets: allowed,
+                    rest_between_sets_sec: ex.default_rest_sec,
+                });
+            }
+        }
+    }
+
+    let planned_muscle_sets = recompute_session_muscle_sets(catalog, &main_blocks);
+    let main_blocks_empty = main_blocks.is_empty();
 
     // Order blocks: Plyo Primer (fresh CNS) -> Main Lifts -> Cardio / Conditioning Finisher
     let mut blocks = Vec::with_capacity(plyo_blocks.len() + main_blocks.len() + cardio_blocks.len());
@@ -787,6 +1261,37 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
 
+    let volume_cap_note = if enforce_volume_cap
+        && main_blocks_empty
+        && cap_reason != CapBlockReason::None
+    {
+        Some(
+            "All weekly muscle targets are already met — rest, add Cardio/Stretch, or adjust targets."
+                .to_string(),
+        )
+    } else if enforce_volume_cap
+        && cap_reason != CapBlockReason::None
+        && estimated_duration_min + 6 < req.target_duration_min
+    {
+        let split_name = split_short_name(chosen_split);
+        Some(match cap_reason {
+            CapBlockReason::WeeklyCap => format!(
+                "Stopped at ~{}m — {} muscles hit weekly targets. Add Cardio/Stretch or switch split for {}m.",
+                estimated_duration_min, split_name, req.target_duration_min
+            ),
+            CapBlockReason::Both => format!(
+                "Volume capped at ~{}m — {} hit session and weekly set targets. Add Cardio/Stretch or switch split for {}m.",
+                estimated_duration_min, split_name, req.target_duration_min
+            ),
+            CapBlockReason::SessionCap | CapBlockReason::None => format!(
+                "Volume capped at ~{}m to avoid junk sets on {} — add Cardio/Stretch or switch split to use full {}m.",
+                estimated_duration_min, split_name, req.target_duration_min
+            ),
+        })
+    } else {
+        None
+    };
+
     PlannedWorkout {
         recommended_split,
         chosen_split,
@@ -800,6 +1305,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         warmup_ramp,
         blocks,
         stretch_exercise_ids,
+        planned_muscle_sets,
+        volume_cap_note,
     }
 }
 

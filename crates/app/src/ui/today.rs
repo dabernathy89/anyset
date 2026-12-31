@@ -303,6 +303,25 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         plan_rows = plan_rows.child(card);
     }
 
+    if let Some(cap_note) = &s.plan.volume_cap_note {
+        plan_rows = plan_rows.child(
+            col()
+                .key("today_volume_cap_note")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 3.0], Color::srgb(SIGNAL_TEAL))
+                .child(
+                    text(cap_note.clone())
+                        .font(mono(11.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
+    }
+
     // Optional session blocks budgeted inside target duration (Warm-up, Plyo, Cardio, Stretch)
     let toggle_cap = |key: &'static str, title: &'static str, sub: String, active: bool| -> El {
         let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
@@ -460,7 +479,11 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let cta_label = if s.plan.blocks.is_empty() {
-        "ADD EQUIPMENT TO START".to_string()
+        if s.plan.volume_cap_note.is_some() {
+            "WEEKLY TARGETS MET".to_string()
+        } else {
+            "ADD EQUIPMENT TO START".to_string()
+        }
     } else {
         format!(
             "START {}  —  ~{} MIN",
