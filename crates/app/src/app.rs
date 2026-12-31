@@ -19,8 +19,8 @@ use anyset_domain::{
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
-    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
-    rank_similar_swaps,
+    WarmupMobilityDrill, WarmupRampSet, compute_recovery, display_to_total_load, plan_workout,
+    prescribe_exercise, rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -177,13 +177,19 @@ pub struct ActiveWorkout {
     pub session_id: String,
     pub started_at_ms: i64,
     pub phase: WorkoutPhase,
+    pub warmup_drills: Vec<WarmupMobilityDrill>,
+    pub warmup_drill_idx: usize,
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub warmup_idx: usize,
     pub blocks: Vec<ActiveBlock>,
     pub block_idx: usize,
     pub stretch_ids: Vec<String>,
     pub stretch_idx: usize,
+    pub stretch_side: u8,
     pub stretch_started_at_ms: Option<i64>,
+    pub stretch_alert_fired: bool,
+    pub tempo_metronome_on: bool,
+    pub tempo_last_beat_sec: i64,
     // Current live input steppers
     pub input_weight_lb: f32,
     pub input_reps: u16,
@@ -265,6 +271,8 @@ pub struct State {
     pub platform: Box<dyn PlatformBridge>,
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
+    pub stretch_hold_sec: i32,
+    pub stretch_auto_advance: bool,
     last_keep_screen_on_applied: Option<bool>,
 }
 
@@ -368,6 +376,19 @@ impl State {
             .unwrap_or_default();
         let keep_screen_on = store
             .get_setting("keep_screen_on")
+            .ok()
+            .flatten()
+            .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let stretch_hold_sec = store
+            .get_setting("stretch_hold_sec")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .map(|v| if v >= 45 { 45 } else { 30 })
+            .unwrap_or(30);
+        let stretch_auto_advance = store
+            .get_setting("stretch_auto_advance")
             .ok()
             .flatten()
             .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
@@ -493,6 +514,8 @@ impl State {
             platform,
             rest_alert_mode,
             keep_screen_on,
+            stretch_hold_sec,
+            stretch_auto_advance,
             last_keep_screen_on_applied: None,
         };
         state.sync_keep_screen_on();
@@ -669,6 +692,7 @@ impl State {
         }
 
         if self.screen == Screen::Workout {
+            let mut tempo_pulse = false;
             let alert_to_fire = if let Some(active) = &mut self.active {
                 match active.phase {
                     WorkoutPhase::LongRest | WorkoutPhase::ShortPause => {
@@ -686,17 +710,62 @@ impl State {
                             None
                         }
                     }
-                    WorkoutPhase::ActiveSet => None,
+                    WorkoutPhase::ActiveSet => {
+                        if active.tempo_metronome_on {
+                            let has_tempo = active
+                                .blocks
+                                .get(active.block_idx)
+                                .and_then(|b| b.slots.get(b.active_slot))
+                                .is_some_and(|sl| sl.tempo_cue.is_some());
+                            let cur_sec = now_ms / 1000;
+                            if has_tempo && cur_sec > active.tempo_last_beat_sec {
+                                active.tempo_last_beat_sec = cur_sec;
+                                tempo_pulse = true;
+                            }
+                        }
+                        None
+                    }
                 }
             } else {
                 None
             };
+
+            if tempo_pulse {
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                changed = true;
+            }
 
             if let Some((timer_id, kind, hands_free)) = alert_to_fire {
                 self.platform
                     .play_timer_alert(timer_id, kind, self.rest_alert_mode);
                 if hands_free && kind == TimerKind::ShortPause {
                     tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                }
+                changed = true;
+            }
+        } else if self.screen == Screen::Stretch {
+            let fire_stretch_alert = if let Some(active) = &mut self.active {
+                let started_ms = active.stretch_started_at_ms.unwrap_or(now_ms);
+                let rem = self.stretch_hold_sec - ((now_ms - started_ms) / 1000) as i32;
+                if rem <= 0 && !active.stretch_alert_fired {
+                    active.stretch_alert_fired = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if fire_stretch_alert {
+                self.platform.play_timer_alert(
+                    next_process_timer_id(),
+                    TimerKind::ShortPause,
+                    self.rest_alert_mode,
+                );
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                if self.stretch_auto_advance {
+                    self.advance_stretch_step(now_ms, tx);
                 }
                 changed = true;
             }
@@ -1735,7 +1804,7 @@ impl State {
                 },
                 planned_exercise_id: first.exercise_id.clone(),
                 cap_adaptation: first.cap_adaptation.clone(),
-                tempo_cue: None,
+                tempo_cue: first.tempo_cue.clone(),
                 burst_target_count: if pb.execution_mode == ExecutionMode::Cluster {
                     Some(3)
                 } else {
@@ -1766,18 +1835,25 @@ impl State {
             });
         }
 
-        let has_warmup = self.include_warmup && !self.plan.warmup_ramp.is_empty();
+        let has_warmup = self.include_warmup
+            && (!self.plan.warmup_drills.is_empty() || !self.plan.warmup_ramp.is_empty());
         let mut active = ActiveWorkout {
             session_id,
             started_at_ms: now_ms,
             phase: WorkoutPhase::ActiveSet,
+            warmup_drills: self.plan.warmup_drills.clone(),
+            warmup_drill_idx: 0,
             warmup_ramp: self.plan.warmup_ramp.clone(),
             warmup_idx: 0,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
             stretch_idx: 0,
+            stretch_side: 0,
             stretch_started_at_ms: None,
+            stretch_alert_fired: false,
+            tempo_metronome_on: false,
+            tempo_last_beat_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -2051,6 +2127,7 @@ impl State {
                     cap_adaptation: None,
                     use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
                     suggested_band_boost_lb: None,
+                    tempo_cue: eb.tempo_cue.clone(),
                 }],
                 total_rounds: rounds,
                 current_round: 1,
@@ -2065,13 +2142,19 @@ impl State {
             session_id,
             started_at_ms: now_ms,
             phase: WorkoutPhase::ActiveSet,
+            warmup_drills: Vec::new(),
+            warmup_drill_idx: 0,
             warmup_ramp: Vec::new(),
             warmup_idx: 0,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
             stretch_idx: 0,
+            stretch_side: 0,
             stretch_started_at_ms: None,
+            stretch_alert_fired: false,
+            tempo_metronome_on: false,
+            tempo_last_beat_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -2115,6 +2198,41 @@ impl State {
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
+    pub fn complete_warmup_step(&mut self, now_ms: i64, tx: &mut Tx) {
+        enum StepOutcome {
+            Advance,
+            FinishToWorkout,
+            RunRamp,
+        }
+        let outcome = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if active.warmup_drill_idx < active.warmup_drills.len() {
+                active.warmup_drill_idx += 1;
+                if active.warmup_drill_idx >= active.warmup_drills.len()
+                    && active.warmup_ramp.is_empty()
+                {
+                    active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                    StepOutcome::FinishToWorkout
+                } else {
+                    StepOutcome::Advance
+                }
+            } else {
+                StepOutcome::RunRamp
+            }
+        };
+        match outcome {
+            StepOutcome::Advance => tx.haptic(Haptic::Selection),
+            StepOutcome::FinishToWorkout => {
+                self.screen = Screen::Workout;
+                self.sync_keep_screen_on();
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            }
+            StepOutcome::RunRamp => self.log_warmup_set(now_ms, tx),
+        }
+    }
+
     pub fn log_warmup_set(&mut self, now_ms: i64, tx: &mut Tx) {
         let finished_warmup = {
             let Some(active) = &mut self.active else {
@@ -2135,6 +2253,51 @@ impl State {
         } else {
             tx.haptic(Haptic::Selection);
         }
+    }
+
+    pub fn toggle_tempo_metronome(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.tempo_metronome_on = !active.tempo_metronome_on;
+        active.tempo_last_beat_sec = now_ms / 1000;
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn set_slot_tempo_cue(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        cue: Option<String>,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let mut persist_block: Option<(String, String)> = None;
+        if let Some(active) = &mut self.active {
+            if let Some(blk) = active.blocks.get_mut(block_idx) {
+                if let Some(slot) = blk.slots.get_mut(slot_idx) {
+                    slot.tempo_cue = cue.clone();
+                }
+                if cue.is_none() && active.block_idx == block_idx && blk.active_slot == slot_idx {
+                    active.tempo_metronome_on = false;
+                }
+                persist_block = Some((active.session_id.clone(), blk.block_id.clone()));
+            }
+        } else if let Some(pb) = self.plan.blocks.get_mut(block_idx) {
+            if let Some(slot) = pb.exercises.get_mut(slot_idx) {
+                slot.tempo_cue = cue.clone();
+            }
+        }
+
+        if let Some((session_id, block_id)) = persist_block {
+            if let Ok(blocks) = self.store.list_exercise_blocks(&session_id) {
+                if let Some(mut eb) = blocks.into_iter().find(|b| b.id == block_id) {
+                    eb.tempo_cue = cue;
+                    let _ = self.store.upsert_exercise_block(&eb, now_ms / 1000);
+                }
+            }
+        }
+        tx.haptic(Haptic::Selection);
     }
 
     pub fn skip_warmup(&mut self, tx: &mut Tx) {
@@ -2554,7 +2717,9 @@ impl State {
                 0u8
             } else if self.include_stretch && !active.stretch_ids.is_empty() {
                 active.stretch_idx = 0;
+                active.stretch_side = 0;
                 active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
                 1u8
             } else {
                 2u8
@@ -2577,11 +2742,47 @@ impl State {
         }
     }
 
-    pub fn next_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
-        let finished = if let Some(active) = &mut self.active {
-            if active.stretch_idx + 1 < active.stretch_ids.len() {
-                active.stretch_idx += 1;
+    pub fn set_stretch_hold_sec(&mut self, sec: i32, now_ms: i64, tx: &mut Tx) {
+        let normalized = if sec >= 45 { 45 } else { 30 };
+        self.stretch_hold_sec = normalized;
+        let _ = self
+            .store
+            .set_setting("stretch_hold_sec", &normalized.to_string());
+        if self.screen == Screen::Stretch {
+            if let Some(active) = &mut self.active {
                 active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+            }
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_stretch_auto_advance(&mut self, tx: &mut Tx) {
+        self.stretch_auto_advance = !self.stretch_auto_advance;
+        let _ = self.store.set_setting(
+            "stretch_auto_advance",
+            if self.stretch_auto_advance { "1" } else { "0" },
+        );
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn advance_stretch_step(&mut self, now_ms: i64, tx: &mut Tx) {
+        let finished = if let Some(active) = &mut self.active {
+            let is_unilateral = active
+                .stretch_ids
+                .get(active.stretch_idx)
+                .and_then(|id| self.catalog.get(id))
+                .is_some_and(|spec| spec.is_unilateral);
+            if is_unilateral && active.stretch_side == 0 {
+                active.stretch_side = 1;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+                false
+            } else if active.stretch_idx + 1 < active.stretch_ids.len() {
+                active.stretch_idx += 1;
+                active.stretch_side = 0;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
                 false
             } else {
                 true
@@ -2594,6 +2795,46 @@ impl State {
         } else {
             tx.haptic(Haptic::Selection);
         }
+    }
+
+    pub fn next_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.advance_stretch_step(now_ms, tx);
+    }
+
+    pub fn skip_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        let finished = if let Some(active) = &mut self.active {
+            if active.stretch_idx + 1 < active.stretch_ids.len() {
+                active.stretch_idx += 1;
+                active.stretch_side = 0;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if finished {
+            self.finalize_workout(now_ms, tx);
+        } else {
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn prev_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.stretch_side == 1 {
+            active.stretch_side = 0;
+        } else if active.stretch_idx > 0 {
+            active.stretch_idx -= 1;
+            active.stretch_side = 0;
+        }
+        active.stretch_started_at_ms = Some(now_ms);
+        active.stretch_alert_fired = false;
+        tx.haptic(Haptic::Selection);
     }
 
     pub fn finalize_workout(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -3081,6 +3322,78 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("warmup-mobility", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Lower, now, &mut tx);
+                s.include_warmup = true;
+                s.include_stretch = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+            }),
+            ("stretch-unilateral", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Lower, now, &mut tx);
+                s.include_warmup = false;
+                s.include_stretch = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    // Pick a real unilateral stretch from RepDB so the Switch Sides badge is shown
+                    let uni_id = s
+                        .catalog
+                        .all()
+                        .find(|e| {
+                            e.category == anyset_domain::ExerciseCategory::Stretching
+                                && e.is_unilateral
+                                && anyset_engine::exercise_available(e, &s.location_equipment)
+                        })
+                        .map(|e| e.id.clone());
+                    if let Some(id) = uni_id {
+                        active.stretch_ids.insert(0, id);
+                    }
+                    active.stretch_idx = 0;
+                    active.stretch_side = 0;
+                    active.stretch_started_at_ms = Some(now - 6_000);
+                    active.stretch_alert_fired = false;
+                }
+                s.screen = Screen::Stretch;
+                s.sync_keep_screen_on();
+            }),
+            ("workout-tempo", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                let persist_cue = if let Some(active) = &mut s.active {
+                    let ex_id = active.blocks[0].slots[0].exercise_id.clone();
+                    if let Some(spec) = s.catalog.get(&ex_id) {
+                        // Compute a real capped 21–23 rep prescription so cap_adaptation and auto tempo_cue agree.
+                        // Home Gym DB cap is 55 lb each (110 lb total): 110 * (1 + (23 + 2) / 30) = 201.7 -> 202.0.
+                        let capped = prescribe_exercise(
+                            &s.catalog,
+                            spec,
+                            &s.location_equipment,
+                            202.0,
+                            2.0,
+                        );
+                        active.input_weight_lb = capped.display_setting_lb;
+                        active.input_reps = ((capped.reps_min + capped.reps_max) / 2).max(1);
+                        active.blocks[0].slots[0] = capped;
+                    }
+                    active.blocks[0]
+                        .slots[0]
+                        .tempo_cue
+                        .clone()
+                        .unwrap_or_else(|| "3-1-1-0".to_string())
+                } else {
+                    "3-1-1-0".to_string()
+                };
+                s.set_slot_tempo_cue(0, 0, Some(persist_cue), now, &mut tx);
             }),
         ],
         fonts: BUNDLED_FONTS,
@@ -3603,8 +3916,8 @@ mod tests {
         }
         assert_eq!(rt.state.screen, Screen::Stretch);
 
-        // Advance through stretches -> Summary
-        for step in 0..6 {
+        // Advance through stretches -> Summary (allowing for unilateral side switches)
+        for step in 0..8 {
             if rt.state.screen == Screen::Summary {
                 break;
             }
@@ -5141,5 +5454,256 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn warmup_progresses_from_mobility_drills_to_ramps_and_supports_one_tap_skip() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "split_lower", 0.1);
+        assert!(
+            !rt.state.plan.warmup_drills.is_empty(),
+            "expected joint-matched mobility drills on Lower warm-up"
+        );
+        let drill_count = rt.state.plan.warmup_drills.len();
+        let ramp_count = rt.state.plan.warmup_ramp.len();
+        assert!(ramp_count > 0, "expected load ramp sets after mobility drills");
+
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+        assert_eq!(rt.state.active.as_ref().unwrap().warmup_drill_idx, 0);
+
+        // Complete all mobility drills -> automatically transitions to Phase 2 (load ramps)
+        for i in 0..drill_count {
+            tap(&mut rt, "log_warmup_btn", 0.3 + (i as f64) * 0.1);
+            if i + 1 < drill_count {
+                assert_eq!(rt.state.screen, Screen::Warmup);
+                assert_eq!(rt.state.active.as_ref().unwrap().warmup_drill_idx, i + 1);
+            }
+        }
+        assert_eq!(rt.state.screen, Screen::Warmup);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().warmup_drill_idx,
+            drill_count
+        );
+        assert_eq!(rt.state.active.as_ref().unwrap().warmup_idx, 0);
+
+        // Complete load ramps -> lands on ActiveSet
+        for i in 0..ramp_count {
+            tap(&mut rt, "log_warmup_btn", 0.8 + (i as f64) * 0.1);
+        }
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Start a second session and verify 1-tap Skip still jumps directly to Workout
+        let mut rt2 = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt2.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt2.frame(0.0);
+        tap(&mut rt2, "split_lower", 0.1);
+        tap(&mut rt2, "start_workout_btn", 0.2);
+        assert_eq!(rt2.state.screen, Screen::Warmup);
+        tap(&mut rt2, "skip_warmup_btn", 0.3);
+        assert_eq!(rt2.state.screen, Screen::Workout);
+    }
+
+    #[test]
+    fn stretch_timer_persists_45s_fires_alert_and_switches_unilateral_sides() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let mut st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        st.include_warmup = false;
+        st.include_stretch = true;
+        st.recompute_plan(base_ms);
+        st.start_workout(base_ms, &mut Tx::default());
+
+        // Pick a real unilateral stretch from RepDB so side switching is verified
+        let uni_id = st
+            .catalog
+            .all()
+            .find(|e| {
+                e.category == anyset_domain::ExerciseCategory::Stretching
+                    && e.is_unilateral
+                    && anyset_engine::exercise_available(e, &st.location_equipment)
+            })
+            .expect("unilateral stretch exists in RepDB")
+            .id
+            .clone();
+        let other_id = st
+            .catalog
+            .all()
+            .find(|e| {
+                e.category == anyset_domain::ExerciseCategory::Stretching
+                    && e.id != uni_id
+                    && anyset_engine::exercise_available(e, &st.location_equipment)
+            })
+            .expect("second stretch exists")
+            .id
+            .clone();
+        if let Some(active) = &mut st.active {
+            active.stretch_ids = vec![uni_id, other_id];
+            active.stretch_idx = 0;
+            active.stretch_side = 0;
+            active.stretch_started_at_ms = Some(base_ms);
+            active.stretch_alert_fired = false;
+        }
+        st.screen = Screen::Stretch;
+        let _ = recorder.take_calls();
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(rt.find("stretch_side_badge").is_some());
+        tap(&mut rt, "stretch_dur_45", 0.1);
+        assert_eq!(rt.state.stretch_hold_sec, 45);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("stretch_hold_sec")
+                .unwrap()
+                .as_deref(),
+            Some("45")
+        );
+
+        // Toggle auto-advance off and back on to verify persistence
+        tap(&mut rt, "stretch_auto_toggle", 0.2);
+        assert!(!rt.state.stretch_auto_advance);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("stretch_auto_advance")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        tap(&mut rt, "stretch_auto_toggle", 0.3);
+        assert!(rt.state.stretch_auto_advance);
+
+        // Advance clock by 46 seconds and poll timers -> alert fires and switches to right side!
+        let mut tx = Tx::default();
+        let fired = rt.state.poll_timers(base_ms + 46_000, &mut tx);
+        assert!(fired);
+        let calls = recorder.take_calls();
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                RecordedPlatformCall::PlayAlert {
+                    kind: TimerKind::ShortPause,
+                    ..
+                }
+            )),
+            "expected stretch completion alert via PlatformBridge, got {calls:?}"
+        );
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.stretch_idx, 0);
+        assert_eq!(active.stretch_side, 1);
+        assert!(!active.stretch_alert_fired);
+
+        // Prev returns to side 0 cleanly; Skip jumps straight to next stretch
+        tap(&mut rt, "prev_stretch_btn", 0.4);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_side, 0);
+        tap(&mut rt, "skip_stretch_btn", 0.5);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_idx, 1);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_side, 0);
+    }
+
+    #[test]
+    fn active_set_displays_static_tempo_cue_and_toggles_haptic_metronome() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "split_push", 0.1);
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(rt.find("active_tempo_cue").is_none());
+
+        // Open Exercise Info sheet and select 3-1-1-0 tempo cue
+        tap(&mut rt, "info_btn", 0.3);
+        assert!(rt.find("info_tempo_section").is_some());
+        tap(&mut rt, "tempo_opt_3110", 0.4);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[0].slots[0]
+                .tempo_cue
+                .as_deref(),
+            Some("3-1-1-0")
+        );
+        tap(&mut rt, "overlay_close_btn", 0.5);
+
+        // Static tempo cue & Haptic Beat toggle appear on Active Set
+        assert!(rt.find("active_tempo_cue").is_some());
+        assert!(rt.find("tempo_metronome_toggle").is_some());
+
+        // Persisted to SQLite exercise_blocks.tempo_cue
+        let active = rt.state.active.as_ref().unwrap();
+        let blocks = rt
+            .state
+            .store
+            .list_exercise_blocks(&active.session_id)
+            .unwrap();
+        let cur_blk = blocks
+            .iter()
+            .find(|b| b.id == active.blocks[0].block_id)
+            .unwrap();
+        assert_eq!(cur_blk.tempo_cue.as_deref(), Some("3-1-1-0"));
+
+        // Toggle Haptic Beat ON and verify poll_timers ticks cleanly once per second
+        assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
+        tap(&mut rt, "tempo_metronome_toggle", 0.6);
+        assert!(rt.state.active.as_ref().unwrap().tempo_metronome_on);
+        let beat_ms = rt.state.active.as_ref().unwrap().tempo_last_beat_sec * 1000;
+        let mut tx = Tx::default();
+        assert!(!rt.state.poll_timers(beat_ms, &mut tx));
+        assert!(rt.state.poll_timers(beat_ms + 1_100, &mut tx));
+        assert!(!rt.state.poll_timers(beat_ms + 1_400, &mut tx));
+
+        // Clearing tempo cue disables metronome and persists None
+        tap(&mut rt, "info_btn", 0.7);
+        tap(&mut rt, "tempo_opt_none", 0.8);
+        tap(&mut rt, "overlay_close_btn", 0.9);
+        assert!(rt.find("active_tempo_cue").is_none());
+        assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
+        let blocks_after = rt
+            .state
+            .store
+            .list_exercise_blocks(&rt.state.active.as_ref().unwrap().session_id)
+            .unwrap();
+        let cur_after = blocks_after
+            .iter()
+            .find(|b| b.id == rt.state.active.as_ref().unwrap().blocks[0].block_id)
+            .unwrap();
+        assert_eq!(cur_after.tempo_cue, None);
     }
 }

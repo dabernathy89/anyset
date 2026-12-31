@@ -7,12 +7,12 @@ pub mod prescription;
 pub mod recovery;
 
 pub use planner::{
-    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, exercise_available,
-    plan_workout, rank_similar_swaps, recommend_split,
+    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, WarmupMobilityDrill,
+    exercise_available, plan_workout, rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
-    prescribe_exercise, total_to_display_setting,
+    format_tempo_cue_readable, prescribe_exercise, total_to_display_setting,
 };
 pub use recovery::{
     MuscleStatus, RecoverySnapshot, best_exercise_e1rm_lb, compute_recovery, estimate_e1rm_epley,
@@ -717,5 +717,95 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    #[test]
+    fn warmup_includes_joint_matched_mobility_drills_ahead_of_ramps() {
+        let cat = load_real_catalog();
+        let home = home_gym_equipment();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+
+        for split in [SplitKind::Lower, SplitKind::Upper] {
+            let plan = plan_workout(
+                &cat,
+                &PlanRequest {
+                    location_equipment: &home,
+                    history: &[],
+                    recovery: &rec,
+                    target_duration_min: 45,
+                    split_override: Some(split),
+                    include_warmup: true,
+                    include_plyo: false,
+                    include_cardio: false,
+                    include_stretch: true,
+                    allow_supersets: true,
+                },
+            );
+            assert!(
+                (2..=3).contains(&plan.warmup_drills.len()),
+                "expected 2..=3 mobility drills for {split:?}, got {}",
+                plan.warmup_drills.len()
+            );
+            // Verify distinct IDs and non-empty prescription/cue
+            let unique_ids: std::collections::HashSet<&str> = plan
+                .warmup_drills
+                .iter()
+                .map(|d| d.exercise_id.as_str())
+                .collect();
+            assert_eq!(unique_ids.len(), plan.warmup_drills.len());
+            let stretch_set: std::collections::HashSet<&str> = plan
+                .stretch_exercise_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for drill in &plan.warmup_drills {
+                assert!(!drill.name.is_empty());
+                assert!(!drill.prescription.is_empty());
+                assert!(!drill.cue.is_empty());
+                assert!(
+                    !stretch_set.contains(drill.exercise_id.as_str()),
+                    "mobility drill {} should not duplicate post-workout stretch when enough exist",
+                    drill.exercise_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn weight_cap_21_to_25_projected_reps_attaches_static_tempo_cue() {
+        let cat = load_real_catalog();
+        let home = home_gym_equipment();
+        let press = cat.get("db-bench-press").unwrap();
+
+        // Pick an e1RM that projects 21..=25 reps at 55 lb each (110 lb total) @ 2 RIR.
+        // Epley: proj_total = e1rm / (total_load) * 30 - 30, proj_mid = proj_total - rir
+        // For proj_mid = 22.5, rir = 2 -> proj_total = 24.5 -> e1rm = 110 * (1 + 24.5 / 30) = 199.83
+        let e1rm = 199.83;
+        let p = prescribe_exercise(&cat, press, &home, e1rm, 2.0);
+        assert!(p.cap_adaptation.is_some());
+        assert_eq!(p.display_setting_lb, 55.0);
+        assert_eq!(p.tempo_cue.as_deref(), Some("3-1-1-0"));
+        assert_eq!(
+            format_tempo_cue_readable("3-1-1-0"),
+            "3 down · 1 hold · 1 up"
+        );
+        assert_eq!(
+            format_tempo_cue_readable("4-1-1-0"),
+            "4 down · 1 hold · 1 up"
+        );
+        assert_eq!(
+            format_tempo_cue_readable("3-0-1-0"),
+            "3 down · 0 pause · 1 up"
+        );
+
+        // Uncapped e1RM (140 / 1.4 = 100 lb total = exact 50 lb DB) should NOT attach a tempo cue
+        let p_uncapped = prescribe_exercise(&cat, press, &home, 140.0, 2.0);
+        assert!(p_uncapped.cap_adaptation.is_none());
+        assert!(p_uncapped.tempo_cue.is_none());
     }
 }

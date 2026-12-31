@@ -4,6 +4,7 @@
 
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{EquipmentConstraint, ExecutionMode};
+use anyset_engine::format_tempo_cue_readable;
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
@@ -680,6 +681,48 @@ fn info_sheet(
         }
     }
 
+    // Tempo Cue selector (available whenever viewing a planned or active block slot)
+    if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
+        let current_tempo = prescribed.and_then(|p| p.tempo_cue.as_deref());
+        let mut tempo_row = row().w_full().gap(6.0);
+        for (opt_key, label, value) in [
+            ("tempo_opt_none", "None", None),
+            ("tempo_opt_3110", "3-1-1-0", Some("3-1-1-0")),
+            ("tempo_opt_3010", "3-0-1-0", Some("3-0-1-0")),
+            ("tempo_opt_4110", "4-1-1-0", Some("4-1-1-0")),
+        ] {
+            let selected = current_tempo == value;
+            let owned = value.map(str::to_string);
+            tempo_row = tempo_row.child(
+                keycap(opt_key, label, selected, 48.0)
+                    .px(6.0)
+                    .grow(1.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_slot_tempo_cue(b_idx, s_idx, owned.clone(), now_ms, tx);
+                    }),
+            );
+        }
+        let mut tempo_section = col()
+            .key("info_tempo_section")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("TEMPO CUE")
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(tempo_row);
+        if let Some(code) = current_tempo {
+            tempo_section = tempo_section.child(
+                text(format_tempo_cue_readable(code))
+                    .font(mono(12.0, 600.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            );
+        }
+        body = body.child(tempo_section);
+    }
+
     // Exercise history (all-time SQLite sessions + cross-location best e1RM)
     let hist = s.exercise_history_summary(exercise_id);
     let now_sec = now_ms / 1000;
@@ -886,7 +929,7 @@ fn info_sheet(
 
     if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
         body = body.child(
-            keycap("info_swap_btn", "Swap This Exercise", false, 44.0)
+            keycap("info_swap_btn", "Swap This Exercise", false, 48.0)
                 .w_full()
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     st.overlay = Overlay::Swap {

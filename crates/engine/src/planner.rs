@@ -30,6 +30,14 @@ pub struct PlannedBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarmupMobilityDrill {
+    pub exercise_id: String,
+    pub name: String,
+    pub prescription: String,
+    pub cue: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedWorkout {
     pub recommended_split: SplitKind,
     pub chosen_split: SplitKind,
@@ -40,6 +48,7 @@ pub struct PlannedWorkout {
     pub cardio_min: u16,
     pub stretch_min: u16,
     pub plyo_note: Option<String>,
+    pub warmup_drills: Vec<WarmupMobilityDrill>,
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub blocks: Vec<PlannedBlock>,
     pub stretch_exercise_ids: Vec<String>,
@@ -766,7 +775,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     };
 
     // Post-workout stretches matched to muscles trained across all planned blocks
-    let stretch_exercise_ids = if req.include_stretch {
+    let stretch_exercise_ids: Vec<String> = if req.include_stretch {
         let trained: Vec<MuscleGroup> = blocks
             .iter()
             .flat_map(|b| b.exercises.iter())
@@ -784,6 +793,37 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         Vec::new()
     };
 
+    // Joint-matched dynamic mobility drills ahead of load ramp sets
+    let warmup_drills = if req.include_warmup {
+        let trained_primary_muscles: Vec<MuscleGroup> = {
+            let main_muscles: Vec<MuscleGroup> = blocks
+                .iter()
+                .filter(|b| b.role == BlockRole::Main)
+                .flat_map(|b| b.exercises.iter())
+                .filter_map(|p| catalog.get(&p.exercise_id))
+                .flat_map(|e| e.primary_muscles())
+                .collect();
+            if main_muscles.is_empty() {
+                blocks
+                    .iter()
+                    .flat_map(|b| b.exercises.iter())
+                    .filter_map(|p| catalog.get(&p.exercise_id))
+                    .flat_map(|e| e.primary_muscles())
+                    .collect()
+            } else {
+                main_muscles
+            }
+        };
+        select_warmup_mobility_drills(
+            catalog,
+            &trained_primary_muscles,
+            req.location_equipment,
+            &stretch_exercise_ids,
+        )
+    } else {
+        Vec::new()
+    };
+
     let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
 
@@ -797,10 +837,89 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         cardio_min: cardio_est.round() as u16,
         stretch_min: stretch_min_f.round() as u16,
         plyo_note,
+        warmup_drills,
         warmup_ramp,
         blocks,
         stretch_exercise_ids,
     }
+}
+
+fn select_warmup_mobility_drills(
+    catalog: &ExerciseCatalog,
+    trained_primary_muscles: &[MuscleGroup],
+    location_equipment: &[LocationEquipment],
+    stretch_exercise_ids: &[String],
+) -> Vec<WarmupMobilityDrill> {
+    if trained_primary_muscles.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<&ExerciseSpec> = catalog
+        .stretches_for_muscles(trained_primary_muscles)
+        .into_iter()
+        .filter(|s| exercise_available(s, location_equipment))
+        .collect();
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let stretch_set: HashSet<&str> = stretch_exercise_ids.iter().map(String::as_str).collect();
+    let mut picked: Vec<&ExerciseSpec> = Vec::new();
+    let mut picked_ids: HashSet<&str> = HashSet::new();
+    let mut covered_muscles: HashSet<MuscleGroup> = HashSet::new();
+
+    // Pass 1: distinct primary muscle, not duplicated in post-workout stretches
+    // Pass 2: any remaining not duplicated in post-workout stretches
+    // Pass 3: allow overlap with stretches if fewer than 3 unique drills exist
+    for pass in 0..3 {
+        for ex in &candidates {
+            if picked.len() >= 3 {
+                break;
+            }
+            if picked_ids.contains(ex.id.as_str()) {
+                continue;
+            }
+            let in_stretch = stretch_set.contains(ex.id.as_str());
+            if pass < 2 && in_stretch {
+                continue;
+            }
+            if pass == 0 {
+                let adds_new_muscle = ex
+                    .primary_muscles()
+                    .any(|m| trained_primary_muscles.contains(&m) && !covered_muscles.contains(&m));
+                if !adds_new_muscle {
+                    continue;
+                }
+            }
+            picked_ids.insert(ex.id.as_str());
+            for m in ex.primary_muscles() {
+                covered_muscles.insert(m);
+            }
+            picked.push(*ex);
+        }
+    }
+
+    picked
+        .into_iter()
+        .map(|ex| {
+            let prescription = if ex.is_unilateral {
+                "8 each side".to_string()
+            } else {
+                "10 smooth reps".to_string()
+            };
+            let cue = ex
+                .instructions
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Move smoothly through a pain-free range with steady breathing.".to_string());
+            WarmupMobilityDrill {
+                exercise_id: ex.id.clone(),
+                name: ex.name.clone(),
+                prescription,
+                cue,
+            }
+        })
+        .collect()
 }
 
 fn adjusted_sets_for_fatigue(ex: &ExerciseSpec, recovery: &RecoverySnapshot) -> u8 {

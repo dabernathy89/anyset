@@ -20,6 +20,26 @@ pub struct PrescribedExercise {
     pub cap_adaptation: Option<CapAdaptation>,
     pub use_myo_reps: bool,
     pub suggested_band_boost_lb: Option<f32>,
+    pub tempo_cue: Option<String>,
+}
+
+/// Formats a 4-digit eccentric-pause-concentric-top tempo code (e.g. `"3-1-1-0"`)
+/// into a plain-language static cue (e.g. `"3 down · 1 hold · 1 up"`).
+pub fn format_tempo_cue_readable(code: &str) -> String {
+    let parts: Vec<&str> = code.split('-').map(str::trim).collect();
+    if parts.len() >= 3 {
+        let down = parts[0];
+        let pause = parts[1];
+        let up = parts[2];
+        let pause_label = if pause == "0" { "pause" } else { "hold" };
+        if parts.len() >= 4 && !parts[3].is_empty() && parts[3] != "0" {
+            format!("{down} down · {pause} {pause_label} · {up} up · {} top", parts[3])
+        } else {
+            format!("{down} down · {pause} {pause_label} · {up} up")
+        }
+    } else {
+        code.trim().to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +104,7 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: None,
         };
     };
 
@@ -107,6 +128,7 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: None,
         };
     }
 
@@ -125,6 +147,7 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: None,
         };
     }
 
@@ -175,6 +198,12 @@ pub fn prescribe_exercise(
         None
     };
 
+    let tempo_cue = if (20.5..=25.5).contains(&proj_mid) {
+        Some("3-1-1-0".to_string())
+    } else {
+        None
+    };
+
     PrescribedExercise {
         exercise_id: exercise.id.clone(),
         display_setting_lb: snapped_display,
@@ -192,6 +221,7 @@ pub fn prescribe_exercise(
         }),
         use_myo_reps,
         suggested_band_boost_lb,
+        tempo_cue,
     }
 }
 
