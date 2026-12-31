@@ -104,7 +104,7 @@ All workout generation and mid-session replanning executes deterministically in 
 - **Canonical Muscle Groups (18 groups):** Chest, Upper Back, Lats, Front Delts, Side Delts, Rear Delts, Biceps, Triceps, Forearms, Quads, Hamstrings, Glutes, Calves, Adductors, Traps, Abs, Erectors, Hip Flexors.
 - **Effective Sets with Fractional Credit (Per-Set Attribution):**
   - Every hard working set (`RIR ≤ 4`) is attributed via `workout_sets.exercise_id` (not the parent block), logging `1.0` set to that set's primary muscle(s) and `0.5` (or exercise-specific fractional weight) to secondary synergists (e.g., DB Chest Press = `1.0` Chest, `0.5` Triceps, `0.5` Front Delts).
-  - **Myo-Rep Rounds:** The opening set credits the whole round as `1.0` set. Its `myo_mini` burst rows add no weekly volume or fatigue.
+  - **Myo-Rep Rounds:** The opening set credits the whole round as `1.0` set. Its `myo_mini` burst rows add no weekly volume or fatigue. Set counts, session volume and e1RM trends skip them too.
   - **Volume Caps:** The per-session cap applies to every muscle contributing `≥ 0.45` per set. The weekly-target cutoff applies only to an exercise's primary muscles, so a helper that is done for the week never blocks an undertrained primary.
   - **Mid-Block Swaps:** Because attribution and e1RM updates run per logged set, swapping exercises mid-block (e.g., Set 1 `DB Chest Press` → Sets 2–4 `DB Floor Press`) keeps the `SET 2 OF 4` UI continuous while crediting exact muscle stimulus and progression history to each exercise separately.
 - **Cardio, Plyometrics & Conditioning Fatigue Coupling:**
@@ -315,6 +315,8 @@ const result = await genai.decisions.create({
 ### 6.1 Sync Topology
 - **Client (`crates/storage` + `crates/sync`):**
   - Every UI mutation writes atomically to local SQLite domain tables **and** appends a serialized domain event to `local_outbox` with a UUIDv7 `op_id`.
+  - Deletes are ordinary ops (`action: "delete"`, payload `{ "id": … }`), one per row. Neither side cascades, so deleting a session queues its sets, then its blocks, then the session.
+  - The server returns a device's own ops too. While a workout row's delete is still in the outbox, pulled upserts for that row are skipped so it can't reappear before the delete is sent.
   - Sync runs on: app foreground, workout completion, equipment change, and debounced background flush (every 15s during an active workout if online).
 - **Cloudflare Worker (`cloudflare/src/index.ts`):**
   - Authenticates bearer JWT (Cloudflare Access / passkey / lightweight personal API token for v1).

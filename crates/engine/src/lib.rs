@@ -16,20 +16,21 @@ pub use prescription::{
     prescribe_exercise, total_to_display_setting,
 };
 pub use recovery::{
-    MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
-    best_exercise_e1rm_lb, compute_recovery, detect_reacclimation, estimate_e1rm_epley,
-    projected_reps_at_load, reacclimation_factor_for_days, target_load_from_e1rm,
-    working_exercise_e1rm,
+    ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
+    best_exercise_e1rm_lb, compute_exercise_trend, compute_recovery, counts_toward_weekly_volume,
+    detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load,
+    reacclimation_factor_for_days, target_load_from_e1rm, working_exercise_e1rm,
 };
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     use anyset_catalog::ExerciseCatalog;
     use anyset_domain::{
-        BandSpec, BandUses, CapStrategy, EquipmentConstraint, LocationEquipment, MuscleGroup,
-        MuscleTarget, PulleyRatio, SetKind, SplitKind, WorkoutSet,
+        AutoPickTier, BandSpec, BandUses, CapStrategy, EquipmentConstraint, ExercisePreference,
+        LocationEquipment, MuscleGroup, MuscleTarget, PulleyRatio, SetKind, SplitKind, WorkoutSet,
     };
     use proptest::prelude::*;
 
@@ -242,6 +243,7 @@ mod tests {
         // e1RM stays cleanly separated per exercise_id
         assert!(best_exercise_e1rm_lb("db-bench-press", &history).unwrap() > best_exercise_e1rm_lb("dumbbell-floor-press", &history).unwrap());
 
+        let empty_prefs = HashMap::new();
         // Plan a 45-min Home Gym workout with an explicit Upper override
         let plan = plan_workout(
             &cat,
@@ -256,6 +258,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: true,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -271,6 +275,7 @@ mod tests {
             true,
             &home_gym_equipment(),
             &history,
+            &empty_prefs,
             now,
             false,
             5,
@@ -361,6 +366,7 @@ mod tests {
             name: name.into(),
             category,
             pattern,
+            auto_pick_tier: AutoPickTier::Mainstream,
             is_compound: true,
             is_unilateral: false,
             is_bodyweight: eq == "none",
@@ -488,6 +494,7 @@ mod tests {
             updated_at: 1,
         });
 
+        let empty_prefs = HashMap::new();
         let plan = plan_workout(
             &cat,
             &PlanRequest {
@@ -501,6 +508,8 @@ mod tests {
                 include_cardio: true,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -540,6 +549,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -571,6 +582,7 @@ mod tests {
             }
         }
 
+        let empty_prefs = HashMap::new();
         // Upper day can still pick fresh upper-body plyos (Plyo Push-Up)
         let upper_plan = plan_workout(
             &cat,
@@ -585,6 +597,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -607,6 +621,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -632,6 +648,7 @@ mod tests {
             name: id.into(),
             category: ExerciseCategory::Strength,
             pattern: MovementPattern::HorizontalPush,
+            auto_pick_tier: AutoPickTier::Mainstream,
             is_compound: true,
             is_unilateral: false,
             is_bodyweight: display == LoadDisplayMode::BodyweightPlus,
@@ -737,6 +754,90 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    #[test]
+    fn compute_exercise_trend_calculates_30d_delta_and_chronological_points() {
+        let now = 1_798_500_000i64;
+        let mk = |id: &str, ex: &str, w: f32, reps: u16, rir: f32, kind: SetKind, ts: i64| {
+            WorkoutSet {
+                id: id.into(),
+                block_id: "b".into(),
+                exercise_id: ex.into(),
+                set_index: 0,
+                set_kind: kind,
+                target_weight_lb: Some(w),
+                target_reps_min: Some(reps),
+                target_reps_max: Some(reps),
+                target_rir: Some(rir),
+                actual_weight_lb: Some(w),
+                actual_reps: Some(reps),
+                actual_rir: Some(rir),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: None,
+                completed_at: Some(ts),
+            }
+        };
+
+        // 10 sessions across 45 days (tests >8 truncation, warmup exclusion, same-day max, 30d delta)
+        let mut history = vec![
+            mk("wu", "db-bench-press", 200.0, 10, 0.0, SetKind::Warmup, now - 86_400),
+            mk("other", "dumbbell-floor-press", 180.0, 10, 0.0, SetKind::Working, now - 86_400),
+        ];
+        let day_offsets = [45, 38, 25, 20, 16, 12, 9, 6, 3, 1];
+        let weights = [100.0f32, 105.0, 110.0, 115.0, 112.5, 117.5, 120.0, 122.5, 125.0, 130.0];
+        for (i, (&d, &w)) in day_offsets.iter().zip(weights.iter()).enumerate() {
+            let ts = now - d * 86_400;
+            // Lower set same day should be ignored in favor of higher set
+            history.push(mk(&format!("lo-{i}"), "db-bench-press", w - 10.0, 8, 2.0, SetKind::Working, ts));
+            history.push(mk(&format!("hi-{i}"), "db-bench-press", w, 10, 2.0, SetKind::Working, ts + 120));
+        }
+
+        let trend = compute_exercise_trend("db-bench-press", &history, now).unwrap();
+        assert_eq!(trend.points_lb.len(), 8);
+        assert_eq!(trend.session_count, 10);
+        assert_eq!(trend.last_performed_at, now - 86_400 + 120);
+        // Oldest of the last 8 points corresponds to day 25 (110 lb x 10 @ 2 RIR -> 154 lb)
+        let expected_d25 = estimate_e1rm_epley(110.0, 10, 2.0);
+        let expected_latest = estimate_e1rm_epley(130.0, 10, 2.0);
+        assert!((trend.points_lb[0] - expected_d25).abs() < 0.01);
+        assert!((trend.points_lb[7] - expected_latest).abs() < 0.01);
+        assert!((trend.latest_e1rm_lb - expected_latest).abs() < 0.01);
+        assert!((trend.best_e1rm_lb - expected_latest).abs() < 0.01);
+        // 30d delta compares newest (d1) vs earliest inside [now - 30d, now] (d25)
+        assert!((trend.delta_30d_lb.unwrap() - (expected_latest - expected_d25)).abs() < 0.01);
+
+        // Single exposure returns delta_30d_lb: None
+        let single = compute_exercise_trend("dumbbell-floor-press", &history, now).unwrap();
+        assert_eq!(single.points_lb.len(), 1);
+        assert_eq!(single.delta_30d_lb, None);
+
+        // All exposures older than 30d return delta_30d_lb: None
+        let old_hist = vec![
+            mk("old-1", "deadlift", 225.0, 5, 2.0, SetKind::Working, now - 60 * 86_400),
+            mk("old-2", "deadlift", 245.0, 5, 2.0, SetKind::Working, now - 40 * 86_400),
+        ];
+        let old_trend = compute_exercise_trend("deadlift", &old_hist, now).unwrap();
+        assert_eq!(old_trend.delta_30d_lb, None);
+
+        // Myo-rep mini-bursts are fragments of the opening set, so they never form a data point,
+        // even when a high-RIR entry would give them the higher e1RM.
+        let myo = vec![
+            mk("open", "lateral-raise", 30.0, 16, 1.0, SetKind::Working, now - 86_400),
+            mk("mini", "lateral-raise", 60.0, 5, 3.0, SetKind::MyoMini, now - 86_400 + 30),
+        ];
+        let myo_trend = compute_exercise_trend("lateral-raise", &myo, now).unwrap();
+        assert_eq!(myo_trend.points_lb, vec![estimate_e1rm_epley(30.0, 16, 1.0)]);
+        assert_eq!(myo_trend.last_performed_at, now - 86_400);
+        assert!(compute_exercise_trend("lateral-raise", &myo[1..], now).is_none());
     }
 
     fn commercial_gym_equipment() -> Vec<LocationEquipment> {
@@ -856,11 +957,24 @@ mod tests {
                 notes: None,
                 updated_at: 1,
             },
+            LocationEquipment {
+                location_id: "comm".into(),
+                equipment_id: "pullup_bar".into(),
+                available: true,
+                constraint: EquipmentConstraint::Station {
+                    supports_added_weight: true,
+                    max_added_weight_lb: Some(90.0),
+                    added_weight_increment_lb: Some(5.0),
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
         ];
         for id in [
             "adjustable_bench",
+            "power_rack",
             "squat_rack",
-            "pullup_bar",
             "dip_station",
             "back_extension",
             "ez_bar",
@@ -873,6 +987,345 @@ mod tests {
     }
 
     #[test]
+    fn auto_planner_only_picks_mainstream_lifts_and_gates_advanced_behind_opt_in() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+        let eq = commercial_gym_equipment();
+        let empty_prefs = HashMap::new();
+
+        for split in [
+            SplitKind::Lower,
+            SplitKind::Upper,
+            SplitKind::FullBody,
+            SplitKind::Push,
+            SplitKind::Pull,
+            SplitKind::ArmsDelts,
+            SplitKind::ChestBack,
+        ] {
+            let plan = plan_workout(
+                &cat,
+                &PlanRequest {
+                    location_equipment: &eq,
+                    history: &[],
+                    recovery: &rec,
+                    target_duration_min: 75,
+                    split_override: Some(split),
+                    include_warmup: false,
+                    include_plyo: false,
+                    include_cardio: false,
+                    include_stretch: false,
+                    allow_supersets: true,
+                    exercise_preferences: &empty_prefs,
+                    include_advanced_lifts: false,
+                    bypass_reacclimation: false,
+                    now_epoch_sec: now,
+                },
+            );
+            assert!(!plan.blocks.is_empty(), "split {split:?} should produce blocks");
+            for b in &plan.blocks {
+                for p in &b.exercises {
+                    let sp = cat.get(&p.exercise_id).unwrap();
+                    assert_eq!(
+                        sp.auto_pick_tier,
+                        AutoPickTier::Mainstream,
+                        "split {split:?} auto-picked non-mainstream lift {} ({:?})",
+                        sp.id,
+                        sp.auto_pick_tier
+                    );
+                }
+            }
+        }
+
+        // Favoriting a ManualOnly lift explicitly allows it into auto-picks
+        let mut fav_prefs = HashMap::new();
+        let manual_id = cat
+            .all()
+            .find(|e| {
+                e.category == anyset_domain::ExerciseCategory::Strength
+                    && e.auto_pick_tier == AutoPickTier::ManualOnly
+                    && e.primary_muscles().any(|m| m == MuscleGroup::Chest)
+                    && exercise_available(e, &eq)
+            })
+            .expect("manual-only chest exercise exists")
+            .id
+            .clone();
+        fav_prefs.insert(manual_id.clone(), ExercisePreference::Favorite);
+        let fav_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &fav_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let picked: Vec<&str> = fav_plan
+            .blocks
+            .iter()
+            .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.as_str()))
+            .collect();
+        assert!(
+            picked.contains(&manual_id.as_str()),
+            "favorited ManualOnly exercise {manual_id} should be eligible in auto-picks (got {picked:?})"
+        );
+
+        // Favoriting an Advanced lift when opt-in is OFF works, and with opt-in ON Advanced lifts pass the gate
+        let mut adv_fav = HashMap::new();
+        adv_fav.insert("behind-the-neck-press".to_string(), ExercisePreference::Favorite);
+        let adv_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &adv_fav,
+                include_advanced_lifts: true,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        for b in &adv_plan.blocks {
+            for p in &b.exercises {
+                let sp = cat.get(&p.exercise_id).unwrap();
+                assert_ne!(sp.auto_pick_tier, AutoPickTier::ManualOnly);
+            }
+        }
+    }
+
+    #[test]
+    fn excluded_exercises_never_appear_in_plan_or_swaps_and_favorites_rank_first() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+        let eq = commercial_gym_equipment();
+
+        let mut prefs = HashMap::new();
+        prefs.insert("db-bench-press".into(), ExercisePreference::Excluded);
+        prefs.insert("bench-press".into(), ExercisePreference::Excluded);
+        prefs.insert("incline-db-press".into(), ExercisePreference::Favorite);
+
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let picked: Vec<&str> = plan
+            .blocks
+            .iter()
+            .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.as_str()))
+            .collect();
+        assert!(!picked.contains(&"db-bench-press"));
+        assert!(!picked.contains(&"bench-press"));
+        assert!(picked.contains(&"incline-db-press"));
+
+        // Swaps keep Excluded items reachable at the very bottom (after all non-excluded swaps)
+        let cur = cat.get("dumbbell-floor-press").unwrap();
+        let swaps = rank_similar_swaps(&cat, cur, false, &eq, &[], &prefs, now, false, 10);
+        let first_excl = swaps
+            .iter()
+            .position(|c| prefs.get(&c.exercise_id) == Some(&ExercisePreference::Excluded))
+            .expect("excluded lifts stay available at the bottom of swaps");
+        assert!(
+            first_excl > 0,
+            "non-excluded swaps must rank ahead of excluded swaps"
+        );
+        assert!(
+            swaps[first_excl..]
+                .iter()
+                .all(|c| prefs.get(&c.exercise_id) == Some(&ExercisePreference::Excluded)),
+            "all excluded swaps must sit strictly at the bottom of the list"
+        );
+        assert!(swaps[first_excl..].iter().any(|c| c.exercise_id == "db-bench-press"));
+        assert!(swaps[first_excl..].iter().any(|c| c.exercise_id == "bench-press"));
+
+        // Favorite non-chain alternative ranks ahead of neutral non-chain alternatives
+        let mut fav_only = HashMap::new();
+        fav_only.insert("decline-bench-press".into(), ExercisePreference::Favorite);
+        let ranked = rank_similar_swaps(&cat, cur, false, &eq, &[], &fav_only, now, false, 10);
+        let decline_pos = ranked
+            .iter()
+            .position(|c| c.exercise_id == "decline-bench-press")
+            .expect("decline-bench-press present in swaps");
+        let chain_len = ranked
+            .iter()
+            .filter(|c| cur.cap_escalation_chain.contains(&c.exercise_id))
+            .count();
+        assert_eq!(
+            decline_pos, chain_len,
+            "favorite should rank immediately after cap_escalation_chain items"
+        );
+    }
+
+    #[test]
+    fn staple_compounds_stay_stable_over_6_to_8_weeks_while_accessories_rotate() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let eq = commercial_gym_equipment();
+        let empty_prefs = HashMap::new();
+
+        let mk_set = |id: &str, ex: &str, ts: i64| WorkoutSet {
+            id: id.into(),
+            block_id: "b".into(),
+            exercise_id: ex.into(),
+            set_index: 0,
+            set_kind: SetKind::Working,
+            target_weight_lb: Some(100.0),
+            target_reps_min: Some(8),
+            target_reps_max: Some(12),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(100.0),
+            actual_reps: Some(10),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: Some(90),
+            completed_at: Some(ts),
+        };
+
+        // Case 1: Primary compound performed 30 days ago (within 6-8 weeks) stays prioritized
+        let baseline_rec = compute_recovery(&cat, &targets, &[], now);
+        let compound_hist = vec![mk_set("c1", "decline-bench-press", now - 30 * 86_400)];
+        let stable_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &compound_hist,
+                recovery: &baseline_rec,
+                target_duration_min: 75,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let stable_ids: Vec<&str> = stable_plan
+            .blocks
+            .iter()
+            .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.as_str()))
+            .collect();
+        // Verify compound stability bonus actually kept the staple lift across a 4+ week block
+        assert!(
+            stable_ids.contains(&"decline-bench-press"),
+            "30-day-old compound should receive stability bonus: {stable_ids:?}"
+        );
+
+        // Case 2: Accessory isolation performed 3 days ago rotates to another Side Delt lift
+        let base_push = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &baseline_rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let first_lat = base_push
+            .blocks
+            .iter()
+            .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.as_str()))
+            .find(|id| *id == "lateral-raise" || *id == "cable-lateral-raise")
+            .expect("base push includes a lateral raise accessory");
+
+        let acc_hist = vec![mk_set("a1", first_lat, now - 3 * 86_400)];
+        let rotated_push = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &acc_hist,
+                recovery: &baseline_rec,
+                target_duration_min: 60,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let rotated_lat = rotated_push
+            .blocks
+            .iter()
+            .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.as_str()))
+            .find(|id| *id == "lateral-raise" || *id == "cable-lateral-raise")
+            .expect("rotated push includes a lateral raise accessory");
+        assert_ne!(
+            first_lat, rotated_lat,
+            "recently performed accessory ({first_lat}) should rotate to its mainstream counterpart"
+        );
+    }
+
+    #[test]
     fn long_upper_lower_push_pull_sessions_respect_per_muscle_session_caps() {
         let cat = load_real_catalog();
         let eq = commercial_gym_equipment();
@@ -882,6 +1335,7 @@ mod tests {
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
         let rec = compute_recovery(&cat, &targets, &[], now);
+        let empty_prefs = HashMap::new();
 
         for split in [
             SplitKind::Upper,
@@ -904,6 +1358,8 @@ mod tests {
                         include_cardio: false,
                         include_stretch: true,
                         allow_supersets: true,
+                        exercise_preferences: &empty_prefs,
+                        include_advanced_lifts: false,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
                     },
@@ -931,6 +1387,7 @@ mod tests {
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
         let rec = compute_recovery(&cat, &targets, &[], now);
+        let empty_prefs = HashMap::new();
 
         let plan = plan_workout(
             &cat,
@@ -945,6 +1402,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -982,6 +1441,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: false,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1014,6 +1475,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
+        let empty_prefs = HashMap::new();
 
         for done in [
             vec![MuscleGroup::Triceps],
@@ -1040,6 +1502,8 @@ mod tests {
                         include_cardio: false,
                         include_stretch: false,
                         allow_supersets: true,
+                        exercise_preferences: &empty_prefs,
+                        include_advanced_lifts: false,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
                     },
@@ -1118,6 +1582,7 @@ mod tests {
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
         let mut rec = compute_recovery(&cat, &targets, &[], now);
+        let empty_prefs = HashMap::new();
 
         // Chest, FrontDelts, and Triceps already met their weekly targets!
         for m in [
@@ -1144,6 +1609,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1191,6 +1658,8 @@ mod tests {
                 include_cardio: false,
                 include_stretch: true,
                 allow_supersets: true,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1236,6 +1705,7 @@ mod tests {
                 .map(|&m| MuscleTarget::standard(m, now))
                 .collect();
             let mut rec = compute_recovery(&cat, &targets, &[], now);
+            let empty_prefs = HashMap::new();
             // Simulate partial-to-complete weekly volume already logged
             for st in rec.muscles.values_mut() {
                 st.weekly_effective_sets = (st.weekly_target_sets * prior_fraction).round();
@@ -1254,6 +1724,8 @@ mod tests {
                     include_cardio: false,
                     include_stretch: true,
                     allow_supersets,
+                    exercise_preferences: &empty_prefs,
+                    include_advanced_lifts: false,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
                 },
