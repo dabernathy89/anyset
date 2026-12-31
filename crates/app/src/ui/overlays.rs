@@ -1959,15 +1959,15 @@ fn import_openset_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         .gap(10.0)
         .scroll(ScrollSpec::default())
         .child(
-            text("Paste any OpenSet v1 JSON workout (strength, supersets, or Hyrox FOR_TIME / EMOM / INTERVAL blocks) to run it directly in Anyset.")
+            text("Paste any OpenSet v1 JSON workout (strength, supersets, or FOR_TIME / EMOM / INTERVAL conditioning blocks) to run it directly in Anyset.")
                 .font(sans(13.0, 400.0))
                 .color(Color::srgb(TEXT_SECONDARY))
                 .wrap(),
         )
         .child(
-            keycap("openset_load_sample_btn", "Load Sample Hyrox + Strength OpenSet Plan", false, 44.0)
+            keycap("openset_load_sample_btn", "Load Sample Conditioning + Strength OpenSet Plan", false, 44.0)
                 .w_full()
-                .on_press(|st: &mut State, tx: &mut Tx| st.load_sample_hyrox_openset(tx)),
+                .on_press(|st: &mut State, tx: &mut Tx| st.load_sample_conditioning_openset(tx)),
         )
         .child(
             el().w_full()

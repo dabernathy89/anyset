@@ -23,7 +23,7 @@ pub struct MuscleStatus {
 pub struct RecoverySnapshot {
     pub muscles: HashMap<MuscleGroup, MuscleStatus>,
     /// Systemic / CNS / aerobic readiness (`0.0`..=`1.0`), impacted by heavy compounds,
-    /// plyometrics, and Hyrox/cardio conditioning blocks.
+    /// plyometrics, and cardio/conditioning blocks.
     pub systemic_readiness: f32,
 }
 
@@ -89,7 +89,7 @@ pub fn compute_recovery(
             continue;
         };
 
-        // Conditioning / Hyrox / Plyo sets contribute both systemic fatigue and local muscular fatigue
+        // Conditioning / Cardio / Plyo sets contribute both systemic fatigue and local muscular fatigue
         if matches!(
             ex.category,
             ExerciseCategory::Cardio | ExerciseCategory::Plyometrics

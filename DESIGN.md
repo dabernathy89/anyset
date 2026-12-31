@@ -8,7 +8,7 @@
 - **Locked Visual World — Option C: "Field Instrument" (Tactile Gym Hardware):**
   - *References:* Teenage Engineering tactile keycaps, Garmin Tactix / rugged athletic stopwatches, calibrated gym timers.
   - Deep matte charcoal-olive slabs (`#121514` / `#1B201E`), physical keycap buttons with a crisp `2px` bottom lip that travel `2px` down when pressed (and stay visibly depressed when selected), recessed dark telemetry windows for numbers, segmented recovery gauges, micro-tick section dividers, and warm bone-white faceplates for RepDB visual assets.
-  - Naturally spans both **progressive overload lifting** and **Hyrox / cardio / interval execution** (EMOM, FOR_TIME, sled/erg timers) in one cohesive physical-instrument aesthetic.
+  - Naturally spans both **progressive overload lifting** and **cardio / plyometrics / conditioning execution** (EMOM, FOR_TIME, sled/erg timers) in one cohesive physical-instrument aesthetic.
   - Optional future daylight companion theme ("Chalk & Paper") shares the exact same component geometry and semantic tokens.
 
 ---
@@ -64,7 +64,7 @@ At any moment during a workout, **only one semantic accent fills a large area**:
 
 | Token | Size / Weight | Line Height | Usage |
 | --- | --- | --- | --- |
-| `--type-timer-hero` | `96sp` Bold Mono | `1.0` | Inter-set rest (`1:24`), short pause (`9`), or live Hyrox/interval clock |
+| `--type-timer-hero` | `96sp` Bold Mono | `1.0` | Inter-set rest (`1:24`), short pause (`9`), or live cardio/interval clock |
 | `--type-load-hero` | `56sp` Bold Mono | `1.0` | Two-column primary targets (`55` LB EACH HAND \| `15–17` REPS, or `1000m` \| `3:55 /km`) |
 | `--type-screen-title` | `24sp` SemiBold Sans | `1.2` | Active exercise / station name, Today header |
 | `--type-counter` | `20sp` SemiBold Sans | `1.2` | Set, round, or interval counter (`SET 2 OF 4`, `ROUND 2 OF 3`, `INTERVAL 4 OF 8`) |
@@ -99,17 +99,17 @@ At any moment during a workout, **only one semantic accent fills a large area**:
 - Mid-block exercise swapping lives in **`Swap`** (same-pattern alternatives filtered to current location equipment, showing RepDB thumbnails, prescribed load × reps, `Just today` vs `Prefer from now on`, and keeping already-logged sets under their original exercise).
 
 ### B. Superset, Station & Up-Next Lookahead (Zero Context Loss)
-- Supersets and Hyrox Run+Station pairings count **rounds** (`ROUND 2 OF 3`) with a `3dp` Violet rail joining fixed-position headers.
+- Supersets and paired Run+Station circuits count **rounds** (`ROUND 2 OF 3`) with a `3dp` Violet rail joining fixed-position headers.
 - The mid-screen Lookahead sheet shows remaining blocks (each with a 1-tap `Swap` keycap), a live status/timer strip, and a **`Complete [exercise / superset] early (N of M logged)`** keycap at the bottom while keeping the main CTA live underneath.
 
 ### C. Clear Rest & Interval Hierarchy (Grayscale-Proof)
 - **Long Rest (Signal Teal):** Solid Teal band, `96sp` `mm:ss`, continuous progress bar, actionable Setup Card, RIR & rep-correction row, `−15s / +15s`, outlined `SKIP REST`, and bone-white overrun (`+0:12`).
 - **Short Pause (Solar Yellow):** Solid Solar Yellow band, `96sp` seconds-only, individual second pips, exercise header and divided rail preserved, burst rep picker, `End the set here`, `GO NOW`.
-- **Cardio / Hyrox Intervals (`FOR_TIME` / `EMOM` / `INTERVAL`):** Uses the same `96sp` recessed hardware stopwatch window with Safety Orange work band, lap/split counter, distance/pace readouts, and Signal Teal recovery intervals.
+- **Cardio / Conditioning Intervals (`FOR_TIME` / `EMOM` / `INTERVAL`):** Uses the same `96sp` recessed hardware stopwatch window with Safety Orange work band, lap/split counter, distance/pace readouts, and Signal Teal recovery intervals.
 - **Tempo / Paused Reps (`3-1-1-0`):** Static form cue + optional haptic metronome (never a countdown timer).
 
 ### D. "Recommend, Never Force" Launchpad
-- Today opens directly to the recommended session (`LOWER BODY`, `UPPER BODY`, or `HYROX CONDITIONING`) with top bar (`Home Gym ▾`, `Equipment (14)`, History, Settings), segmented recovery gauges, 5-row tappable plan, Warm-up/Stretch toggles budgeted inside total duration, `3 × 2` split override keycap grid, duration row, and `START — done by 6:52`.
+- Today opens directly to the recommended session (`LOWER BODY`, `UPPER BODY`, or `CONDITIONING`) with top bar (`Home Gym ▾`, `Equipment (14)`, History, Settings), segmented recovery gauges, tappable plan rows, Warm-up / Plyo / Cardio / Stretch toggles budgeted inside total duration, `3 × 2` split override keycap grid, duration row, and `START — ~45 MIN`.
 
 ---
 

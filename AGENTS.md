@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in **Anyset** (`lifting-tool`) — an offline-first native Android strength, hypertrophy, and hybrid/Hyrox training app built with **Rust + Anomaly's Rune**, **Cloudflare Workers & SQLite Durable Objects**, **OpenSet v1**, and **Gemini Decision 2** gym equipment scanning.
+Guidance for AI coding agents working in **Anyset** (`lifting-tool`) — an offline-first native Android strength, hypertrophy, cardio, plyometrics, and conditioning training app (supporting hybrid/race prep such as Hyrox) built with **Rust + Anomaly's Rune**, **Cloudflare Workers & SQLite Durable Objects**, **OpenSet v1**, and **Gemini Decision 2** gym equipment scanning.
 
 ## Source-of-Truth Documentation
 

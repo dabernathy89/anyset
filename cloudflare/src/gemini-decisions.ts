@@ -18,7 +18,7 @@ export interface CanonicalEquipmentItem {
 
 /**
  * Canonical gym equipment taxonomy evaluated in a single zero-output-token
- * Gemini Decision 2 pass, covering strength, hypertrophy, and Hyrox gear.
+ * Gemini Decision 2 pass, covering strength, hypertrophy, cardio, and plyometrics gear.
  */
 export const CANONICAL_EQUIPMENT: readonly CanonicalEquipmentItem[] = [
   // Free weights
@@ -50,15 +50,15 @@ export const CANONICAL_EQUIPMENT: readonly CanonicalEquipmentItem[] = [
   { id: "pec_deck", label: "Pec Deck / Rear Delt Fly", category: "cables_machines", prompt: "Is a pec deck / chest fly / reverse fly machine visible?" },
   { id: "calf_raise_machine", label: "Calf Raise Machine", category: "cables_machines", prompt: "Is a standing or seated calf raise machine visible?" },
 
-  // Hyrox / Conditioning / Plyo
-  { id: "sled_turf", label: "Sled + Turf", category: "hyrox_conditioning", prompt: "Is a push/pull prowler sled or indoor sprint turf visible?" },
-  { id: "ski_erg", label: "SkiErg", category: "hyrox_conditioning", prompt: "Is a Concept2 SkiErg or vertical ski ergometer visible?" },
-  { id: "rower", label: "RowErg / Rower", category: "hyrox_conditioning", prompt: "Is an indoor rowing machine (such as a Concept2 RowErg) visible?" },
-  { id: "air_bike", label: "Air / Assault Bike", category: "hyrox_conditioning", prompt: "Is a fan-resistance air bike (Assault Bike, Echo Bike) visible?" },
-  { id: "treadmill", label: "Treadmill", category: "hyrox_conditioning", prompt: "Is a motorized or curved manual treadmill visible?" },
-  { id: "wall_ball", label: "Wall Balls / Med Balls", category: "hyrox_conditioning", prompt: "Are soft wall balls or medicine balls visible?" },
-  { id: "sandbag", label: "Sandbag", category: "hyrox_conditioning", prompt: "Is a heavy training sandbag with handles visible?" },
-  { id: "plyo_box", label: "Plyo Box", category: "hyrox_conditioning", prompt: "Is a wooden, foam, or steel plyometric jump box visible?" },
+  // Cardio / Conditioning / Plyo
+  { id: "sled_turf", label: "Sled + Turf", category: "cardio_conditioning", prompt: "Is a push/pull prowler sled or indoor sprint turf visible?" },
+  { id: "ski_erg", label: "SkiErg", category: "cardio_conditioning", prompt: "Is a Concept2 SkiErg or vertical ski ergometer visible?" },
+  { id: "rower", label: "RowErg / Rower", category: "cardio_conditioning", prompt: "Is an indoor rowing machine (such as a Concept2 RowErg) visible?" },
+  { id: "air_bike", label: "Air / Assault Bike", category: "cardio_conditioning", prompt: "Is a fan-resistance air bike (Assault Bike, Echo Bike) visible?" },
+  { id: "treadmill", label: "Treadmill", category: "cardio_conditioning", prompt: "Is a motorized or curved manual treadmill visible?" },
+  { id: "wall_ball", label: "Wall Balls / Med Balls", category: "cardio_conditioning", prompt: "Are soft wall balls or medicine balls visible?" },
+  { id: "sandbag", label: "Sandbag", category: "cardio_conditioning", prompt: "Is a heavy training sandbag with handles visible?" },
+  { id: "plyo_box", label: "Plyo Box", category: "cardio_conditioning", prompt: "Is a wooden, foam, or steel plyometric jump box visible?" },
 
   // Bands & accessories
   { id: "resistance_bands", label: "Resistance Bands", category: "bands_accessories", prompt: "Are pull-up loop resistance bands or tube bands visible?" },
@@ -134,7 +134,7 @@ export function buildEquipmentDecisionQuestions(): Record<
       home_minimal: "Home, garage, or basement gym with compact free weights or single rack.",
       hotel_apartment: "Hotel or apartment fitness center with light dumbbells and 1-2 multi-gyms.",
       commercial_full: "Commercial strength/hypertrophy gym with multiple racks, machines, and full dumbbell run.",
-      hyrox_functional: "Functional fitness / Hyrox / CrossFit box with turf, sleds, ergs, and rigs.",
+      functional_conditioning: "Functional fitness / conditioning gym with turf, sleds, ergs, plyo boxes, and rigs.",
     },
   };
 

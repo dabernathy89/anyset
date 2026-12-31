@@ -95,6 +95,21 @@ pub fn prescribe_exercise(
     let actual_total = display_to_total_load(snapped_display, exercise.load_display, &eq.constraint);
     let max_display = eq.constraint.max_setting_lb().unwrap_or(snapped_display);
 
+    // Unweighted stations (ergs, treadmills, plyo boxes, bodyweight stations) are never weight-capped
+    if max_display <= 0.0 {
+        return PrescribedExercise {
+            exercise_id: exercise.id.clone(),
+            display_setting_lb: 0.0,
+            total_load_lb: 0.0,
+            reps_min: exercise.default_rep_min,
+            reps_max: exercise.default_rep_max,
+            target_rir,
+            cap_adaptation: None,
+            use_myo_reps: false,
+            suggested_band_boost_lb: None,
+        };
+    }
+
     // Check if the location's equipment cap (or increment gap) forces a lighter load (>3% below target)
     let is_capped = uncapped_display > max_display + 1e-3;
     let is_under_target = uncapped_total > 0.0 && actual_total > 0.0 && (uncapped_total - actual_total) > uncapped_total * 0.03;

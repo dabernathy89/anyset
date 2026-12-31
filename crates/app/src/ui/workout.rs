@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyset_domain::ExecutionMode;
+use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
@@ -182,17 +183,18 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
     let Some(ramp) = active.warmup_ramp.get(active.warmup_idx) else {
         return el();
     };
-    let first_ex = active
+    let first_main = active
         .blocks
-        .first()
+        .iter()
+        .find(|b| b.role == BlockRole::Main)
+        .or_else(|| active.blocks.first());
+    let first_ex = first_main
         .and_then(|b| b.slots.first())
         .and_then(|sl| s.catalog.get(&sl.exercise_id));
     let ex_name = first_ex.map(|e| e.name.as_str()).unwrap_or("Opening Lift");
     let unit = load_unit_label(first_ex);
 
-    let dropped_90_note = active
-        .blocks
-        .first()
+    let dropped_90_note = first_main
         .and_then(|b| b.slots.first())
         .is_some_and(|sl| sl.reps_min >= 15);
 
@@ -358,7 +360,12 @@ fn conditioning_station_body(
     let b_idx = active.block_idx;
 
     let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
-    let mode_tag = execution_mode_badge(blk.execution_mode);
+    let base_mode_tag = execution_mode_badge(blk.execution_mode);
+    let mode_tag = if blk.role == BlockRole::CardioFinisher {
+        format!("CARDIO FINISHER · {base_mode_tag}")
+    } else {
+        base_mode_tag.to_string()
+    };
     let counter_label = format!("STATION {} OF {}", blk.current_round, blk.total_rounds);
 
     // Compute live projected pace (/500m for SkiErg/RowErg, /km for Run/Sled)
@@ -377,6 +384,34 @@ fn conditioning_station_body(
         format!("RPE {:.1}", active.input_rpe)
     };
 
+    let mut header_actions = row()
+        .gap(6.0)
+        .child(
+            icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.open_active_exercise_info(tx);
+                },
+            ),
+        )
+        .child(
+            icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
+        );
+    if blk.role != BlockRole::Main {
+        header_actions = header_actions.child(
+            header_keycap("skip_block_btn", "Skip").on_press(move |st: &mut State, tx: &mut Tx| {
+                st.skip_current_block(now_ms, tx);
+            }),
+        );
+    }
+
     let header = row()
         .w_full()
         .justify_between()
@@ -390,28 +425,7 @@ fn conditioning_station_body(
                 .min_w(0.0)
                 .wrap(),
         )
-        .child(
-            row()
-                .gap(6.0)
-                .child(
-                    icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
-                        |st: &mut State, tx: &mut Tx| {
-                            st.open_active_exercise_info(tx);
-                        },
-                    ),
-                )
-                .child(
-                    icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            st.overlay = Overlay::Swap {
-                                block_idx: b_idx,
-                                slot_idx,
-                            };
-                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                        },
-                    ),
-                ),
-        );
+        .child(header_actions);
 
     // Safety Orange work band + 96sp recessed hardware stopwatch
     let stopwatch_band = col()
@@ -566,42 +580,67 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     let b_idx = active.block_idx;
     let is_superset = blk.execution_mode == ExecutionMode::Superset;
 
-    // Exercise title + Info & Swap context menu keycaps (DESIGN.md §6.A)
+    // Exercise title + Info & Swap (plus 1-tap Skip for optional Plyo Primer blocks)
+    let mut active_actions = row()
+        .gap(6.0)
+        .child(
+            icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.open_active_exercise_info(tx);
+                },
+            ),
+        )
+        .child(
+            icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
+        );
+    if blk.role != BlockRole::Main {
+        active_actions = active_actions.child(
+            header_keycap("skip_block_btn", "Skip").on_press(move |st: &mut State, tx: &mut Tx| {
+                st.skip_current_block(now_ms, tx);
+            }),
+        );
+    }
+
+    let title_col = if blk.role == BlockRole::PlyoPrimer {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text("PLYO PRIMER")
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(SOLAR_YELLOW)),
+            )
+            .child(
+                text(ex_name)
+                    .font(sans(22.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
+            )
+    } else {
+        col().grow(1.0).min_w(0.0).child(
+            text(ex_name)
+                .font(sans(22.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .wrap(),
+        )
+    };
+
     let header = row()
         .w_full()
         .justify_between()
         .items_center()
         .gap(8.0)
-        .child(
-            text(ex_name)
-                .font(sans(22.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY))
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .child(
-                    icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
-                        |st: &mut State, tx: &mut Tx| {
-                            st.open_active_exercise_info(tx);
-                        },
-                    ),
-                )
-                .child(
-                    icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            st.overlay = Overlay::Swap {
-                                block_idx: b_idx,
-                                slot_idx,
-                            };
-                            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                        },
-                    ),
-                ),
-        );
+        .child(title_col)
+        .child(active_actions);
 
     // Superset 3dp Violet rail pairing fixed-order A1 / A2 headers
     let superset_strip = if is_superset {

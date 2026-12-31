@@ -7,8 +7,8 @@ pub mod prescription;
 pub mod recovery;
 
 pub use planner::{
-    PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, exercise_available, plan_workout,
-    rank_similar_swaps, recommend_split,
+    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate, exercise_available,
+    plan_workout, rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
@@ -166,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn mid_block_swap_credits_each_set_to_its_own_exercise_and_hyrox_fatigues_legs() {
+    fn mid_block_swap_credits_each_set_to_its_own_exercise_and_conditioning_fatigues_legs() {
         let cat = load_real_catalog();
         let now = 1_700_000_000i64;
         let targets: Vec<MuscleTarget> = MuscleGroup::ALL
@@ -243,6 +243,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
                 include_stretch: true,
                 allow_supersets: true,
             },
@@ -317,5 +319,270 @@ mod tests {
             prop_assert!(p.reps_min <= p.reps_max);
             prop_assert!(p.reps_max <= 30);
         }
+    }
+
+    fn synthetic_hybrid_catalog() -> ExerciseCatalog {
+        use anyset_domain::{
+            ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern, MuscleContribution,
+        };
+        let mc = |muscle, weight| MuscleContribution { muscle, weight };
+        let spec = |id: &str,
+                    name: &str,
+                    category: ExerciseCategory,
+                    pattern: MovementPattern,
+                    eq: &str,
+                    muscles: Vec<MuscleContribution>| ExerciseSpec {
+            id: id.into(),
+            name: name.into(),
+            category,
+            pattern,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: eq == "none",
+            load_display: if eq == "dumbbell_pair" {
+                LoadDisplayMode::PerHandPair
+            } else if eq == "none" {
+                LoadDisplayMode::BodyweightPlus
+            } else {
+                LoadDisplayMode::TotalLoad
+            },
+            primary_equipment: eq.into(),
+            extra_equipment: vec![],
+            muscles,
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 1.0,
+            warmup_eligible: category == ExerciseCategory::Strength,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+
+        ExerciseCatalog::from_specs(vec![
+            spec(
+                "db-squat",
+                "DB Goblet Squat",
+                ExerciseCategory::Strength,
+                MovementPattern::Squat,
+                "dumbbell_pair",
+                vec![mc(MuscleGroup::Quads, 1.0), mc(MuscleGroup::Glutes, 0.5)],
+            ),
+            spec(
+                "db-rdl",
+                "DB RDL",
+                ExerciseCategory::Strength,
+                MovementPattern::Hinge,
+                "dumbbell_pair",
+                vec![mc(MuscleGroup::Hamstrings, 1.0), mc(MuscleGroup::Glutes, 1.0)],
+            ),
+            spec(
+                "db-press",
+                "DB Bench Press",
+                ExerciseCategory::Strength,
+                MovementPattern::HorizontalPush,
+                "dumbbell_pair",
+                vec![mc(MuscleGroup::Chest, 1.0), mc(MuscleGroup::Triceps, 0.5)],
+            ),
+            spec(
+                "db-row",
+                "DB Row",
+                ExerciseCategory::Strength,
+                MovementPattern::HorizontalPull,
+                "dumbbell_pair",
+                vec![mc(MuscleGroup::Lats, 1.0), mc(MuscleGroup::UpperBack, 1.0)],
+            ),
+            spec(
+                "box-jump",
+                "Box Jump",
+                ExerciseCategory::Plyometrics,
+                MovementPattern::Plyometric,
+                "plyo_box",
+                vec![mc(MuscleGroup::Quads, 1.0), mc(MuscleGroup::Glutes, 0.5)],
+            ),
+            spec(
+                "broad-jump",
+                "Broad Jump",
+                ExerciseCategory::Plyometrics,
+                MovementPattern::Plyometric,
+                "none",
+                vec![mc(MuscleGroup::Quads, 1.0), mc(MuscleGroup::Glutes, 1.0)],
+            ),
+            spec(
+                "plyo-push-up",
+                "Plyo Push-Up",
+                ExerciseCategory::Plyometrics,
+                MovementPattern::Plyometric,
+                "none",
+                vec![mc(MuscleGroup::Chest, 1.0), mc(MuscleGroup::Triceps, 0.5)],
+            ),
+            spec(
+                "rower-intervals",
+                "RowErg Intervals",
+                ExerciseCategory::Cardio,
+                MovementPattern::Conditioning,
+                "rower",
+                vec![mc(MuscleGroup::Lats, 1.0), mc(MuscleGroup::Quads, 0.5)],
+            ),
+            spec(
+                "burpee-intervals",
+                "Burpee Conditioning",
+                ExerciseCategory::Cardio,
+                MovementPattern::Conditioning,
+                "none",
+                vec![mc(MuscleGroup::Quads, 1.0), mc(MuscleGroup::Chest, 0.5)],
+            ),
+        ])
+    }
+
+    #[test]
+    fn optional_plyo_primer_and_cardio_finisher_schedule_and_budget_inside_duration() {
+        let cat = synthetic_hybrid_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+
+        let mut eq = home_gym_equipment();
+        eq.push(LocationEquipment {
+            location_id: "home".into(),
+            equipment_id: "rower".into(),
+            available: true,
+            constraint: EquipmentConstraint::Station {
+                supports_added_weight: false,
+                max_added_weight_lb: None,
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1,
+        });
+
+        let plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Lower),
+                include_warmup: true,
+                include_plyo: true,
+                include_cardio: true,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+
+        assert_eq!(plan.chosen_split, SplitKind::Lower);
+        assert!(plan.blocks.len() >= 3);
+        // Plyo primer comes BEFORE main lifting (and does NOT use unavailable plyo_box)
+        assert_eq!(plan.blocks.first().unwrap().role, BlockRole::PlyoPrimer);
+        assert_eq!(plan.blocks.first().unwrap().exercises[0].exercise_id, "broad-jump");
+        // Cardio finisher comes AFTER main lifting and prefers available RowErg
+        let last = plan.blocks.last().unwrap();
+        assert_eq!(last.role, BlockRole::CardioFinisher);
+        assert_eq!(last.exercises[0].exercise_id, "rower-intervals");
+        assert_eq!(last.execution_mode, anyset_domain::ExecutionMode::ForTime);
+        // Warm-up ramp targets the opening Main strength lift, not the bodyweight plyo primer
+        assert!(!plan.warmup_ramp.is_empty());
+        // Total estimated duration stays budgeted near target_duration_min (45m)
+        assert!(plan.plyo_min > 0 && plan.cardio_min > 0);
+        assert!(
+            plan.estimated_duration_min <= 52,
+            "expected budgeted duration near 45m, got {}m",
+            plan.estimated_duration_min
+        );
+
+        // Standalone Conditioning split still works end-to-end
+        let cond_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Conditioning),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+        assert_eq!(cond_plan.chosen_split, SplitKind::Conditioning);
+        assert!(!cond_plan.blocks.is_empty());
+        assert!(cond_plan.blocks.iter().all(|b| b.role == BlockRole::Main));
+    }
+
+    #[test]
+    fn plyo_guardrail_skips_lower_plyometrics_when_legs_are_fatigued() {
+        let cat = synthetic_hybrid_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let mut rec = compute_recovery(&cat, &targets, &[], now);
+
+        // Simulate wrecked lower body while upper body stays fresh
+        for m in [
+            MuscleGroup::Quads,
+            MuscleGroup::Hamstrings,
+            MuscleGroup::Glutes,
+            MuscleGroup::Calves,
+        ] {
+            if let Some(st) = rec.muscles.get_mut(&m) {
+                st.readiness = 0.30;
+            }
+        }
+
+        // Upper day can still pick fresh upper-body plyos (Plyo Push-Up)
+        let upper_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home_gym_equipment(),
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: true,
+                include_plyo: true,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+        assert_eq!(upper_plan.blocks[0].role, BlockRole::PlyoPrimer);
+        assert_eq!(upper_plan.blocks[0].exercises[0].exercise_id, "plyo-push-up");
+
+        // When systemic readiness is depleted, plyometrics are suppressed completely
+        rec.systemic_readiness = 0.35;
+        let fatigued_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home_gym_equipment(),
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Lower),
+                include_warmup: true,
+                include_plyo: true,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+            },
+        );
+        assert!(
+            fatigued_plan
+                .blocks
+                .iter()
+                .all(|b| b.role != BlockRole::PlyoPrimer)
+        );
+        assert!(fatigued_plan.plyo_note.is_some());
     }
 }

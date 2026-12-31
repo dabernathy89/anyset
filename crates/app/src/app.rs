@@ -18,7 +18,7 @@ use anyset_domain::{
     WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
-    PlannedWorkout, PlanRequest, PrescribedExercise, RecoverySnapshot, SwapCandidate,
+    BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
     WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
     rank_similar_swaps,
 };
@@ -157,6 +157,7 @@ pub struct LoggedRow {
 pub struct ActiveBlock {
     pub block_id: String,
     pub execution_mode: ExecutionMode,
+    pub role: BlockRole,
     pub group_label: Option<String>,
     pub slots: Vec<PrescribedExercise>,
     pub total_rounds: u8,
@@ -185,7 +186,7 @@ pub struct ActiveWorkout {
     pub input_rir: f32,
     pub max_display_weight_lb: Option<f32>,
     pub weight_step_lb: f32,
-    // Phase 5: Hyrox / Conditioning live stopwatch & multi-axis metrics
+    // Phase 5: Conditioning / Cardio live stopwatch & multi-axis metrics
     pub station_started_at_ms: i64,
     pub input_distance_m: f32,
     pub distance_step_m: f32,
@@ -222,6 +223,8 @@ pub struct State {
     pub target_duration_min: u16,
     pub split_override: Option<SplitKind>,
     pub include_warmup: bool,
+    pub include_plyo: bool,
+    pub include_cardio: bool,
     pub include_stretch: bool,
     pub plan: PlannedWorkout,
     // Active workout (when in Warmup / Workout / Stretch / Summary)
@@ -403,6 +406,19 @@ impl State {
             .list_sets_since(now_sec - 14 * 86_400)
             .unwrap_or_default();
 
+        let bool_setting = |store: &LocalStore, key: &str, default: bool| -> bool {
+            store
+                .get_setting(key)
+                .ok()
+                .flatten()
+                .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
+                .unwrap_or(default)
+        };
+        let include_warmup = bool_setting(&store, "include_warmup", true);
+        let include_plyo = bool_setting(&store, "include_plyo", false);
+        let include_cardio = bool_setting(&store, "include_cardio", false);
+        let include_stretch = bool_setting(&store, "include_stretch", false);
+
         let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
         let plan = plan_workout(
             &catalog,
@@ -412,8 +428,10 @@ impl State {
                 recovery: &recovery,
                 target_duration_min: 45,
                 split_override: None,
-                include_warmup: true,
-                include_stretch: false,
+                include_warmup,
+                include_plyo,
+                include_cardio,
+                include_stretch,
                 allow_supersets: true,
             },
         );
@@ -436,8 +454,10 @@ impl State {
             recovery,
             target_duration_min: 45,
             split_override: None,
-            include_warmup: true,
-            include_stretch: false,
+            include_warmup,
+            include_plyo,
+            include_cardio,
+            include_stretch,
             plan,
             active: None,
             new_band_lb: 25,
@@ -1059,6 +1079,8 @@ impl State {
                 target_duration_min: self.target_duration_min,
                 split_override: self.split_override,
                 include_warmup: self.include_warmup,
+                include_plyo: self.include_plyo,
+                include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
                 allow_supersets: true,
             },
@@ -1094,12 +1116,36 @@ impl State {
 
     pub fn toggle_warmup(&mut self, now_ms: i64, tx: &mut Tx) {
         self.include_warmup = !self.include_warmup;
+        let _ = self
+            .store
+            .set_setting("include_warmup", if self.include_warmup { "1" } else { "0" });
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_plyo(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_plyo = !self.include_plyo;
+        let _ = self
+            .store
+            .set_setting("include_plyo", if self.include_plyo { "1" } else { "0" });
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_cardio(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_cardio = !self.include_cardio;
+        let _ = self
+            .store
+            .set_setting("include_cardio", if self.include_cardio { "1" } else { "0" });
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
 
     pub fn toggle_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
         self.include_stretch = !self.include_stretch;
+        let _ = self
+            .store
+            .set_setting("include_stretch", if self.include_stretch { "1" } else { "0" });
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -1382,6 +1428,8 @@ impl State {
             recommended_split: self.plan.recommended_split,
             chosen_split: self.plan.chosen_split,
             include_warmup: self.include_warmup,
+            include_plyo: self.include_plyo,
+            include_cardio: self.include_cardio,
             include_stretch: self.include_stretch,
             status: "active".into(),
         };
@@ -1424,6 +1472,7 @@ impl State {
             active_blocks.push(ActiveBlock {
                 block_id,
                 execution_mode: pb.execution_mode,
+                role: pb.role,
                 group_label: pb.group_label.clone(),
                 slots: pb.exercises.clone(),
                 total_rounds: pb.sets,
@@ -1520,7 +1569,7 @@ impl State {
         active.max_display_weight_lb = max_lb;
         active.weight_step_lb = step_lb;
 
-        // Default conditioning distance & increment based on equipment / Hyrox station
+        // Default conditioning distance & increment based on equipment / station
         let eq = catalog
             .get(&slot.exercise_id)
             .map(|e| e.primary_equipment.as_str())
@@ -1568,17 +1617,17 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn load_sample_hyrox_openset(&mut self, tx: &mut Tx) {
+    pub fn load_sample_conditioning_openset(&mut self, tx: &mut Tx) {
         let sample = r#"{
   "openset_version": "1.0",
   "type": "workout",
-  "id": "hyrox-hybrid-sim",
-  "name": "Hyrox Sled + Upper Hybrid",
+  "id": "conditioning-hybrid-sim",
+  "name": "Sled + Upper Hybrid",
   "blocks": [
     {
       "id": "blk-sled",
       "execution_mode": "FOR_TIME",
-      "group_label": "HYROX",
+      "group_label": "COND",
       "rest_sec": 90,
       "sets": [
         {
@@ -1665,8 +1714,10 @@ impl State {
             ended_at: None,
             target_duration_min: self.target_duration_min,
             recommended_split: self.plan.recommended_split,
-            chosen_split: SplitKind::HyroxConditioning,
+            chosen_split: SplitKind::Conditioning,
             include_warmup: false,
+            include_plyo: false,
+            include_cardio: false,
             include_stretch: self.include_stretch,
             status: "active".into(),
         };
@@ -1705,6 +1756,7 @@ impl State {
             active_blocks.push(ActiveBlock {
                 block_id: new_blk_id,
                 execution_mode: eb.execution_mode,
+                role: BlockRole::Main,
                 group_label: eb.group_label,
                 slots: vec![PrescribedExercise {
                     exercise_id: ex_id,
@@ -2128,6 +2180,11 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    /// 1-tap skip for optional Plyo / Cardio blocks mid-workout (matches Warm-up skip ergonomics).
+    pub fn skip_current_block(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.complete_current_block_early(now_ms, tx);
+    }
+
     /// "Complete [exercise / superset] early (N of M logged)" from the Lookahead sheet.
     pub fn complete_current_block_early(&mut self, now_ms: i64, tx: &mut Tx) {
         self.overlay = Overlay::None;
@@ -2216,6 +2273,8 @@ impl State {
                 recommended_split: self.plan.recommended_split,
                 chosen_split: self.plan.chosen_split,
                 include_warmup: self.include_warmup,
+                include_plyo: self.include_plyo,
+                include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
                 status: "completed".into(),
             };
@@ -2584,7 +2643,7 @@ pub fn split_label(split: SplitKind) -> &'static str {
         SplitKind::Pull => "Pull",
         SplitKind::ArmsDelts => "Arms & Delts",
         SplitKind::ChestBack => "Chest & Back",
-        SplitKind::HyroxConditioning => "Hyrox",
+        SplitKind::Conditioning => "Conditioning",
     }
 }
 
@@ -2638,7 +2697,7 @@ pub fn is_conditioning_mode(mode: ExecutionMode) -> bool {
 
 pub fn execution_mode_badge(mode: ExecutionMode) -> &'static str {
     match mode {
-        ExecutionMode::ForTime => "FOR TIME · HYROX",
+        ExecutionMode::ForTime => "FOR TIME",
         ExecutionMode::Interval => "INTERVAL · WORK",
         ExecutionMode::Emom => "EMOM · WORK",
         ExecutionMode::Amrap => "AMRAP · WORK",
@@ -3084,7 +3143,7 @@ mod tests {
     }
 
     #[test]
-    fn openset_import_and_hyrox_for_time_stopwatch_station_logging_work_end_to_end() {
+    fn openset_import_and_conditioning_for_time_stopwatch_station_logging_work_end_to_end() {
         assert!(!FONT_DM_SANS.is_empty());
         assert!(!FONT_SPACE_MONO_REG.is_empty());
         assert!(!FONT_SPACE_MONO_BOLD.is_empty());
@@ -3103,7 +3162,7 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
-        // Open Sync & Export -> Import OpenSet v1 -> Load Sample Hyrox + Strength -> Start
+        // Open Sync & Export -> Import OpenSet v1 -> Load Sample Conditioning + Strength -> Start
         tap(&mut rt, "sync_settings_btn", 0.1);
         rt.wheel(200.0, 400.0, -800.0);
         rt.frame(0.15);
@@ -3115,7 +3174,7 @@ mod tests {
         rt.frame(0.35);
         tap(&mut rt, "openset_import_start_btn", 0.4);
 
-        // Launched straight into Hyrox FOR_TIME Stopwatch HUD
+        // Launched straight into FOR_TIME Stopwatch HUD
         assert_eq!(rt.state.screen, Screen::Workout);
         assert_eq!(
             rt.state.active.as_ref().unwrap().blocks[0].execution_mode,
@@ -4082,6 +4141,8 @@ mod tests {
                     recommended_split: SplitKind::Push,
                     chosen_split: SplitKind::Push,
                     include_warmup: true,
+                    include_plyo: false,
+                    include_cardio: false,
                     include_stretch: false,
                     status: "completed".into(),
                 },
@@ -4176,8 +4237,12 @@ mod tests {
         tap(&mut rt, "overlay_close_btn", 0.15);
         assert_eq!(rt.state.overlay, Overlay::None);
 
-        // Switch to Push split so db-bench-press (with 2 historical sessions: 4d ago + 21d ago) is planned
+        // Switch to Push split and ensure db-bench-press (with 2 historical sessions: 4d ago + 21d ago)
+        // is in block 0 (already block 0 in the 15-exercise fallback catalog; swapped in under the 708-exercise catalog)
         rt.state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+        if rt.state.plan.blocks[0].exercises[0].exercise_id != "db-bench-press" {
+            rt.state.apply_swap(0, 0, "db-bench-press", &mut Tx::default());
+        }
         rt.frame(0.2);
         let push_ex = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
         assert_eq!(push_ex, "db-bench-press");
@@ -4251,5 +4316,113 @@ mod tests {
         rt.frame(0.7);
         assert_eq!(rt.state.overlay, Overlay::None);
         assert_eq!(rt.state.screen, Screen::Today);
+    }
+
+    #[test]
+    fn optional_plyo_cardio_toggles_skip_ergonomics_and_conditioning_split_work_end_to_end() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Scroll to optional session block toggles and enable Plyo + Cardio (disable Warm-up)
+        rt.wheel(200.0, 400.0, -700.0);
+        rt.frame(0.05);
+        tap(&mut rt, "toggle_warmup", 0.1);
+        tap(&mut rt, "toggle_plyo", 0.15);
+        tap(&mut rt, "toggle_cardio", 0.2);
+
+        assert!(!rt.state.include_warmup);
+        assert!(rt.state.include_plyo);
+        assert!(rt.state.include_cardio);
+        assert_eq!(
+            rt.state.plan.blocks.first().unwrap().role,
+            BlockRole::PlyoPrimer
+        );
+        assert_eq!(
+            rt.state.plan.blocks.last().unwrap().role,
+            BlockRole::CardioFinisher
+        );
+        assert!(rt.state.plan.plyo_min > 0);
+        assert!(rt.state.plan.cardio_min > 0);
+
+        // Start workout -> lands on Plyo Primer first with 1-tap Skip button
+        tap(&mut rt, "start_workout_btn", 0.25);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[0].role,
+            BlockRole::PlyoPrimer
+        );
+        assert!(rt.find("skip_block_btn").is_some());
+
+        // 1-tap skip Plyo Primer -> advances cleanly to first Main lift with 0 logged sets
+        tap(&mut rt, "skip_block_btn", 0.3);
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.blocks[active.block_idx].role, BlockRole::Main);
+        assert!(active.all_session_sets.is_empty());
+
+        // Complete Main lifts early until we reach the Cardio Finisher stopwatch HUD
+        for step in 0..8 {
+            let cur_role = rt
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.blocks[a.block_idx].role);
+            if cur_role == Some(BlockRole::CardioFinisher) {
+                break;
+            }
+            tap(&mut rt, "up_next_dock", 0.4 + step as f64 * 0.2);
+            tap(&mut rt, "complete_early_btn", 0.5 + step as f64 * 0.2);
+        }
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[rt.state.active.as_ref().unwrap().block_idx]
+                .role,
+            BlockRole::CardioFinisher
+        );
+        assert!(rt.find("conditioning_station_body").is_some());
+        assert!(rt.find("skip_block_btn").is_some());
+
+        // 1-tap skip Cardio Finisher -> finishes cleanly to Summary
+        tap(&mut rt, "skip_block_btn", 3.0);
+        assert_eq!(rt.state.screen, Screen::Summary);
+
+        // Verify persisted include_plyo & include_cardio across State reload
+        let sessions = rt.state.store.list_workout_sessions().unwrap();
+        assert!(sessions[0].include_plyo);
+        assert!(sessions[0].include_cardio);
+
+        // Return to Today and select standalone Conditioning split
+        tap(&mut rt, "summary_done_btn", 3.2);
+        assert_eq!(rt.state.screen, Screen::Today);
+        rt.wheel(200.0, 400.0, -900.0);
+        rt.frame(3.3);
+        tap(&mut rt, "split_conditioning", 3.4);
+        assert_eq!(rt.state.plan.chosen_split, SplitKind::Conditioning);
+        assert!(!rt.state.plan.blocks.is_empty());
+        assert!(rt.state.plan.blocks.iter().all(|b| b.role == BlockRole::Main));
+
+        // Reloading State preserves include_plyo and include_cardio preferences
+        let reloaded_store = std::mem::replace(
+            &mut rt.state.store,
+            LocalStore::open_in_memory("dummy").unwrap(),
+        );
+        let reloaded = State::from_store_with_label_and_platform(
+            load_catalog(),
+            reloaded_store,
+            base_ms,
+            "Reloaded".into(),
+            Box::new(RecordingPlatformBridge::default()),
+        );
+        assert!(reloaded.include_plyo);
+        assert!(reloaded.include_cardio);
     }
 }

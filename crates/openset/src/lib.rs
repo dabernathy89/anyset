@@ -1,5 +1,5 @@
 //! Lossless OpenSet v1 JSON (https://openset.dev) import/export adapter
-//! covering both progressive-overload strength blocks and Hyrox/conditioning sessions.
+//! covering both progressive-overload strength blocks and cardio/conditioning sessions.
 
 use anyset_domain::{ExerciseBlock, ExecutionMode, SetKind, WorkoutSet};
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_hybrid_strength_and_hyrox_for_time_session() {
+    fn round_trips_hybrid_strength_and_conditioning_for_time_session() {
         let blocks = vec![
             ExerciseBlock {
                 id: "blk-strength".into(),
@@ -253,11 +253,11 @@ mod tests {
                 intra_set_rest_sec: None,
             },
             ExerciseBlock {
-                id: "blk-hyrox".into(),
+                id: "blk-cond".into(),
                 session_id: "sess-1".into(),
                 block_order: 1,
                 execution_mode: ExecutionMode::ForTime,
-                group_label: Some("HYROX".into()),
+                group_label: Some("COND".into()),
                 group_slot: None,
                 transition_sec: None,
                 planned_exercise_id: "sled-push".into(),
@@ -298,7 +298,7 @@ mod tests {
             },
             WorkoutSet {
                 id: "s2".into(),
-                block_id: "blk-hyrox".into(),
+                block_id: "blk-cond".into(),
                 exercise_id: "sled-push".into(),
                 set_index: 0,
                 set_kind: SetKind::Station,
@@ -323,7 +323,7 @@ mod tests {
             },
         ];
 
-        let doc = export_workout("sess-1", "Upper + Hyrox Sled", Some("loc-home"), &blocks, &sets);
+        let doc = export_workout("sess-1", "Upper + Sled Conditioning", Some("loc-home"), &blocks, &sets);
         assert_eq!(doc.blocks[1].execution_mode, "FOR_TIME");
         assert!(doc.blocks[1].sets[0].dimensions.contains(&"distance".to_string()));
         assert!(doc.blocks[1].sets[0].dimensions.contains(&"duration".to_string()));

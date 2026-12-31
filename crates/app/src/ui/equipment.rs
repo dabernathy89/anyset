@@ -112,7 +112,7 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .wrap(),
                 )
                 .child(
-                    text("Add dumbbells, barbells, cable stacks, weighted bands, or Hyrox stations — Anyset will adapt every workout to what is here.")
+                    text("Add dumbbells, barbells, cable stacks, weighted bands, or cardio & conditioning stations — Anyset will adapt every workout to what is here.")
                         .font(sans(13.0, 400.0))
                         .color(Color::srgb(TEXT_SECONDARY))
                         .wrap(),

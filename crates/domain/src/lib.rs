@@ -506,7 +506,7 @@ pub enum SplitKind {
     Pull,
     ArmsDelts,
     ChestBack,
-    HyroxConditioning,
+    Conditioning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,7 +527,7 @@ pub struct CapAdaptation {
     pub suggested_variation_id: Option<String>,
 }
 
-/// OpenSet-aligned execution modes covering hypertrophy lifting and Hyrox/conditioning.
+/// OpenSet-aligned execution modes covering hypertrophy lifting, plyometrics, and cardio/conditioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
@@ -565,6 +565,8 @@ pub struct WorkoutSession {
     pub recommended_split: SplitKind,
     pub chosen_split: SplitKind,
     pub include_warmup: bool,
+    pub include_plyo: bool,
+    pub include_cardio: bool,
     pub include_stretch: bool,
     pub status: String,
 }
@@ -604,7 +606,7 @@ pub struct WorkoutSet {
     pub actual_weight_lb: Option<f32>,
     pub actual_reps: Option<u16>,
     pub actual_rir: Option<f32>,
-    // Conditioning / Plyo / Hyrox targets & actuals (OpenSet dimensions)
+    // Conditioning / Plyo / Cardio targets & actuals (OpenSet dimensions)
     pub target_distance_m: Option<f32>,
     pub target_duration_sec: Option<f32>,
     pub target_pace_sec_per_km: Option<f32>,
