@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use anyset_domain::{
-    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExecutionMode, Location, LocationEquipment,
-    MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession, WorkoutSet,
+    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExerciseSpec, ExecutionMode, Location,
+    LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession,
+    WorkoutSet,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -178,6 +179,12 @@ impl LocalStore {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS custom_exercises (
+                id TEXT PRIMARY KEY,
+                spec_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_blocks_session ON exercise_blocks(session_id);
             CREATE INDEX IF NOT EXISTS idx_sets_block ON workout_sets(block_id);
             CREATE INDEX IF NOT EXISTS idx_sets_exercise ON workout_sets(exercise_id);
@@ -185,6 +192,39 @@ impl LocalStore {
             "#,
         )?;
         Ok(())
+    }
+
+    pub fn upsert_custom_exercise(
+        &mut self,
+        spec: &ExerciseSpec,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let spec_json = serde_json::to_string(spec)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO custom_exercises (id, spec_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![spec.id, spec_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_custom_exercise(&mut self, id: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM custom_exercises WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_custom_exercises(&self) -> Result<Vec<ExerciseSpec>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT spec_json FROM custom_exercises ORDER BY updated_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r?;
+            let spec: ExerciseSpec = serde_json::from_str(&raw)?;
+            out.push(spec);
+        }
+        Ok(out)
     }
 
     pub fn upsert_location(&mut self, loc: &Location) -> Result<SyncOp, StorageError> {
@@ -1481,5 +1521,61 @@ mod tests {
         assert_eq!(swap_hist.len(), 1);
         assert_eq!(swap_hist[0].set.id, "s-swap");
         assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
+    }
+
+    #[test]
+    fn custom_exercises_round_trip_upsert_and_delete() {
+        use anyset_domain::{ExerciseCategory, LoadDisplayMode, MovementPattern, MuscleContribution};
+
+        let mut store = LocalStore::open_in_memory("test-client").unwrap();
+        assert!(store.list_custom_exercises().unwrap().is_empty());
+
+        let mut spec = ExerciseSpec {
+            id: "custom-pendulum-squat".into(),
+            name: "Pendulum Squat".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::Squat,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::TotalLoad,
+            primary_equipment: "leg_press".into(),
+            extra_equipment: vec![],
+            muscles: vec![
+                MuscleContribution {
+                    muscle: MuscleGroup::Quads,
+                    weight: 1.0,
+                },
+                MuscleContribution {
+                    muscle: MuscleGroup::Glutes,
+                    weight: 0.5,
+                },
+            ],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec!["Full depth.".into()],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+
+        store.upsert_custom_exercise(&spec, 100).unwrap();
+        let loaded = store.list_custom_exercises().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], spec);
+
+        spec.name = "Pendulum Squat v2".into();
+        store.upsert_custom_exercise(&spec, 200).unwrap();
+        let updated = store.list_custom_exercises().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].name, "Pendulum Squat v2");
+
+        store.delete_custom_exercise("custom-pendulum-squat").unwrap();
+        assert!(store.list_custom_exercises().unwrap().is_empty());
     }
 }

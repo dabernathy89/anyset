@@ -1,6 +1,6 @@
 //! Build-time ETL and query layer for the RepDB exercise & equipment catalog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyset_domain::{
@@ -94,6 +94,7 @@ struct ExerciseOverride {
 pub struct ExerciseCatalog {
     by_id: HashMap<String, ExerciseSpec>,
     ordered_ids: Vec<String>,
+    custom_ids: HashSet<String>,
 }
 
 impl ExerciseCatalog {
@@ -123,7 +124,11 @@ impl ExerciseCatalog {
             by_id.insert(spec.id.clone(), spec);
         }
 
-        let catalog = Self { by_id, ordered_ids };
+        let catalog = Self {
+            by_id,
+            ordered_ids,
+            custom_ids: HashSet::new(),
+        };
         catalog.validate()?;
         Ok(catalog)
     }
@@ -137,7 +142,11 @@ impl ExerciseCatalog {
             ordered_ids.push(spec.id.clone());
             by_id.insert(spec.id.clone(), spec);
         }
-        Self { by_id, ordered_ids }
+        Self {
+            by_id,
+            ordered_ids,
+            custom_ids: HashSet::new(),
+        }
     }
 
     pub fn validate(&self) -> Result<(), CatalogError> {
@@ -166,6 +175,38 @@ impl ExerciseCatalog {
 
     pub fn is_empty(&self) -> bool {
         self.ordered_ids.is_empty()
+    }
+
+    pub fn is_custom(&self, id: &str) -> bool {
+        self.custom_ids.contains(id)
+    }
+
+    pub fn custom_count(&self) -> usize {
+        self.custom_ids.len()
+    }
+
+    pub fn upsert_custom(&mut self, spec: ExerciseSpec) {
+        let id = spec.id.clone();
+        if !self.by_id.contains_key(&id) {
+            self.ordered_ids.push(id.clone());
+        }
+        self.by_id.insert(id.clone(), spec);
+        self.custom_ids.insert(id);
+    }
+
+    pub fn remove_custom(&mut self, id: &str) -> bool {
+        if !self.custom_ids.remove(id) {
+            return false;
+        }
+        self.by_id.remove(id);
+        self.ordered_ids.retain(|existing| existing != id);
+        true
+    }
+
+    pub fn merge_custom_exercises(&mut self, specs: Vec<ExerciseSpec>) {
+        for spec in specs {
+            self.upsert_custom(spec);
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&ExerciseSpec> {
@@ -271,7 +312,11 @@ impl ExerciseCatalog {
             ordered_ids.push(spec.id.clone());
             by_id.insert(spec.id.clone(), spec);
         }
-        Ok(Self { by_id, ordered_ids })
+        Ok(Self {
+            by_id,
+            ordered_ids,
+            custom_ids: HashSet::new(),
+        })
     }
 }
 
@@ -561,5 +606,90 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(reloaded.len(), cat.len());
         assert_eq!(reloaded.get("db-bench-press"), cat.get("db-bench-press"));
+    }
+
+    #[test]
+    fn custom_exercises_upsert_merge_and_protect_builtin_entries() {
+        let mut cat = ExerciseCatalog::from_specs(vec![ExerciseSpec {
+            id: "builtin-squat".into(),
+            name: "Builtin Squat".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::Squat,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::TotalLoad,
+            primary_equipment: "olympic_barbell".into(),
+            extra_equipment: vec![],
+            muscles: vec![MuscleContribution {
+                muscle: MuscleGroup::Quads,
+                weight: 1.0,
+            }],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        }]);
+        assert_eq!(cat.custom_count(), 0);
+        assert!(!cat.remove_custom("builtin-squat"));
+        assert!(cat.get("builtin-squat").is_some());
+
+        let mut custom = ExerciseSpec {
+            id: "custom-pendulum-squat".into(),
+            name: "Pendulum Squat".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::Squat,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::TotalLoad,
+            primary_equipment: "leg_press".into(),
+            extra_equipment: vec![],
+            muscles: vec![
+                MuscleContribution {
+                    muscle: MuscleGroup::Quads,
+                    weight: 1.0,
+                },
+                MuscleContribution {
+                    muscle: MuscleGroup::Glutes,
+                    weight: 0.5,
+                },
+            ],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec!["Control the eccentric.".into()],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+        cat.upsert_custom(custom.clone());
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat.custom_count(), 1);
+        assert!(cat.is_custom("custom-pendulum-squat"));
+
+        custom.name = "Pendulum Squat (Slow)".into();
+        cat.upsert_custom(custom);
+        assert_eq!(cat.len(), 2);
+        assert_eq!(
+            cat.get("custom-pendulum-squat").unwrap().name,
+            "Pendulum Squat (Slow)"
+        );
+
+        assert!(cat.remove_custom("custom-pendulum-squat"));
+        assert_eq!(cat.len(), 1);
+        assert_eq!(cat.custom_count(), 0);
+        assert!(cat.get("custom-pendulum-squat").is_none());
     }
 }

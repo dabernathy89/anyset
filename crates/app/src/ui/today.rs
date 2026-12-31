@@ -434,9 +434,36 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .child(hero_header)
         .child(gauges)
         .child(
-            text("TODAY'S PLAN")
-                .font(mono(12.0, 700.0))
-                .color(Color::srgb(TEXT_SECONDARY)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("TODAY'S PLAN")
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    el().key("today_catalog_btn")
+                        .role("button")
+                        .label("Open Exercise Catalog")
+                        .focusable(true)
+                        .h(38.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_KEYCAP))
+                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .center()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.open_exercise_catalog(tx);
+                        })
+                        .child(
+                            text("Catalog")
+                                .font(sans(13.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        ),
+                ),
         )
         .child(plan_rows)
         .child(toggles)
