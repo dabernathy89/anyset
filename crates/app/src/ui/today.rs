@@ -124,6 +124,66 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
 
+    // Shown when returning after 15+ days off, while loads are reduced for re-entry
+    let reacclimation_banner = s
+        .plan
+        .reacclimation_notice
+        .filter(|_| !s.reacclimation_dismissed)
+        .map(|notice| {
+            col()
+                .key("today_reacclimation_banner")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            text(format!("RE-ACCLIMATION · {} DAYS OFF", notice.days_inactive))
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(SOLAR_YELLOW))
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} days since last session · Working loads scaled −{}% for re-entry",
+                                notice.days_inactive, notice.load_reduction_pct
+                            ))
+                            .font(sans(13.0, 400.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            keycap("reacclimation_keep_btn", "Keep Re-Entry", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(|st: &mut State, tx: &mut Tx| {
+                                    st.keep_reentry_loads(tx);
+                                }),
+                        )
+                        .child(
+                            keycap("reacclimation_full_load_btn", "Use Full Load", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.use_full_load_reacclimation(now_ms, tx);
+                                }),
+                        ),
+                )
+        });
+
     // Compact 4-row muscle recovery gauges
     let gauge_muscles = [
         ("Chest", MuscleGroup::Chest),
@@ -609,8 +669,12 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         resume_cta_label = Some(cta);
     }
 
+    scroll_body = scroll_body.child(hero_header.key("today_hero_header"));
+    // The re-entry choice is about starting a workout, so it waits until none is running.
+    if let Some(banner) = reacclimation_banner.filter(|_| s.active.is_none()) {
+        scroll_body = scroll_body.child(banner);
+    }
     scroll_body = scroll_body
-        .child(hero_header.key("today_hero_header"))
         .child(gauges.key("today_gauges"))
         .child(
             text("TODAY'S PLAN")
