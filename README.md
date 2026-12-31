@@ -61,6 +61,19 @@ source scripts/android-env.sh
 rune android build --release --manifest-path crates/app/Cargo.toml --abi arm64-v8a
 ```
 
+### 4. Production Android Releases (GitHub Actions)
+[`.github/workflows/android-release.yml`](.github/workflows/android-release.yml) builds a compact (`--release --compact`), release-signed APK with `ANYSET_DEFAULT_API_URL` explicitly blank so public releases remain self-hostable.
+
+Configure these repository Actions secrets before tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) or running **Actions → Android Production Release**:
+
+| Secret | Required | Description |
+| --- | --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Yes | Base64-encoded PKCS12 release keystore (`anyset-release.keystore`) |
+| `ANDROID_KEYSTORE_PASSWORD` | Yes | Keystore password |
+| `ANDROID_KEY_ALIAS` | Yes | Signing key alias (e.g. `anyset-release`) |
+| `ANDROID_KEY_PASSWORD` | No | Key password (defaults to `ANDROID_KEYSTORE_PASSWORD` for PKCS12) |
+| `REPDB_EXERCISES_URL` | No | Optional URL to download `exercises.json` and bundle the full 708-exercise catalog |
+
 ## Attribution
 
 Exercise data by [RepDB](https://repdb.co)
