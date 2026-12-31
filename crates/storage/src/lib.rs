@@ -1,11 +1,13 @@
 //! Local-first SQLite persistence, atomic outbox queue, and idempotent remote op projection
 //! matching Cloudflare `UserLiftingDO` schema and payload contracts.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyset_domain::{
-    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExecutionMode, Location, LocationEquipment,
-    MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession, WorkoutSet,
+    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExercisePreference, ExecutionMode, Location,
+    LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind, SyncOp, WorkoutSession,
+    WorkoutSet,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -176,6 +178,12 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS exercise_preferences (
+                exercise_id TEXT PRIMARY KEY,
+                preference TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_blocks_session ON exercise_blocks(session_id);
@@ -867,6 +875,50 @@ impl LocalStore {
         )?;
         Ok(())
     }
+
+    pub fn set_exercise_preference(
+        &mut self,
+        exercise_id: &str,
+        pref: Option<ExercisePreference>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        match pref {
+            Some(p) => {
+                let raw = enum_to_snake(&p)?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO exercise_preferences (exercise_id, preference, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![exercise_id, raw, now],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM exercise_preferences WHERE exercise_id = ?1",
+                    params![exercise_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_exercise_preferences(
+        &self,
+    ) -> Result<HashMap<String, ExercisePreference>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT exercise_id, preference FROM exercise_preferences")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if let Ok(pref) = serde_json::from_str::<ExercisePreference>(&format!("\"{raw}\"")) {
+                out.insert(id, pref);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn enum_to_snake<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
@@ -1508,5 +1560,44 @@ mod tests {
         let all_completed = store.list_all_completed_sets().unwrap();
         let ids: Vec<&str> = all_completed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["s-wu", "s-old", "s-swap", "s-seed"]);
+    }
+
+    #[test]
+    fn exercise_preferences_crud_persists_and_clears_cleanly() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+        assert!(store.list_exercise_preferences().unwrap().is_empty());
+
+        store
+            .set_exercise_preference("db-bench-press", Some(ExercisePreference::Favorite), 100)
+            .unwrap();
+        store
+            .set_exercise_preference("bulgarian-split-squat", Some(ExercisePreference::Excluded), 101)
+            .unwrap();
+        store
+            .set_exercise_preference("lateral-raise", Some(ExercisePreference::Disliked), 102)
+            .unwrap();
+
+        let prefs = store.list_exercise_preferences().unwrap();
+        assert_eq!(prefs.len(), 3);
+        assert_eq!(prefs.get("db-bench-press"), Some(&ExercisePreference::Favorite));
+        assert_eq!(prefs.get("bulgarian-split-squat"), Some(&ExercisePreference::Excluded));
+        assert_eq!(prefs.get("lateral-raise"), Some(&ExercisePreference::Disliked));
+
+        // Update existing
+        store
+            .set_exercise_preference("db-bench-press", Some(ExercisePreference::Disliked), 105)
+            .unwrap();
+        assert_eq!(
+            store.list_exercise_preferences().unwrap().get("db-bench-press"),
+            Some(&ExercisePreference::Disliked)
+        );
+
+        // Clear back to neutral
+        store
+            .set_exercise_preference("db-bench-press", None, 106)
+            .unwrap();
+        let after = store.list_exercise_preferences().unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(!after.contains_key("db-bench-press"));
     }
 }
