@@ -86,7 +86,9 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let is_overridden = s.plan.chosen_split != s.plan.recommended_split;
-    let rec_tag = if is_overridden {
+    let rec_tag = if s.active.is_some() {
+        "NEXT WORKOUT".to_string()
+    } else if is_overridden {
         format!(
             "OVERRIDE · RECOMMENDED: {}",
             split_label(s.plan.recommended_split).to_uppercase()
@@ -677,7 +679,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     scroll_body = scroll_body
         .child(gauges.key("today_gauges"))
         .child(
-            text("TODAY'S PLAN")
+            text(if s.active.is_some() { "NEXT PLAN" } else { "TODAY'S PLAN" })
                 .key("today_plan_heading")
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
@@ -687,7 +689,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     if s.active.is_some() {
         scroll_body = scroll_body.child(
-            text("Next workout preview · changes apply after active session finishes.")
+            text("Changes here apply to your next workout, not the one in progress.")
                 .key("today_active_preview_note")
                 .font(mono(11.0, 500.0))
                 .color(Color::srgb(TEXT_SECONDARY))
