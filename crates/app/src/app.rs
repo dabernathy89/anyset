@@ -14,8 +14,8 @@ use anyset_android_bridge::{
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
     BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseSpec, ExecutionMode, LoadDisplayMode,
-    Location, LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind, WorkoutSession,
-    WorkoutSet,
+    Location, LocationEquipment, MovementPattern, MuscleGroup, MuscleTarget, SetKind, SplitKind,
+    WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
     PlannedWorkout, PlanRequest, PrescribedExercise, RecoverySnapshot, SwapCandidate,
@@ -69,6 +69,13 @@ pub enum WorkoutPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfoReturn {
+    None,
+    History,
+    Swap { block_idx: usize, slot_idx: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
     LocationPicker,
@@ -77,12 +84,31 @@ pub enum Overlay {
     VisionScan,
     History,
     ImportOpenSet,
-    Info { exercise_id: String, block_idx: usize, slot_idx: usize },
+    Info {
+        exercise_id: String,
+        block_idx: Option<usize>,
+        slot_idx: Option<usize>,
+        return_to: InfoReturn,
+    },
     Swap { block_idx: usize, slot_idx: usize },
     Lookahead,
     ConfirmEndWorkout,
     RirHelp,
     Settings,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExerciseHistorySession {
+    pub completed_at: i64,
+    pub location_name: Option<String>,
+    pub sets: Vec<WorkoutSet>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExerciseHistorySummary {
+    pub best_e1rm_lb: Option<f32>,
+    pub total_logged_sets: usize,
+    pub sessions: Vec<ExerciseHistorySession>,
 }
 
 #[derive(Debug, Clone)]
@@ -1801,8 +1827,9 @@ impl State {
                     if let Some(slot) = blk.slots.get(blk.active_slot) {
                         self.overlay = Overlay::Info {
                             exercise_id: slot.exercise_id.clone(),
-                            block_idx: active.block_idx,
-                            slot_idx: blk.active_slot,
+                            block_idx: Some(active.block_idx),
+                            slot_idx: Some(blk.active_slot),
+                            return_to: InfoReturn::None,
                         };
                     }
                 }
@@ -2331,7 +2358,74 @@ impl State {
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
-    /// Returns the most recent completed sets for `exercise_id` from history (shown in Info sheet).
+    pub fn open_exercise_info(
+        &mut self,
+        exercise_id: impl Into<String>,
+        block_idx: Option<usize>,
+        slot_idx: Option<usize>,
+        return_to: InfoReturn,
+        tx: &mut Tx,
+    ) {
+        self.overlay = Overlay::Info {
+            exercise_id: exercise_id.into(),
+            block_idx,
+            slot_idx,
+            return_to,
+        };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    /// Opens Exercise Info for a planned slot on the Today start screen, reading the
+    /// current `exercise_id` live from `self.plan` so split switches and swaps never go stale.
+    pub fn open_planned_exercise_info(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        tx: &mut Tx,
+    ) {
+        if let Some(ex_id) = self
+            .plan
+            .blocks
+            .get(block_idx)
+            .and_then(|b| b.exercises.get(slot_idx))
+            .map(|e| e.exercise_id.clone())
+        {
+            self.open_exercise_info(ex_id, Some(block_idx), Some(slot_idx), InfoReturn::None, tx);
+        }
+    }
+
+    /// Opens Exercise Info for the currently active workout block & slot, reading live from `self.active`.
+    pub fn open_active_exercise_info(&mut self, tx: &mut Tx) {
+        if let Some((ex_id, b_idx, s_idx)) = self.active.as_ref().and_then(|a| {
+            let b_idx = a.block_idx;
+            let blk = a.blocks.get(b_idx)?;
+            let s_idx = blk.active_slot;
+            let slot = blk.slots.get(s_idx)?;
+            Some((slot.exercise_id.clone(), b_idx, s_idx))
+        }) {
+            self.open_exercise_info(ex_id, Some(b_idx), Some(s_idx), InfoReturn::None, tx);
+        }
+    }
+
+    pub fn dismiss_current_overlay(&mut self, tx: &mut Tx) {
+        self.overlay = match &self.overlay {
+            Overlay::Info { return_to, .. } => match return_to {
+                InfoReturn::None => Overlay::None,
+                InfoReturn::History => Overlay::History,
+                InfoReturn::Swap {
+                    block_idx,
+                    slot_idx,
+                } => Overlay::Swap {
+                    block_idx: *block_idx,
+                    slot_idx: *slot_idx,
+                },
+            },
+            _ => Overlay::None,
+        };
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Returns the most recent completed sets for `exercise_id` from recent in-memory history.
     pub fn last_session_sets(&self, exercise_id: &str) -> Vec<&WorkoutSet> {
         self.history
             .iter()
@@ -2339,6 +2433,145 @@ impl State {
             .rev()
             .take(4)
             .collect()
+    }
+
+    /// Returns grouped historical sessions and best cross-location e1RM for `exercise_id`
+    /// directly from SQLite (spanning all history, not limited to the 14-day recovery window).
+    pub fn exercise_history_summary(&self, exercise_id: &str) -> ExerciseHistorySummary {
+        let entries = self
+            .store
+            .list_exercise_history(exercise_id, 60)
+            .unwrap_or_default();
+        let all_sets: Vec<WorkoutSet> = entries.iter().map(|e| e.set.clone()).collect();
+        let best_e1rm_lb = anyset_engine::best_exercise_e1rm_lb(exercise_id, &all_sets);
+        let total_logged_sets = entries.len();
+
+        let mut sessions: Vec<ExerciseHistorySession> = Vec::new();
+        let mut group_keys: Vec<(Option<String>, String, i64)> = Vec::new();
+
+        for entry in entries {
+            let ts = entry.set.completed_at.unwrap_or(0);
+            let same_group = group_keys.last().is_some_and(|(prev_sid, prev_bid, prev_ts)| {
+                match (&entry.session_id, prev_sid) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => entry.set.block_id == *prev_bid && (*prev_ts - ts).abs() <= 7200,
+                    _ => false,
+                }
+            });
+
+            if same_group {
+                if let Some(last_sess) = sessions.last_mut() {
+                    last_sess.sets.push(entry.set);
+                }
+                if let Some(last_key) = group_keys.last_mut() {
+                    last_key.2 = ts;
+                }
+            } else {
+                let location_name = entry.location_id.as_deref().map(|loc_id| {
+                    self.locations
+                        .iter()
+                        .find(|l| l.id == loc_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| loc_id.to_string())
+                });
+                group_keys.push((entry.session_id, entry.set.block_id.clone(), ts));
+                sessions.push(ExerciseHistorySession {
+                    completed_at: ts,
+                    location_name,
+                    sets: vec![entry.set],
+                });
+            }
+        }
+
+        for sess in &mut sessions {
+            sess.sets.reverse();
+        }
+        sessions.truncate(5);
+
+        ExerciseHistorySummary {
+            best_e1rm_lb,
+            total_logged_sets,
+            sessions,
+        }
+    }
+}
+
+pub fn muscle_label(m: MuscleGroup) -> &'static str {
+    match m {
+        MuscleGroup::Chest => "Chest",
+        MuscleGroup::UpperBack => "Upper Back",
+        MuscleGroup::Lats => "Lats",
+        MuscleGroup::FrontDelts => "Front Delts",
+        MuscleGroup::SideDelts => "Side Delts",
+        MuscleGroup::RearDelts => "Rear Delts",
+        MuscleGroup::Biceps => "Biceps",
+        MuscleGroup::Triceps => "Triceps",
+        MuscleGroup::Forearms => "Forearms",
+        MuscleGroup::Quads => "Quads",
+        MuscleGroup::Hamstrings => "Hamstrings",
+        MuscleGroup::Glutes => "Glutes",
+        MuscleGroup::Calves => "Calves",
+        MuscleGroup::Adductors => "Adductors",
+        MuscleGroup::Traps => "Traps",
+        MuscleGroup::Abs => "Abs",
+        MuscleGroup::Erectors => "Erectors",
+        MuscleGroup::HipFlexors => "Hip Flexors",
+    }
+}
+
+pub fn pattern_label(p: MovementPattern) -> &'static str {
+    match p {
+        MovementPattern::HorizontalPush => "Horizontal Push",
+        MovementPattern::VerticalPush => "Vertical Push",
+        MovementPattern::HorizontalPull => "Horizontal Pull",
+        MovementPattern::VerticalPull => "Vertical Pull",
+        MovementPattern::LateralRaise => "Lateral Raise",
+        MovementPattern::RearDelt => "Rear Delt",
+        MovementPattern::ElbowFlexion => "Elbow Flexion",
+        MovementPattern::ElbowExtension => "Elbow Extension",
+        MovementPattern::Squat => "Squat",
+        MovementPattern::Hinge => "Hinge",
+        MovementPattern::HipThrust => "Hip Thrust",
+        MovementPattern::CalfRaise => "Calf Raise",
+        MovementPattern::Core => "Core",
+        MovementPattern::Carry => "Carry",
+        MovementPattern::Conditioning => "Conditioning",
+        MovementPattern::Plyometric => "Plyometric",
+        MovementPattern::Mobility => "Mobility",
+    }
+}
+
+pub fn format_relative_age(completed_at_sec: i64, now_sec: i64) -> String {
+    let diff = (now_sec - completed_at_sec).max(0);
+    if diff < 3600 {
+        let mins = (diff / 60).max(1);
+        format!("{mins}m ago")
+    } else if diff < 86_400 {
+        let hrs = diff / 3600;
+        format!("{hrs}h ago")
+    } else {
+        let days = diff / 86_400;
+        if days == 1 {
+            "Yesterday".into()
+        } else {
+            format!("{days}d ago")
+        }
+    }
+}
+
+pub fn history_display_weight_lb(total_weight_lb: f32, spec: Option<&ExerciseSpec>) -> f32 {
+    match spec.map(|s| s.load_display) {
+        Some(LoadDisplayMode::PerHandPair) => total_weight_lb / 2.0,
+        _ => total_weight_lb,
+    }
+}
+
+pub fn history_unit_tag(spec: Option<&ExerciseSpec>) -> &'static str {
+    match spec.map(|s| s.load_display) {
+        Some(LoadDisplayMode::PerHandPair) => "LB EACH",
+        Some(LoadDisplayMode::BandResistance) => "LB BAND",
+        Some(LoadDisplayMode::BodyweightPlus) => "LB +BW",
+        _ => "LB",
     }
 }
 
@@ -2426,6 +2659,15 @@ pub fn start() {
     rune::run(AppSpec::<State> {
         scenes: &[
             ("today", |_| {}),
+            ("today-info", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.open_planned_exercise_info(0, 0, &mut tx);
+            }),
+            ("today-history", |s| {
+                s.overlay = Overlay::History;
+            }),
             ("equipment", |s| s.screen = Screen::EquipmentManager),
             ("workout", |s| {
                 let mut tx = Tx::default();
@@ -3817,5 +4059,195 @@ mod tests {
         assert_eq!(rt.state.overlay, Overlay::None);
         assert_eq!(rt.state.screen, Screen::Summary);
         assert_eq!(rt.state.active.as_ref().unwrap().all_session_sets.len(), 1);
+    }
+
+    #[test]
+    fn start_screen_shows_exercise_info_and_history_before_starting_workout() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let base_sec = base_ms / 1000;
+        let mut st = State::new_in_memory(base_ms);
+
+        // Add a prior workout session from 21 days ago (>14-day recovery window) for db-bench-press
+        let old_ts = base_sec - 21 * 86_400;
+        st.store
+            .upsert_workout_session(
+                &WorkoutSession {
+                    id: "sess-21d".into(),
+                    location_id: crate::seed::GYM_LOC_ID.into(),
+                    started_at: old_ts,
+                    ended_at: Some(old_ts + 2400),
+                    target_duration_min: 45,
+                    recommended_split: SplitKind::Push,
+                    chosen_split: SplitKind::Push,
+                    include_warmup: true,
+                    include_stretch: false,
+                    status: "completed".into(),
+                },
+                old_ts,
+            )
+            .unwrap();
+        st.store
+            .upsert_exercise_block(
+                &ExerciseBlock {
+                    id: "blk-21d".into(),
+                    session_id: "sess-21d".into(),
+                    block_order: 0,
+                    execution_mode: ExecutionMode::Sequential,
+                    group_label: None,
+                    group_slot: None,
+                    transition_sec: None,
+                    planned_exercise_id: "db-bench-press".into(),
+                    cap_adaptation: None,
+                    tempo_cue: None,
+                    burst_target_count: None,
+                    block_time_cap_sec: None,
+                    rest_between_sets_sec: 120,
+                    intra_set_rest_sec: None,
+                },
+                old_ts,
+            )
+            .unwrap();
+        for idx in 0..2u16 {
+            st.store
+                .upsert_workout_set(
+                    &WorkoutSet {
+                        id: format!("old-db-bench-{idx}"),
+                        block_id: "blk-21d".into(),
+                        exercise_id: "db-bench-press".into(),
+                        set_index: idx,
+                        set_kind: SetKind::Working,
+                        target_weight_lb: Some(120.0),
+                        target_reps_min: Some(8),
+                        target_reps_max: Some(12),
+                        target_rir: Some(2.0),
+                        actual_weight_lb: Some(120.0),
+                        actual_reps: Some(10 - idx),
+                        actual_rir: Some(2.0),
+                        target_distance_m: None,
+                        target_duration_sec: None,
+                        target_pace_sec_per_km: None,
+                        actual_distance_m: None,
+                        actual_duration_sec: None,
+                        actual_pace_sec_per_km: None,
+                        actual_watts: None,
+                        actual_calories: None,
+                        actual_rpe: None,
+                        actual_rest_sec: Some(120),
+                        completed_at: Some(old_ts + (idx as i64) * 150),
+                    },
+                    old_ts + (idx as i64) * 150,
+                )
+                .unwrap();
+        }
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // On Today before starting a workout: verify Info + Swap fit cleanly within 412dp viewport
+        assert_eq!(rt.state.screen, Screen::Today);
+        assert!(rt.state.active.is_none());
+        let (ix, _) = rt.find("today_info_0_0").expect("today Info keycap present");
+        let (sx, _) = rt.find("today_swap_0_0").expect("today Swap keycap present");
+        assert!(ix < sx && sx < 395.0, "today Info/Swap overflowed: info_x={ix}, swap_x={sx}");
+
+        // Exercise with no prior history (recommended Lower Body) opens Info via row tap & shows empty history
+        let lower_ex = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
+        tap(&mut rt, "today_ex_body_0_0", 0.1);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::Info {
+                exercise_id: lower_ex,
+                block_idx: Some(0),
+                slot_idx: Some(0),
+                return_to: InfoReturn::None,
+            }
+        );
+        assert!(rt.find("info_sheet").is_some());
+        assert!(rt.find("info_overview_card").is_some());
+        assert!(rt.find("info_history_section").is_some());
+        assert!(rt.find("info_history_empty").is_some());
+        tap(&mut rt, "overlay_close_btn", 0.15);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // Switch to Push split so db-bench-press (with 2 historical sessions: 4d ago + 21d ago) is planned
+        rt.state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+        rt.frame(0.2);
+        let push_ex = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
+        assert_eq!(push_ex, "db-bench-press");
+
+        // Verify full history summary spans beyond 14 days and preserves chronological set order per session
+        let hist = rt.state.exercise_history_summary("db-bench-press");
+        assert_eq!(hist.total_logged_sets, 5);
+        assert!(hist.best_e1rm_lb.unwrap() > 180.0);
+        assert_eq!(hist.sessions.len(), 2);
+        assert_eq!(hist.sessions[0].sets.len(), 3); // 4d ago seeded session
+        assert_eq!(hist.sessions[0].sets[0].actual_reps, Some(10));
+        assert_eq!(hist.sessions[0].sets[2].actual_reps, Some(9));
+        assert_eq!(hist.sessions[1].sets.len(), 2); // 21d ago session at Commercial Gym
+        assert_eq!(hist.sessions[1].location_name.as_deref(), Some("Commercial Gym"));
+        assert_eq!(hist.sessions[1].sets[0].actual_reps, Some(10));
+        assert_eq!(hist.sessions[1].sets[1].actual_reps, Some(9));
+
+        // Open Info via explicit Info button on Today start screen
+        tap(&mut rt, "today_info_0_0", 0.25);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::Info {
+                exercise_id: "db-bench-press".into(),
+                block_idx: Some(0),
+                slot_idx: Some(0),
+                return_to: InfoReturn::None,
+            }
+        );
+        assert!(rt.find("info_hist_sess_0").is_some());
+        assert!(rt.find("info_hist_sess_1").is_some());
+
+        // Jump from Info directly into Swap, preview a candidate's Info, and navigate Back -> Swap -> Close
+        rt.wheel(200.0, 400.0, -1200.0);
+        rt.frame(0.3);
+        tap(&mut rt, "info_swap_btn", 0.35);
+        assert_eq!(rt.state.overlay, Overlay::Swap { block_idx: 0, slot_idx: 0 });
+        if rt.find("swap_info_0").is_some() {
+            tap(&mut rt, "swap_info_0", 0.4);
+            assert!(matches!(
+                rt.state.overlay,
+                Overlay::Info {
+                    block_idx: None,
+                    slot_idx: None,
+                    return_to: InfoReturn::Swap { block_idx: 0, slot_idx: 0 },
+                    ..
+                }
+            ));
+            tap(&mut rt, "overlay_close_btn", 0.45);
+            assert_eq!(rt.state.overlay, Overlay::Swap { block_idx: 0, slot_idx: 0 });
+        }
+        tap(&mut rt, "overlay_close_btn", 0.5);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // From Today top bar History sheet, tapping an exercise opens Info and Escape returns to History
+        tap(&mut rt, "history_btn", 0.55);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        tap(&mut rt, "history_ex_0", 0.6);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                block_idx: None,
+                slot_idx: None,
+                return_to: InfoReturn::History,
+                ..
+            }
+        ));
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.65);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.7);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.screen, Screen::Today);
     }
 }

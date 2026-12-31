@@ -354,7 +354,6 @@ fn conditioning_station_body(
     };
     let spec = s.catalog.get(&slot.exercise_id);
     let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
-    let ex_id = slot.exercise_id.clone();
     let b_idx = active.block_idx;
 
     let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
@@ -393,13 +392,8 @@ fn conditioning_station_body(
         .child(
             row()
                 .gap(6.0)
-                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Info {
-                        exercise_id: ex_id.clone(),
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                .child(header_keycap("info_btn", "Info").on_press(|st: &mut State, tx: &mut Tx| {
+                    st.open_active_exercise_info(tx);
                 }))
                 .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
                     st.overlay = Overlay::Swap {
@@ -560,7 +554,6 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     };
     let spec = s.catalog.get(&slot.exercise_id);
     let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
-    let ex_id = slot.exercise_id.clone();
     let b_idx = active.block_idx;
     let is_superset = blk.execution_mode == ExecutionMode::Superset;
 
@@ -581,13 +574,8 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         .child(
             row()
                 .gap(6.0)
-                .child(header_keycap("info_btn", "Info").on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Info {
-                        exercise_id: ex_id.clone(),
-                        block_idx: b_idx,
-                        slot_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                .child(header_keycap("info_btn", "Info").on_press(|st: &mut State, tx: &mut Tx| {
+                    st.open_active_exercise_info(tx);
                 }))
                 .child(header_keycap("swap_btn", "Swap").on_press(move |st: &mut State, tx: &mut Tx| {
                     st.overlay = Overlay::Swap {

@@ -27,6 +27,13 @@ pub struct ApplyRemoteResult {
     pub latest_seq: i64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExerciseHistoryEntry {
+    pub set: WorkoutSet,
+    pub session_id: Option<String>,
+    pub location_id: Option<String>,
+}
+
 pub struct LocalStore {
     conn: Connection,
     client_id: String,
@@ -735,6 +742,40 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Returns completed non-warmup sets for `exercise_id` ordered most-recent first (across all
+    /// history, not limited to 14 days), joined with optional session and location context.
+    pub fn list_exercise_history(
+        &self,
+        exercise_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ExerciseHistoryEntry>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ws.id, ws.block_id, ws.exercise_id, ws.set_index, ws.set_kind,
+                    ws.target_weight_lb, ws.target_reps_min, ws.target_reps_max, ws.target_rir,
+                    ws.actual_weight_lb, ws.actual_reps, ws.actual_rir,
+                    ws.target_distance_m, ws.target_duration_sec, ws.target_pace_sec_per_km,
+                    ws.actual_distance_m, ws.actual_duration_sec, ws.actual_pace_sec_per_km,
+                    ws.actual_watts, ws.actual_calories, ws.actual_rpe, ws.actual_rest_sec, ws.completed_at,
+                    eb.session_id, s.location_id
+             FROM workout_sets ws
+             LEFT JOIN exercise_blocks eb ON eb.id = ws.block_id
+             LEFT JOIN workout_sessions s ON s.id = eb.session_id
+             WHERE ws.exercise_id = ?1
+               AND ws.completed_at IS NOT NULL
+               AND ws.set_kind != 'warmup'
+             ORDER BY ws.completed_at DESC, ws.set_index DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![exercise_id, limit as i64], |row| {
+            Ok(ExerciseHistoryEntry {
+                set: map_workout_set_row(row)?,
+                session_id: row.get(23)?,
+                location_id: row.get(24)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn pending_outbox(&self, limit: usize) -> Result<Vec<SyncOp>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT op_id, client_id, entity_type, action, payload_json, created_at
@@ -1307,5 +1348,124 @@ mod tests {
         assert_eq!(res2.applied_count, 0);
         assert_eq!(res2.deduped_count, 7);
         assert_eq!(device_b.last_synced_seq().unwrap(), 7);
+    }
+
+    #[test]
+    fn list_exercise_history_joins_sessions_respects_mid_block_swaps_and_spans_beyond_14_days() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        let sess = WorkoutSession {
+            id: "sess-old".into(),
+            location_id: "loc-comm".into(),
+            started_at: 1_000,
+            ended_at: Some(3_000),
+            target_duration_min: 45,
+            recommended_split: SplitKind::Upper,
+            chosen_split: SplitKind::Upper,
+            include_warmup: true,
+            include_stretch: false,
+            status: "completed".into(),
+        };
+        store.upsert_workout_session(&sess, 1_000).unwrap();
+
+        let blk = ExerciseBlock {
+            id: "blk-old".into(),
+            session_id: "sess-old".into(),
+            block_order: 0,
+            execution_mode: ExecutionMode::Sequential,
+            group_label: None,
+            group_slot: None,
+            transition_sec: None,
+            planned_exercise_id: "db-bench-press".into(),
+            cap_adaptation: None,
+            tempo_cue: None,
+            burst_target_count: None,
+            block_time_cap_sec: None,
+            rest_between_sets_sec: 120,
+            intra_set_rest_sec: None,
+        };
+        store.upsert_exercise_block(&blk, 1_000).unwrap();
+
+        let mk_set = |id: &str, block_id: &str, ex: &str, idx: u16, kind: SetKind, ts: Option<i64>| {
+            WorkoutSet {
+                id: id.into(),
+                block_id: block_id.into(),
+                exercise_id: ex.into(),
+                set_index: idx,
+                set_kind: kind,
+                target_weight_lb: Some(130.0),
+                target_reps_min: Some(8),
+                target_reps_max: Some(12),
+                target_rir: Some(2.0),
+                actual_weight_lb: Some(130.0),
+                actual_reps: Some(10),
+                actual_rir: Some(2.0),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: Some(120),
+                completed_at: ts,
+            }
+        };
+
+        // Warmup set should be excluded
+        store
+            .upsert_workout_set(
+                &mk_set("s-wu", "blk-old", "db-bench-press", 0, SetKind::Warmup, Some(1_050)),
+                1_050,
+            )
+            .unwrap();
+        // Old completed working set (>30 days earlier) with session/location join
+        store
+            .upsert_workout_set(
+                &mk_set("s-old", "blk-old", "db-bench-press", 1, SetKind::Working, Some(1_100)),
+                1_100,
+            )
+            .unwrap();
+        // Mid-block swap set under different exercise_id must not leak into db-bench-press
+        store
+            .upsert_workout_set(
+                &mk_set("s-swap", "blk-old", "dumbbell-floor-press", 2, SetKind::Working, Some(1_250)),
+                1_250,
+            )
+            .unwrap();
+        // Uncompleted set should be excluded
+        store
+            .upsert_workout_set(
+                &mk_set("s-inc", "blk-old", "db-bench-press", 3, SetKind::Working, None),
+                1_300,
+            )
+            .unwrap();
+        // Standalone seeded set (no matching exercise_blocks row) 30 days later
+        let recent_ts = 1_100 + 30 * 86_400;
+        store
+            .upsert_workout_set(
+                &mk_set("s-seed", "seed-block", "db-bench-press", 0, SetKind::Working, Some(recent_ts)),
+                recent_ts,
+            )
+            .unwrap();
+
+        let hist = store.list_exercise_history("db-bench-press", 20).unwrap();
+        assert_eq!(hist.len(), 2);
+        // Most recent first (seed set without joined session)
+        assert_eq!(hist[0].set.id, "s-seed");
+        assert_eq!(hist[0].session_id, None);
+        assert_eq!(hist[0].location_id, None);
+        // Older set with joined session & location
+        assert_eq!(hist[1].set.id, "s-old");
+        assert_eq!(hist[1].session_id.as_deref(), Some("sess-old"));
+        assert_eq!(hist[1].location_id.as_deref(), Some("loc-comm"));
+
+        // Swapped exercise sees only its own set
+        let swap_hist = store.list_exercise_history("dumbbell-floor-press", 20).unwrap();
+        assert_eq!(swap_hist.len(), 1);
+        assert_eq!(swap_hist[0].set.id, "s-swap");
+        assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
     }
 }
