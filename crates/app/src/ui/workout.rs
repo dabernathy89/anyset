@@ -9,7 +9,7 @@ use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
     ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, execution_mode_badge, format_lb,
-    is_conditioning_mode, load_unit_label, short_unit_label, split_label,
+    format_mmss, is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO, ICON_SWAP, KEYCAP_LIP,
@@ -17,11 +17,6 @@ use crate::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono, primary_cta,
     recessed_well, sans, segmented_rail,
 };
-
-fn format_mmss(total_secs: i64) -> String {
-    let s = total_secs.max(0);
-    format!("{}:{:02}", s / 60, s % 60)
-}
 
 fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
     let next_sec_ms = ((now_ms / 1000) + 1) * 1000;
@@ -32,42 +27,72 @@ fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
     let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
     let rem_blocks = active.blocks.iter().filter(|b| !b.completed).count();
     let est_rem_min = ((rem_blocks as i64) * 7).max(1);
+    let cur_blk = (active.block_idx + 1).min(active.blocks.len().max(1));
+    let total_blk = active.blocks.len().max(1);
 
     row()
         .key("session_bar")
         .w_full()
-        .h(40.0)
+        .h(48.0)
         .justify_between()
         .items_center()
+        .gap(6.0)
+        .pb(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
         .child(
-            text(format_mmss(elapsed_sec))
-                .font(mono(14.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            el().key("workout_back_today_btn")
+                .role("button")
+                .label("Return to Today")
+                .focusable(true)
+                .px(10.0)
+                .h(44.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_KEYCAP))
+                .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.return_to_today_keeping_session(now_ms, tx);
+                })
+                .child(
+                    text("← Today")
+                        .font(sans(12.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
         )
         .child(
-            text(format!(
-                "Block {} of {}",
-                (active.block_idx + 1).min(active.blocks.len()),
-                active.blocks.len().max(1)
-            ))
-            .font(sans(14.0, 500.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
-        )
-        .child(
-            text(format!("~{est_rem_min}m left"))
-                .font(mono(13.0, 600.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_between()
+                .items_center()
+                .gap(4.0)
+                .px(4.0)
+                .child(
+                    text(format_mmss(elapsed_sec))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(format!("Blk {cur_blk}/{total_blk}"))
+                        .font(sans(13.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    text(format!("~{est_rem_min}m"))
+                        .font(mono(12.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
         )
         .child(
             el().key("end_session_btn")
                 .role("button")
                 .label("End")
                 .focusable(true)
-                .px(8.0)
-                .h(30.0)
-                .radius(4.0)
+                .px(12.0)
+                .h(44.0)
+                .radius(6.0)
                 .fill(Color::srgb(BG_KEYCAP))
+                .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
                 .center()
                 .on_press(|st: &mut State, tx: &mut Tx| {
                     st.overlay = Overlay::ConfirmEndWorkout;
@@ -210,8 +235,11 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .justify_between()
                 .items_center()
+                .gap(8.0)
                 .child(
                     col()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text("WARM-UP RAMP")
@@ -221,12 +249,13 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(ex_name)
                                 .font(sans(24.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY)),
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
                         ),
                 )
                 .child(
                     header_keycap("skip_warmup_btn", "Skip").on_press(
-                        |st: &mut State, tx: &mut Tx| st.skip_warmup(tx),
+                        move |st: &mut State, tx: &mut Tx| st.skip_warmup(now_ms, tx),
                     ),
                 ),
         )
@@ -1162,6 +1191,7 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .gap(12.0)
         .fill(Color::srgb(BG_CANVAS))
+        .child(session_bar(s, active, now_ms))
         .child(
             text("POST-WORKOUT STRETCH")
                 .font(mono(13.0, 700.0))
@@ -1266,7 +1296,7 @@ pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .color(Color::srgb(STATE_READY)),
         )
         .child(
-            text(split_label(s.plan.chosen_split).to_uppercase())
+            text(split_label(active.split_kind).to_uppercase())
                 .font(sans(26.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY)),
         )
