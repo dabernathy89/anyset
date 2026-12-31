@@ -3,7 +3,7 @@
 //! Mid-Block Swap Sheet, RIR Help, and Location Picker.
 
 use anyset_android_bridge::RestAlertMode;
-use anyset_domain::ExecutionMode;
+use anyset_domain::{EquipmentConstraint, ExecutionMode};
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
@@ -14,9 +14,10 @@ use crate::app::{
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW,
-    STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate,
-    header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate, thumbnail_faceplate,
+    BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
+    SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+    bone_faceplate, header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate,
+    thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,12 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::LocationPicker => Some(location_picker_sheet(s, now_ms, insets)),
         Overlay::NewLocation => Some(new_location_sheet(s, now_ms, insets)),
         Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, scale, insets)),
+        Overlay::EditWeightIncrement { equipment_id } => Some(edit_weight_increment_sheet(
+            s,
+            equipment_id,
+            now_ms,
+            insets,
+        )),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, insets)),
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
@@ -1383,6 +1390,400 @@ fn add_equipment_sheet(s: &State, now_ms: i64, scale: f32, insets: SafeInsets) -
     }
 
     modal_shell("add_equipment_sheet", "Add Equipment", insets, list)
+}
+
+fn sheet_chip(key: impl Into<String>, label: impl Into<String>, active: bool) -> El {
+    let key_s = key.into();
+    let label_s = label.into();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let text_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key_s)
+        .role("button")
+        .label(label_s.clone())
+        .focusable(true)
+        .h(40.0)
+        .min_w(0.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label_s)
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(text_col)),
+        )
+}
+
+fn preview_settings_summary(constraint: &EquipmentConstraint, unit_suffix: &str) -> (usize, String) {
+    let vals = constraint.available_settings_lb();
+    let count = vals.len();
+    if vals.is_empty() {
+        return (0, "No achievable settings".into());
+    }
+    let formatted = if count <= 7 {
+        vals.iter()
+            .map(|w| format_lb(*w))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let head = vals[..4]
+            .iter()
+            .map(|w| format_lb(*w))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tail = vals[count - 2..]
+            .iter()
+            .map(|w| format_lb(*w))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head} … {tail}")
+    };
+    (count, format!("{formatted}{unit_suffix}"))
+}
+
+fn edit_weight_increment_sheet(
+    s: &State,
+    equipment_id: &str,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let title = equipment_label(equipment_id);
+    let Some(eq) = s
+        .location_equipment
+        .iter()
+        .find(|e| e.equipment_id == equipment_id)
+    else {
+        return bottom_sheet(
+            "edit_weight_increment_sheet",
+            format!("{title} · Increment"),
+            insets,
+            text("Equipment not found in this location.")
+                .font(sans(14.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    };
+
+    let current_step = eq.constraint.weight_increment_lb().unwrap_or(5.0);
+    let typed_step = s
+        .increment_input
+        .text
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.25..=100.0).contains(v));
+
+    let typed_pin = {
+        let raw = s.pin_input.text.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            Some(None)
+        } else {
+            raw.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=50.0).contains(v))
+                .map(|v| if v == 0.0 { None } else { Some(v) })
+        }
+    };
+
+    let (subtitle, presets, unit_suffix, is_plate_loaded, is_stack, current_pin) =
+        match &eq.constraint {
+            EquipmentConstraint::FreeWeight { per_hand: true, .. } => (
+                "Step between dumbbell weights (per hand). Enter any increment from 0.25 to 100 lb.",
+                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
+                " lb ea",
+                false,
+                false,
+                None,
+            ),
+            EquipmentConstraint::FreeWeight { .. } => (
+                "Step between weights. Enter any increment from 0.25 to 100 lb.",
+                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
+                " lb",
+                false,
+                false,
+                None,
+            ),
+            EquipmentConstraint::PlateLoaded { .. } => (
+                "Smallest plate jump, both sides together (e.g. 2.5 lb = two 1.25 lb micro-plates).",
+                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
+                " lb",
+                true,
+                false,
+                None,
+            ),
+            EquipmentConstraint::SelectorizedStack { add_on_pin_lb, .. } => (
+                "Weight step between stack plates, plus an optional add-on pin.",
+                vec![5.0f32, 7.5, 10.0, 12.5, 15.0, 20.0],
+                " lb",
+                false,
+                true,
+                add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0),
+            ),
+            EquipmentConstraint::Station { .. } => (
+                "Step between added dip-belt or vest weights.",
+                vec![0.5f32, 1.0, 1.25, 2.5, 5.0, 10.0],
+                " lb",
+                false,
+                false,
+                None,
+            ),
+            EquipmentConstraint::ResistanceBands { .. } => (
+                "Weight increment.",
+                vec![1.0f32, 2.5, 5.0, 10.0],
+                " lb",
+                false,
+                false,
+                None,
+            ),
+        };
+
+    // Quick-pick preset row (split cleanly into 2 rows of 3 if >4 presets so nothing crowds)
+    let mut preset_block = col().w_full().gap(6.0);
+    for chunk in presets.chunks(3) {
+        let mut r = row().w_full().gap(6.0).items_center();
+        for &val in chunk {
+            let eq_id_owned = equipment_id.to_string();
+            let active = (typed_step.unwrap_or(current_step) - val).abs() < 0.01;
+            let slug = format_lb(val).replace('.', "_");
+            r = r.child(
+                sheet_chip(
+                    format!("sheet_inc_preset_{slug}"),
+                    format!("{} lb", format_lb(val)),
+                    active,
+                )
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_equipment_increment(&eq_id_owned, val, now_ms, tx);
+                }),
+            );
+        }
+        preset_block = preset_block.child(r);
+    }
+
+    let step_input_box = row()
+        .w_full()
+        .h(48.0)
+        .px(12.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+        .items_center()
+        .child(
+            text_input(&s.increment_input, mono(16.0, 700.0))
+                .key("custom_increment_input")
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .placeholder("e.g. 1.25, 2, 2.5, 7.5", Color::srgb(TEXT_SECONDARY))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .on_edit(|st: &mut State| &mut st.increment_input),
+        )
+        .child(
+            text("lb")
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        );
+
+    let mut body = col()
+        .w_full()
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            text(subtitle)
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(
+            text(if is_stack {
+                "STACK STEP PRESETS"
+            } else {
+                "QUICK PRESETS"
+            })
+            .font(mono(11.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(preset_block)
+        .child(
+            text(if is_plate_loaded {
+                "CUSTOM STEP — BOTH SIDES TOGETHER (LB)"
+            } else if is_stack {
+                "CUSTOM STACK STEP (LB)"
+            } else {
+                "CUSTOM INCREMENT (LB)"
+            })
+            .font(mono(11.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(step_input_box);
+
+    if is_plate_loaded {
+        let per_side = typed_step.unwrap_or(current_step) / 2.0;
+        body = body.child(
+            text(format!(
+                "Smallest plate per side: {} lb",
+                format_lb(per_side)
+            ))
+            .font(mono(12.0, 500.0))
+            .color(Color::srgb(STATE_READY))
+            .wrap(),
+        );
+    }
+
+    if is_stack {
+        let active_pin = typed_pin.unwrap_or(current_pin);
+        let mut pin_presets = row().w_full().gap(6.0).items_center();
+        let eq_none = equipment_id.to_string();
+        pin_presets = pin_presets.child(
+            sheet_chip("pin_preset_none", "None", active_pin.is_none())
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_stack_add_on_pin(&eq_none, None, now_ms, tx);
+                }),
+        );
+        for val in [2.5f32, 5.0, 7.5] {
+            let eq_p = equipment_id.to_string();
+            let slug = format_lb(val).replace('.', "_");
+            let active = active_pin.is_some_and(|p| (p - val).abs() < 0.01);
+            pin_presets = pin_presets.child(
+                sheet_chip(
+                    format!("pin_preset_{slug}"),
+                    format!("+{}", format_lb(val)),
+                    active,
+                )
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_stack_add_on_pin(&eq_p, Some(val), now_ms, tx);
+                }),
+            );
+        }
+
+        let pin_input_box = row()
+            .w_full()
+            .h(46.0)
+            .px(12.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .items_center()
+            .child(
+                text_input(&s.pin_input, mono(15.0, 700.0))
+                    .key("custom_pin_input")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .placeholder("Blank or 0 for none (e.g. 2.5, 3.3)", Color::srgb(TEXT_SECONDARY))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .on_edit(|st: &mut State| &mut st.pin_input),
+            )
+            .child(
+                text("lb")
+                    .font(mono(13.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            );
+
+        body = body
+            .child(
+                text("ADD-ON PIN (OPTIONAL)")
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(pin_presets)
+            .child(pin_input_box);
+    }
+
+    // Build live preview constraint from current input
+    let mut preview_constraint = eq.constraint.clone();
+    if let Some(step) = typed_step {
+        match &mut preview_constraint {
+            EquipmentConstraint::FreeWeight {
+                increment_lb,
+                discrete_lb,
+                ..
+            } => {
+                *increment_lb = step;
+                *discrete_lb = None;
+            }
+            EquipmentConstraint::PlateLoaded {
+                smallest_plate_pair_lb,
+                ..
+            } => {
+                *smallest_plate_pair_lb = step;
+            }
+            EquipmentConstraint::SelectorizedStack {
+                increment_lb,
+                add_on_pin_lb,
+                ..
+            } => {
+                *increment_lb = step;
+                if let Some(pin_val) = typed_pin {
+                    *add_on_pin_lb = pin_val;
+                }
+            }
+            EquipmentConstraint::Station {
+                supports_added_weight: true,
+                added_weight_increment_lb,
+                ..
+            } => {
+                *added_weight_increment_lb = Some(step);
+            }
+            _ => {}
+        }
+    }
+    let (count, preview_text) = preview_settings_summary(&preview_constraint, unit_suffix);
+    body = body.child(
+        col()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+            .child(
+                text(format!("ACHIEVABLE WEIGHTS ({count})"))
+                    .font(mono(10.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(
+                text(preview_text)
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
+            ),
+    );
+
+    if let Some(err) = &s.increment_error {
+        body = body.child(
+            text(err.clone())
+                .font(sans(13.0, 600.0))
+                .color(Color::srgb(STATE_FATIGUED))
+                .wrap(),
+        );
+    }
+
+    let eq_id_save = equipment_id.to_string();
+    body = body.child(
+        primary_cta("save_increment_btn", "SAVE INCREMENT", false).on_press(
+            move |st: &mut State, tx: &mut Tx| {
+                st.apply_custom_increment(&eq_id_save, now_ms, tx);
+            },
+        ),
+    );
+
+    bottom_sheet(
+        "edit_weight_increment_sheet",
+        format!("{title} · Increment"),
+        insets,
+        body,
+    )
 }
 
 fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {

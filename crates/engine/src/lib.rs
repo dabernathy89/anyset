@@ -70,6 +70,7 @@ mod tests {
                 constraint: EquipmentConstraint::Station {
                     supports_added_weight: false,
                     max_added_weight_lb: None,
+                    added_weight_increment_lb: None,
                 },
                 custom_photo_uri: None,
                 notes: None,
@@ -269,7 +270,18 @@ mod tests {
         #[test]
         fn prescribed_load_never_exceeds_location_cap_and_always_matches_valid_increment(
             max_db in 15.0f32..120.0f32,
-            step in prop_oneof![Just(2.5f32), Just(5.0f32), Just(10.0f32)],
+            step in prop_oneof![
+                Just(0.5f32),
+                Just(1.0f32),
+                Just(1.25f32),
+                Just(2.0f32),
+                Just(2.5f32),
+                Just(3.0f32),
+                Just(5.0f32),
+                Just(7.5f32),
+                Just(10.0f32),
+                Just(12.5f32)
+            ],
             e1rm in 60.0f32..360.0f32,
         ) {
             let cat = load_real_catalog();
@@ -298,6 +310,7 @@ mod tests {
                     constraint: EquipmentConstraint::Station {
                         supports_added_weight: false,
                         max_added_weight_lb: None,
+                        added_weight_increment_lb: None,
                     },
                     custom_photo_uri: None,
                     notes: None,
@@ -456,6 +469,7 @@ mod tests {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: None,
@@ -584,5 +598,124 @@ mod tests {
                 .all(|b| b.role != BlockRole::PlyoPrimer)
         );
         assert!(fatigued_plan.plyo_note.is_some());
+    }
+
+    #[test]
+    fn custom_increments_prescribe_exact_settings_across_plate_stack_and_weighted_station() {
+        use anyset_domain::{
+            ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern, MuscleContribution,
+            PulleyRatio,
+        };
+
+        let make_spec = |id: &str, eq_id: &str, display: LoadDisplayMode| ExerciseSpec {
+            id: id.into(),
+            name: id.into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::HorizontalPush,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: display == LoadDisplayMode::BodyweightPlus,
+            load_display: display,
+            primary_equipment: eq_id.into(),
+            extra_equipment: vec![],
+            muscles: vec![MuscleContribution {
+                muscle: MuscleGroup::Chest,
+                weight: 1.0,
+            }],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 120,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+
+        let bb = make_spec("bb-bench", "olympic_barbell", LoadDisplayMode::TotalLoad);
+        let cable = make_spec("cable-row", "cable_stack", LoadDisplayMode::StackSetting);
+        let dips = make_spec("weighted-dip", "dip_station", LoadDisplayMode::BodyweightPlus);
+        let cat = ExerciseCatalog::from_specs(vec![bb.clone(), cable.clone(), dips.clone()]);
+
+        let plate_constraint = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(315.0),
+            smallest_plate_pair_lb: 1.25,
+            plate_pairs: None,
+        };
+        let stack_constraint = EquipmentConstraint::SelectorizedStack {
+            min_lb: 10.0,
+            max_lb: 200.0,
+            increment_lb: 12.5,
+            add_on_pin_lb: Some(2.5),
+            pulley_ratio: PulleyRatio::TwoToOne,
+        };
+        let station_constraint = EquipmentConstraint::Station {
+            supports_added_weight: true,
+            max_added_weight_lb: Some(90.0),
+            added_weight_increment_lb: Some(2.5),
+        };
+
+        let eq = vec![
+            LocationEquipment {
+                location_id: "loc".into(),
+                equipment_id: "olympic_barbell".into(),
+                available: true,
+                constraint: plate_constraint.clone(),
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "loc".into(),
+                equipment_id: "cable_stack".into(),
+                available: true,
+                constraint: stack_constraint.clone(),
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "loc".into(),
+                equipment_id: "dip_station".into(),
+                available: true,
+                constraint: station_constraint.clone(),
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+        ];
+
+        let p_bb = prescribe_exercise(&cat, &bb, &eq, 165.0, 2.0);
+        let bb_valid = plate_constraint.available_settings_lb();
+        assert!(
+            bb_valid.iter().any(|&w| (w - p_bb.display_setting_lb).abs() < 1e-3),
+            "barbell {} not in valid settings",
+            p_bb.display_setting_lb
+        );
+        // Verify fractional micro-plate setting actually snapped closer than 5 lb steps
+        assert!(
+            ((p_bb.display_setting_lb - 45.0) / 1.25).fract().abs() < 1e-3
+                || (1.0 - ((p_bb.display_setting_lb - 45.0) / 1.25).fract().abs()) < 1e-3
+        );
+
+        let p_cable = prescribe_exercise(&cat, &cable, &eq, 105.0, 2.0);
+        let cable_valid = stack_constraint.available_settings_lb();
+        assert!(
+            cable_valid.iter().any(|&w| (w - p_cable.display_setting_lb).abs() < 1e-3),
+            "cable {} not in valid settings",
+            p_cable.display_setting_lb
+        );
+
+        let p_dip = prescribe_exercise(&cat, &dips, &eq, 55.0, 2.0);
+        let dip_valid = station_constraint.available_settings_lb();
+        assert!(
+            dip_valid.iter().any(|&w| (w - p_dip.display_setting_lb).abs() < 1e-3),
+            "dip {} not in valid settings",
+            p_dip.display_setting_lb
+        );
     }
 }

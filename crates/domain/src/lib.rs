@@ -221,6 +221,8 @@ pub enum EquipmentConstraint {
     Station {
         supports_added_weight: bool,
         max_added_weight_lb: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_weight_increment_lb: Option<f32>,
     },
 }
 
@@ -255,12 +257,16 @@ impl EquipmentConstraint {
                         }
                     }
                 } else {
-                    let step = if *increment_lb > 0.0 { *increment_lb } else { 5.0 };
-                    let lo = min_lb.max(0.5);
+                    let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                        *increment_lb
+                    } else {
+                        5.0
+                    };
+                    let lo = min_lb.max(0.25);
                     let hi = max_lb.max(lo);
                     let mut x = lo;
                     let mut guard = 0usize;
-                    while x <= hi + 1e-4 && guard < 1000 {
+                    while x <= hi + 1e-4 && guard < 5000 {
                         out.push(round2(x));
                         x += step;
                         guard += 1;
@@ -277,7 +283,7 @@ impl EquipmentConstraint {
                 ..
             } => {
                 let bar = bar_weight_lb.max(0.0);
-                let step = if *smallest_plate_pair_lb > 0.0 {
+                let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
                     *smallest_plate_pair_lb
                 } else {
                     5.0
@@ -285,7 +291,7 @@ impl EquipmentConstraint {
                 let cap = max_total_lb.unwrap_or(bar + 600.0).max(bar);
                 let mut x = bar;
                 let mut guard = 0usize;
-                while x <= cap + 1e-4 && guard < 1000 {
+                while x <= cap + 1e-4 && guard < 5000 {
                     out.push(round2(x));
                     x += step;
                     guard += 1;
@@ -298,13 +304,19 @@ impl EquipmentConstraint {
                 add_on_pin_lb,
                 ..
             } => {
-                let step = if *increment_lb > 0.0 { *increment_lb } else { 10.0 };
+                let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                    *increment_lb
+                } else {
+                    10.0
+                };
                 let lo = min_lb.max(0.0);
                 let hi = max_lb.max(lo);
-                let pin = add_on_pin_lb.unwrap_or(0.0).max(0.0);
+                let pin = add_on_pin_lb
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0);
                 let mut x = lo;
                 let mut guard = 0usize;
-                while x <= hi + 1e-4 && guard < 1000 {
+                while x <= hi + 1e-4 && guard < 5000 {
                     out.push(round2(x));
                     if pin > 0.0 && x + pin <= hi + pin + 1e-4 {
                         out.push(round2(x + pin));
@@ -346,14 +358,23 @@ impl EquipmentConstraint {
             Self::Station {
                 supports_added_weight,
                 max_added_weight_lb,
+                added_weight_increment_lb,
             } => {
                 out.push(0.0);
                 if *supports_added_weight {
                     let hi = max_added_weight_lb.unwrap_or(100.0).max(0.0);
-                    let mut x = 5.0;
-                    while x <= hi + 1e-4 {
+                    let step = added_weight_increment_lb
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(5.0);
+                    let mut x = step;
+                    let mut guard = 0usize;
+                    while x <= hi + 1e-4 && guard < 5000 {
                         out.push(round2(x));
-                        x += 5.0;
+                        x += step;
+                        guard += 1;
+                    }
+                    if hi > 0.0 && out.last().copied().unwrap_or(0.0) < hi - 1e-3 {
+                        out.push(round2(hi));
                     }
                 }
             }
@@ -366,6 +387,64 @@ impl EquipmentConstraint {
     /// Maximum physically achievable setting in lb (per-hand for paired free weights).
     pub fn max_setting_lb(&self) -> Option<f32> {
         self.available_settings_lb().into_iter().last()
+    }
+
+    /// Returns the configured step increment (lb) for any equipment that allows
+    /// weight adjustments (`FreeWeight`, `PlateLoaded`, `SelectorizedStack`, or a
+    /// weighted `Station`). Returns `None` for unweighted stations and resistance bands.
+    pub fn weight_increment_lb(&self) -> Option<f32> {
+        match self {
+            Self::FreeWeight { increment_lb, .. } => Some(
+                if increment_lb.is_finite() && *increment_lb > 0.0 {
+                    round2(*increment_lb)
+                } else {
+                    5.0
+                },
+            ),
+            Self::PlateLoaded {
+                smallest_plate_pair_lb,
+                ..
+            } => Some(
+                if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
+                    round2(*smallest_plate_pair_lb)
+                } else {
+                    5.0
+                },
+            ),
+            Self::SelectorizedStack { increment_lb, .. } => Some(
+                if increment_lb.is_finite() && *increment_lb > 0.0 {
+                    round2(*increment_lb)
+                } else {
+                    10.0
+                },
+            ),
+            Self::Station {
+                supports_added_weight: true,
+                added_weight_increment_lb,
+                ..
+            } => Some(
+                added_weight_increment_lb
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(round2)
+                    .unwrap_or(5.0),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Smallest achievable setting strictly above `current_lb`.
+    pub fn next_setting_lb(&self, current_lb: f32) -> Option<f32> {
+        self.available_settings_lb()
+            .into_iter()
+            .find(|&w| w > current_lb + 1e-3)
+    }
+
+    /// Largest achievable setting strictly below `current_lb`.
+    pub fn prev_setting_lb(&self, current_lb: f32) -> Option<f32> {
+        self.available_settings_lb()
+            .into_iter()
+            .rev()
+            .find(|&w| w < current_lb - 1e-3)
     }
 
     /// Snaps a target setting to the largest achievable setting `<= target` (or the minimum setting
@@ -647,5 +726,79 @@ impl SyncOp {
             payload_json,
             created_at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_increments_generate_exact_settings_and_step_cleanly() {
+        let fw = EquipmentConstraint::FreeWeight {
+            per_hand: true,
+            min_lb: 5.0,
+            max_lb: 10.0,
+            increment_lb: 1.25,
+            discrete_lb: None,
+        };
+        assert_eq!(fw.weight_increment_lb(), Some(1.25));
+        assert_eq!(fw.available_settings_lb(), vec![5.0, 6.25, 7.5, 8.75, 10.0]);
+        assert_eq!(fw.next_setting_lb(5.0), Some(6.25));
+        assert_eq!(fw.next_setting_lb(10.0), None);
+        assert_eq!(fw.prev_setting_lb(7.5), Some(6.25));
+        assert_eq!(fw.prev_setting_lb(5.0), None);
+
+        let plate = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(50.0),
+            smallest_plate_pair_lb: 1.25,
+            plate_pairs: None,
+        };
+        assert_eq!(plate.weight_increment_lb(), Some(1.25));
+        assert_eq!(
+            plate.available_settings_lb(),
+            vec![45.0, 46.25, 47.5, 48.75, 50.0]
+        );
+
+        let stack = EquipmentConstraint::SelectorizedStack {
+            min_lb: 10.0,
+            max_lb: 40.0,
+            increment_lb: 15.0,
+            add_on_pin_lb: Some(2.5),
+            pulley_ratio: PulleyRatio::OneToOne,
+        };
+        assert_eq!(stack.weight_increment_lb(), Some(15.0));
+        assert_eq!(
+            stack.available_settings_lb(),
+            vec![10.0, 12.5, 25.0, 27.5, 40.0, 42.5]
+        );
+        assert_eq!(stack.next_setting_lb(10.0), Some(12.5));
+        assert_eq!(stack.next_setting_lb(12.5), Some(25.0));
+        assert_eq!(stack.prev_setting_lb(25.0), Some(12.5));
+
+        let station = EquipmentConstraint::Station {
+            supports_added_weight: true,
+            max_added_weight_lb: Some(10.0),
+            added_weight_increment_lb: Some(2.5),
+        };
+        assert_eq!(station.weight_increment_lb(), Some(2.5));
+        assert_eq!(
+            station.available_settings_lb(),
+            vec![0.0, 2.5, 5.0, 7.5, 10.0]
+        );
+        assert_eq!(station.next_setting_lb(0.0), Some(2.5));
+        assert_eq!(station.prev_setting_lb(2.5), Some(0.0));
+    }
+
+    #[test]
+    fn legacy_station_json_without_increment_deserializes_with_default_5lb() {
+        let json = r#"{"load_model":"station","supports_added_weight":true,"max_added_weight_lb":20.0}"#;
+        let parsed: EquipmentConstraint = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.weight_increment_lb(), Some(5.0));
+        assert_eq!(
+            parsed.available_settings_lb(),
+            vec![0.0, 5.0, 10.0, 15.0, 20.0]
+        );
     }
 }

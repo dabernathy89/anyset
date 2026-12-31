@@ -250,6 +250,7 @@ pub fn default_equipment_item(
             EquipmentConstraint::Station {
                 supports_added_weight: true,
                 max_added_weight_lb: Some(90.0),
+                added_weight_increment_lb: Some(5.0),
             },
             Some("Bodyweight / weighted".into()),
         ),
@@ -257,6 +258,7 @@ pub fn default_equipment_item(
             EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             None,
         ),
@@ -382,6 +384,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: Some("Flat / 30° / 45° / Upright".into()),
@@ -394,6 +397,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: true,
                 max_added_weight_lb: Some(45.0),
+                added_weight_increment_lb: Some(5.0),
             },
             custom_photo_uri: None,
             notes: Some("Doorway bar".into()),
@@ -484,6 +488,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: None,
@@ -496,6 +501,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: None,
@@ -538,6 +544,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: true,
                 max_added_weight_lb: Some(90.0),
+                added_weight_increment_lb: Some(5.0),
             },
             custom_photo_uri: None,
             notes: None,
@@ -564,6 +571,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: Some("Concept2 SkiErg".into()),
@@ -576,6 +584,7 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
             constraint: EquipmentConstraint::Station {
                 supports_added_weight: false,
                 max_added_weight_lb: None,
+                added_weight_increment_lb: None,
             },
             custom_photo_uri: None,
             notes: Some("Concept2 RowErg".into()),
