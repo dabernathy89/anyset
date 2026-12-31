@@ -56,7 +56,7 @@ lifting-tool/
 │   ├── domain/                      # OpenSet-aligned types: EquipmentConstraint, Exercise, Block (all modes), SetMetric, OpLog
 │   ├── openset/                     # Lossless OpenSet v1 JSON import/export adapter (openset.dev)
 │   ├── catalog/                     # Build-time ETL + query layer for RepDB exercise/equipment DB
-│   ├── engine/                      # Pure Rust workout generator, hybrid recovery model, weight-cap solver, Hyrox/interval planner
+│   ├── engine/                      # Pure Rust workout generator, hybrid recovery model, weight-cap solver, cardio/plyo/conditioning planner
 │   ├── storage/                     # rusqlite schema, migrations, local outbox queue
 │   ├── sync/                        # HTTP/WS sync loop talking to Cloudflare Worker/DO
 │   ├── vision_bridge/               # Worker `/vision/scan` client + Gemini Decision 2 precision/recall eval helpers
@@ -105,19 +105,19 @@ All workout generation and mid-session replanning executes deterministically in 
 - **Effective Sets with Fractional Credit (Per-Set Attribution):**
   - Every hard working set (`RIR ≤ 4`) is attributed via `workout_sets.exercise_id` (not the parent block), logging `1.0` set to that set's primary muscle(s) and `0.5` (or exercise-specific fractional weight) to secondary synergists (e.g., DB Chest Press = `1.0` Chest, `0.5` Triceps, `0.5` Front Delts).
   - **Mid-Block Swaps:** Because attribution and e1RM updates run per logged set, swapping exercises mid-block (e.g., Set 1 `DB Chest Press` → Sets 2–4 `DB Floor Press`) keeps the `SET 2 OF 4` UI continuous while crediting exact muscle stimulus and progression history to each exercise separately.
-- **Conditioning, Plyometrics & Hyrox Fatigue Coupling:**
-  - Cardio/Hyrox/plyometric blocks compute both a **Systemic / Aerobic Load** (duration × RPE/zone multiplier, e.g., Zone 2 run vs. threshold intervals vs. Hyrox simulation) and **Local Muscular Fatigue Contribution** (e.g., heavy Sled Push & Sandbag Lunges add substantial Quad/Glute/Calf fatigue; SkiErg adds Lat/Tricep/Core fatigue; Burpee Broad Jumps & Box Jumps add CNS/eccentric impact load).
-  - This prevents scheduling collisions automatically — e.g., after a heavy Hyrox leg-station session, the recommender naturally biases toward Upper Body or Zone 2 aerobic recovery the next day instead of heavy Back Squats.
+- **Cardio, Plyometrics & Conditioning Fatigue Coupling:**
+  - Cardio, plyometric, and conditioning blocks compute both a **Systemic / Aerobic Load** (duration × RPE/zone multiplier, e.g., Zone 2 run vs. threshold intervals vs. hybrid race simulations such as Hyrox) and **Local Muscular Fatigue Contribution** (e.g., heavy Sled Push & Sandbag Lunges add substantial Quad/Glute/Calf fatigue; SkiErg adds Lat/Tricep/Core fatigue; Burpee Broad Jumps & Box Jumps add CNS/eccentric impact load).
+  - This prevents scheduling collisions automatically — e.g., after a heavy lower-body conditioning session, the recommender naturally biases toward Upper Body or Zone 2 aerobic recovery the next day instead of heavy Back Squats, and gates high-impact plyo primers when legs or systemic readiness are depleted.
 - **Exponential Readiness / Fatigue Decay:**
   - Each muscle maintains a **Readiness Score** $R_m \in [0, 1]$ computed from recent lifting + station stimulus load decaying over its baseline recovery window (e.g., 36h for delts/biceps/calves, 48–72h for quads/hamstrings/chest/back), paired with a **Systemic Readiness** score $R_{\text{sys}} \in [0, 1]$ that caps high-CNS plyometrics/heavy compounds when acutely depleted.
   - **Due Score** combines recovery readiness + weekly volume deficit:
     $$\text{Due}_m = R_m \cdot \max\left(0,\ \text{TargetWeeklySets}_m - \text{CompletedRolling7dSets}_m\right) \cdot \text{PriorityWeight}_m$$
-  - Users can optionally mark 1–3 **Specialization Muscles** (`PriorityWeight = 1.4`) and/or a **Hybrid / Hyrox Goal Profile** (balancing weekly strength volume with target weekly running/erg/station sessions).
+  - Users can optionally mark 1–3 **Specialization Muscles** (`PriorityWeight = 1.4`) and/or a **Hybrid Conditioning Goal Profile** (balancing weekly strength volume with target weekly running/erg/station sessions, such as Hyrox race prep).
 
 ### 3.2 OpenSet-Aligned Execution Modes & Hybrid Blocks (`openset.dev`)
-To support both traditional progressive overload and Hyrox/cardio/plyometric workouts with **zero schema rewrites** — and lossless **OpenSet v1 JSON import/export** (`crates/openset`) — our block model adopts OpenSet's execution modes natively:
+To support both traditional progressive overload and cardio/plyometric/conditioning workouts with **zero schema rewrites** — and lossless **OpenSet v1 JSON import/export** (`crates/openset`) — our block model adopts OpenSet's execution modes natively:
 - **Strength / Hypertrophy modes:** `sequential`, `superset`, `cluster` (myo-reps / rest-pause / cluster sets).
-- **Hyrox / Conditioning / Plyo modes:** `circuit`, `interval` (e.g., `8 × 400m @ threshold, 90s rest`), `emom`, `amrap`, `for_time` (e.g., Hyrox compromised-running block: `1000m Run → 50m Sled Push → 1000m Run → 1000m SkiErg`).
+- **Cardio / Conditioning / Plyo modes:** `circuit`, `interval` (e.g., `8 × 400m @ threshold, 90s rest`), `emom`, `amrap`, `for_time` (e.g., compromised-running blocks like `1000m Run → 50m Sled Push → 1000m Run → 1000m SkiErg`).
 - **Multi-axis set metrics:** Each `workout_sets` row carries optional typed metrics (`weight_lb`, `reps`, `rir`, `rpe`, `distance_m`, `duration_sec`, `pace_sec_per_km`, `watts`, `calories`) so a strength set, a 1000m SkiErg split, a 50m Sled Push at 335 lb, and a 24" Box Jump set all serialize cleanly to both local/DO SQLite and OpenSet v1 JSON.
 
 ### 3.2 "Recommend, Never Force" Split Synthesis & Overrides
@@ -128,8 +128,8 @@ To support both traditional progressive overload and Hyrox/cardio/plyometric wor
    - Completing the overridden session naturally updates each muscle's readiness and rolling 7-day volume, so **tomorrow's recommendation automatically adapts** without manual calendar rescheduling.
 
 ### 3.3 Time-Budget Packing Algorithm
-Given `target_minutes` (e.g., 20, 30, 45, 60, 75, 90) and optional toggles (`include_warmup`, `include_stretch`):
-1. Reserve `warmup_mins` (5–7 min if enabled) and `stretch_mins` (4–6 min if enabled).
+Given `target_minutes` (e.g., 20, 30, 45, 60, 75, 90) and optional toggles (`include_warmup`, `include_plyo`, `include_cardio`, `include_stretch`):
+1. Reserve `warmup_mins` (5–7 min if enabled), `plyo_mins` (6–8 min primer before main lifting while CNS is fresh, gated by readiness), `cardio_mins` (8–12 min conditioning finisher after lifting), and `stretch_mins` (4–6 min if enabled).
 2. Estimate per-set time budget: `set_duration_sec` (~40s) + `rest_sec` (90–180s for heavy compounds, 60–90s for isolations) + `transition_sec` (45s between exercises).
 3. Select exercises greedily by `Due_m` × `equipment_compatibility` × `user_preference` (respecting pinned favorites & disliked/injury-excluded exercises).
 4. **Automatic Superset Compression (when time-constrained or enabled):** Pair antagonist or non-overlapping exercises (`A1: DB Chest Press` + `A2: Chest-Supported DB Row`) sharing the same station/equipment where possible, cutting effective rest per set by ~40% while preserving local muscle recovery.
@@ -233,12 +233,12 @@ Compiled into a read-only bundled SQLite seed (`catalog_v1.sqlite`) + compressed
 Mapping a gym by manually tapping 30+ checkboxes is tedious. Anyset sends 1–6 user-selected gym photos in a single pass to **Gemini Decision 2** (`gemini-decision-2`) via the Cloudflare Worker `/vision/scan` endpoint for fast, calibrated closed-set equipment detection.
 
 ### 5.1 Canonical Equipment Taxonomy (~56 Equipment IDs)
-Grouped into clean categories (including Hyrox & conditioning gear already present in RepDB!):
+Grouped into clean categories (including cardio, plyometrics & conditioning gear already present in RepDB!):
 - **Free Weights:** Dumbbells (fixed rack / adjustable), Olympic Barbell, EZ Curl Bar, Trap/Hex Bar, Kettlebells, Weight Plates + Micro-plates.
 - **Racks & Benches:** Flat Bench, Adjustable Incline/Decline Bench, Power Rack / Squat Stand, Smith Machine, Dip Station, Pull-Up Bar, Preacher Bench, Roman Chair / Back Extension.
 - **Cables & Functional:** Dual Cable Crossover / Functional Trainer, Lat Pulldown, Seated Cable Row, Cable Attachments (rope, straight bar, V-bar, single handle, ankle strap).
 - **Plate-Loaded & Selectorized Machines:** Leg Press, Hack Squat, Leg Extension, Seated/Lying Leg Curl, Calf Raise, Hip Thrust / Abductor-Adductor, Chest Press, Pec Deck / Fly, Chest-Supported Row, Shoulder Press, Lateral Raise Machine, Assisted Pull-Up/Dip.
-- **Conditioning, Plyo & Hyrox Stations:** Sled + Turf (empty weight + max plates), SkiErg, RowErg, Air/Assault Bike, Treadmill / Outdoor Track, Wall Ball (exact ball weights e.g. `14 / 20 lb`), Sandbag (exact bag weights e.g. `22 / 44 / 66 lb`), Plyo Box (heights e.g. `20 / 24 / 30 in`), Battle Rope, Jump Rope.
+- **Cardio, Plyo & Conditioning Stations:** Sled + Turf (empty weight + max plates), SkiErg, RowErg, Air/Assault Bike, Treadmill / Outdoor Track, Wall Ball (exact ball weights e.g. `14 / 20 lb`), Sandbag (exact bag weights e.g. `22 / 44 / 66 lb`), Plyo Box (heights e.g. `20 / 24 / 30 in`), Battle Rope, Jump Rope.
 - **Bands & Accessories:** Resistance Bands (weighted & stackable), Suspension Trainer (TRX), Lifting Straps/Belt, Landmine Attachment.
 
 ### 5.2 Gemini Decisions API (`gemini-decision-2`) Single-Pass Classification
@@ -372,6 +372,8 @@ CREATE TABLE workout_sessions (
   recommended_split TEXT NOT NULL,     -- e.g. "lower"
   chosen_split TEXT NOT NULL,          -- e.g. "full_body" (tracks overrides!)
   include_warmup INTEGER NOT NULL DEFAULT 1,
+  include_plyo INTEGER NOT NULL DEFAULT 0,
+  include_cardio INTEGER NOT NULL DEFAULT 0,
   include_stretch INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL                 -- planned | active | completed | abandoned
 );
@@ -381,7 +383,7 @@ CREATE TABLE exercise_blocks (
   session_id TEXT NOT NULL REFERENCES workout_sessions(id) ON DELETE CASCADE,
   block_order INTEGER NOT NULL,
   execution_mode TEXT NOT NULL,        -- OpenSet-aligned: sequential | superset | cluster | circuit | interval | emom | amrap | for_time | warmup | stretch
-  group_label TEXT,                    -- e.g. "A", "B" for supersets / circuits / Hyrox stations
+  group_label TEXT,                    -- e.g. "A", "B" for supersets / circuits / conditioning stations
   group_slot INTEGER,                  -- 1 (A1), 2 (A2), ...
   transition_sec INTEGER,              -- NULL = straight in; e.g. 15s station change
   planned_exercise_id TEXT NOT NULL,   -- Current/planned exercise for remaining sets in this block
@@ -407,7 +409,7 @@ CREATE TABLE workout_sets (
   actual_weight_lb REAL,
   actual_reps INTEGER,
   actual_rir REAL,
-  -- Conditioning / Plyo / Hyrox targets & actuals (OpenSet dimensions)
+  -- Conditioning / Plyo / Cardio targets & actuals (OpenSet dimensions)
   target_distance_m REAL,
   target_duration_sec REAL,
   target_pace_sec_per_km REAL,

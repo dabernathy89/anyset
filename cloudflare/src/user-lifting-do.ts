@@ -67,6 +67,8 @@ export class UserLiftingDO extends DurableObject<Env> {
         recommended_split TEXT NOT NULL,
         chosen_split TEXT NOT NULL,
         include_warmup INTEGER NOT NULL DEFAULT 1,
+        include_plyo INTEGER NOT NULL DEFAULT 0,
+        include_cardio INTEGER NOT NULL DEFAULT 0,
         include_stretch INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL
       );
@@ -306,8 +308,8 @@ export class UserLiftingDO extends DurableObject<Env> {
       }
       sql.exec(
         `INSERT OR REPLACE INTO workout_sessions
-         (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         String(p.id),
         String(p.location_id),
         Number(p.started_at ?? op.created_at),
@@ -316,6 +318,8 @@ export class UserLiftingDO extends DurableObject<Env> {
         String(p.recommended_split ?? "full_body"),
         String(p.chosen_split ?? p.recommended_split ?? "full_body"),
         Number(p.include_warmup === false ? 0 : 1),
+        Number(p.include_plyo ? 1 : 0),
+        Number(p.include_cardio ? 1 : 0),
         Number(p.include_stretch ? 1 : 0),
         String(p.status ?? "active"),
       );

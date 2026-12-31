@@ -78,7 +78,7 @@ export type ConfidenceTier = "auto_added" | "verify" | "not_seen";
 export interface EquipmentDetection {
   equipment_id: string;
   label: string;
-  category: "free_weights" | "racks_benches" | "cables_machines" | "hyrox_conditioning" | "bands_accessories";
+  category: "free_weights" | "racks_benches" | "cables_machines" | "cardio_conditioning" | "bands_accessories";
   probability: number;
   confidence: number;
   tier: ConfidenceTier;

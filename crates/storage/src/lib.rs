@@ -108,6 +108,8 @@ impl LocalStore {
                 recommended_split TEXT NOT NULL,
                 chosen_split TEXT NOT NULL,
                 include_warmup INTEGER NOT NULL DEFAULT 1,
+                include_plyo INTEGER NOT NULL DEFAULT 0,
+                include_cardio INTEGER NOT NULL DEFAULT 0,
                 include_stretch INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL
             );
@@ -345,8 +347,8 @@ impl LocalStore {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO workout_sessions
-             (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 session.id,
                 session.location_id,
@@ -356,6 +358,8 @@ impl LocalStore {
                 rec_split,
                 chosen_split,
                 if session.include_warmup { 1 } else { 0 },
+                if session.include_plyo { 1 } else { 0 },
+                if session.include_cardio { 1 } else { 0 },
                 if session.include_stretch { 1 } else { 0 },
                 session.status,
             ],
@@ -623,7 +627,7 @@ impl LocalStore {
 
     pub fn list_workout_sessions(&self) -> Result<Vec<WorkoutSession>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status
+            "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status
              FROM workout_sessions
              ORDER BY started_at DESC",
         )?;
@@ -641,8 +645,10 @@ impl LocalStore {
                 chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
                     .unwrap_or(SplitKind::FullBody),
                 include_warmup: row.get::<_, i64>(7)? != 0,
-                include_stretch: row.get::<_, i64>(8)? != 0,
-                status: row.get(9)?,
+                include_plyo: row.get::<_, i64>(8)? != 0,
+                include_cardio: row.get::<_, i64>(9)? != 0,
+                include_stretch: row.get::<_, i64>(10)? != 0,
+                status: row.get(11)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -984,8 +990,8 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                 .unwrap_or(rec);
             tx.execute(
                 "INSERT OR REPLACE INTO workout_sessions
-                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_stretch, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     req_str("location_id")?,
@@ -995,6 +1001,8 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                     rec,
                     chosen,
                     if p.get("include_warmup").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 },
+                    if p.get("include_plyo").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                    if p.get("include_cardio").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
                     if p.get("include_stretch").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
                     p.get("status").and_then(|v| v.as_str()).unwrap_or("active"),
                 ],
@@ -1238,6 +1246,8 @@ mod tests {
                     recommended_split: SplitKind::Lower,
                     chosen_split: SplitKind::FullBody,
                     include_warmup: true,
+                    include_plyo: true,
+                    include_cardio: true,
                     include_stretch: true,
                     status: "active".into(),
                 },
@@ -1330,6 +1340,8 @@ mod tests {
         let sessions = device_b.list_workout_sessions().unwrap();
         assert_eq!(sessions[0].recommended_split, SplitKind::Lower);
         assert_eq!(sessions[0].chosen_split, SplitKind::FullBody);
+        assert!(sessions[0].include_plyo);
+        assert!(sessions[0].include_cardio);
 
         let blocks = device_b.list_exercise_blocks("sess-1").unwrap();
         assert_eq!(blocks.len(), 1);
@@ -1363,6 +1375,8 @@ mod tests {
             recommended_split: SplitKind::Upper,
             chosen_split: SplitKind::Upper,
             include_warmup: true,
+            include_plyo: false,
+            include_cardio: false,
             include_stretch: false,
             status: "completed".into(),
         };

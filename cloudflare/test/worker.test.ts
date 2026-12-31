@@ -54,6 +54,27 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
         },
       },
       {
+        op_id: "op-session-1",
+        client_id: "pixel-9",
+        entity_type: "workout_session",
+        action: "upsert",
+        created_at: now + 1,
+        payload: {
+          id: "sess-1",
+          location_id: "loc-home",
+          started_at: now,
+          ended_at: null,
+          target_duration_min: 45,
+          recommended_split: "lower",
+          chosen_split: "conditioning",
+          include_warmup: true,
+          include_plyo: true,
+          include_cardio: true,
+          include_stretch: false,
+          status: "active",
+        },
+      },
+      {
         op_id: "op-set-1-press",
         client_id: "pixel-9",
         entity_type: "workout_set",
@@ -101,22 +122,22 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
     );
     expect(res1.status).toBe(200);
     const body1 = (await res1.json()) as SyncResponse;
-    expect(body1.accepted_count).toBe(4);
+    expect(body1.accepted_count).toBe(5);
     expect(body1.deduped_count).toBe(0);
-    expect(body1.latest_seq).toBe(4);
-    expect(body1.new_ops).toHaveLength(4);
+    expect(body1.latest_seq).toBe(5);
+    expect(body1.new_ops).toHaveLength(5);
 
     // 2. Retry same batch (simulates flaky gym Wi-Fi) -> 100% deduplicated
     const resRetry = await exports.default.fetch(
       new Request("https://anyset.local/sync", {
         method: "POST",
         headers: userHeader,
-        body: JSON.stringify({ client_id: "pixel-9", last_seq: 4, ops }),
+        body: JSON.stringify({ client_id: "pixel-9", last_seq: 5, ops }),
       }),
     );
     const bodyRetry = (await resRetry.json()) as SyncResponse;
     expect(bodyRetry.accepted_count).toBe(0);
-    expect(bodyRetry.deduped_count).toBe(4);
+    expect(bodyRetry.deduped_count).toBe(5);
     expect(bodyRetry.new_ops).toHaveLength(0);
 
     // 3. Snapshot check verifies materialized DO SQLite tables
@@ -124,9 +145,13 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
       new Request("https://anyset.local/snapshot", { headers: userHeader }),
     );
     const snap = (await snapRes.json()) as SnapshotResponse;
-    expect(snap.latest_seq).toBe(4);
+    expect(snap.latest_seq).toBe(5);
     expect(snap.locations).toHaveLength(1);
     expect(snap.location_equipment).toHaveLength(1);
+    expect(snap.workout_sessions).toHaveLength(1);
+    expect(snap.workout_sessions[0]?.chosen_split).toBe("conditioning");
+    expect(snap.workout_sessions[0]?.include_plyo).toBe(1);
+    expect(snap.workout_sessions[0]?.include_cardio).toBe(1);
     expect(snap.workout_sets).toHaveLength(2);
     expect(snap.workout_sets[0]?.exercise_id).toBe("db-bench-press");
     expect(snap.workout_sets[1]?.exercise_id).toBe("dumbbell-floor-press");
@@ -159,7 +184,7 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
 });
 
 describe("Gemini Decision 2 gym equipment scanner", () => {
-  it("builds batched noul + choice questions including Hyrox equipment", () => {
+  it("builds batched noul + choice questions including cardio and conditioning equipment", () => {
     const q = buildEquipmentDecisionQuestions();
     expect(Object.keys(q).length).toBe(CANONICAL_EQUIPMENT.length + 2);
     expect(q.has_dumbbell_pair?.type).toBe("noul");
@@ -168,6 +193,10 @@ describe("Gemini Decision 2 gym equipment scanner", () => {
     expect(q.has_resistance_bands?.type).toBe("noul");
     expect(q.dumbbell_max_tier?.type).toBe("choice");
     expect(q.gym_environment_class?.type).toBe("choice");
+    if (q.gym_environment_class?.type === "choice") {
+      expect(q.gym_environment_class.criteria.functional_conditioning).toBeDefined();
+    }
+    expect(CANONICAL_EQUIPMENT.find((e) => e.id === "sled_turf")?.category).toBe("cardio_conditioning");
   });
 
   it("routes calibrated probabilities into auto_added / verify / not_seen tiers and prefills dumbbell cap", async () => {

@@ -111,14 +111,14 @@
 
 ---
 
-## Phase 5 — Hybrid Conditioning / Hyrox Mode, OpenSet & Post-v1 (Week 10+)
+## Phase 5 — Cardio, Plyometrics & Hybrid Conditioning, OpenSet & Post-v1 (Week 10+)
 
 - **2-week real gym dogfooding:** Test Home Gym (55 lb DB cap + weighted bands) + Commercial Gym alternation; tune rest defaults, RIR prefill ergonomics, mid-block swaps, and superset transitions.
-- **Hyrox, Cardio & Plyometrics Module (zero schema migration thanks to Phase 1 OpenSet-aligned types):**
+- **Cardio, Plyometrics & Conditioning Module (zero schema migration thanks to Phase 1 OpenSet-aligned types):**
   - Unlock `INTERVAL`, `EMOM`, `AMRAP`, `FOR_TIME`, and `CIRCUIT` block execution in the Field Instrument HUD (live `96sp` hardware stopwatch/interval clock, lap/station split logging, distance/pace/watts entry).
-  - Enable Hyrox station presets & compromised-running workouts (`1 km Run` + Sled Push/Pull, SkiErg, RowErg, Burpee Broad Jumps, Farmer's Carry, Sandbag Lunges, Wall Balls) with coupled local + systemic fatigue tracking so heavy Hyrox days automatically shape next-day strength recommendations.
+  - Support optional per-session Plyo primers and Cardio/Conditioning finishers alongside standalone Conditioning sessions (naturally supporting hybrid race prep such as Hyrox — e.g., `1 km Run` + Sled Push/Pull, SkiErg, RowErg, Burpee Broad Jumps, Farmer's Carry, Sandbag Lunges, Wall Balls) with coupled local + systemic fatigue tracking so heavy conditioning days automatically shape next-day strength recommendations.
   - Add plyometrics progression tracks (box jump height, ground-contact volume guardrails tied to systemic/CNS readiness).
-- **OpenSet v1 Import / Export (`crates/openset`):** Export any session or training plan to valid `openset.dev` v1 JSON and import Hyrox/strength plans from coaches or external tools.
+- **OpenSet v1 Import / Export (`crates/openset`):** Export any session or training plan to valid `openset.dev` v1 JSON and import strength/conditioning plans from coaches or external tools.
 - **Hands-free paced myo-reps mode:** Optional automatic burst pacing that logs reps after the set ends (avoiding tapping between 15s bursts).
 - **MyoAdapt / CSV importer:** Bring existing exercise PRs and history in so day-1 e1RM estimates are immediately accurate.
 - **iOS Target Activation:** Reuse 100% of `crates/*` and build the thin Swift/Metal host shims (`UNUserNotificationCenter`, `AVFoundation`, `CHHapticEngine`) on top of Rune's iOS backend.

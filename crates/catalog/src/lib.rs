@@ -548,7 +548,7 @@ mod tests {
         assert!(press.cap_escalation_chain.contains(&"single-arm-dumbbell-bench-press".to_string()));
         assert!(press.image_start.is_some() && press.image_peak.is_some());
 
-        // Verify Hyrox / conditioning & stretching coverage
+        // Verify cardio / conditioning & stretching coverage
         assert!(cat.all().any(|e| e.primary_equipment == "sled_turf"));
         assert!(cat.all().any(|e| e.primary_equipment == "ski_erg"));
         assert!(cat.all().any(|e| e.primary_equipment == "rower"));

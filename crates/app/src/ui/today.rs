@@ -1,13 +1,17 @@
 //! Today Launchpad — "Recommend, Never Force" (DESIGN.md §6.D).
 
 use anyset_domain::{ExecutionMode, MuscleGroup, SplitKind};
+use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
-use crate::app::{Overlay, State, format_lb, short_unit_label, split_label};
+use crate::app::{
+    Overlay, State, execution_mode_badge, format_lb, is_conditioning_mode, short_unit_label,
+    split_label,
+};
 use crate::theme::{
-    BG_CANVAS, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO, ICON_SWAP, KEYCAP_LIP,
-    SAFETY_ORANGE, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap,
-    keycap, mono, primary_cta, recovery_gauge, sans,
+    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
+    ICON_SWAP, KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, SUPERSET_VIOLET, TEXT_PRIMARY,
+    TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono, primary_cta, recovery_gauge, sans,
 };
 
 const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
@@ -16,7 +20,7 @@ const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
     (SplitKind::FullBody, "split_full", "Full Body"),
     (SplitKind::Push, "split_push", "Push"),
     (SplitKind::Pull, "split_pull", "Pull"),
-    (SplitKind::HyroxConditioning, "split_hyrox", "Hyrox"),
+    (SplitKind::Conditioning, "split_conditioning", "Conditioning"),
 ];
 
 const DURATIONS: [u16; 5] = [20, 30, 45, 60, 75];
@@ -146,6 +150,18 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     for (b_idx, block) in s.plan.blocks.iter().enumerate() {
         let is_ss = block.execution_mode == ExecutionMode::Superset;
+        let is_plyo = block.role == BlockRole::PlyoPrimer;
+        let is_cardio = block.role == BlockRole::CardioFinisher;
+        let left_width = if is_ss || is_plyo || is_cardio { 3.0 } else { 1.0 };
+        let border_col = if is_ss {
+            SUPERSET_VIOLET
+        } else if is_plyo {
+            SOLAR_YELLOW
+        } else if is_cardio {
+            SIGNAL_TEAL
+        } else {
+            KEYCAP_LIP
+        };
         let mut card = col()
             .key(format!("plan_block_{b_idx}"))
             .w_full()
@@ -154,10 +170,19 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .gap(6.0)
             .radius(8.0)
             .fill(Color::srgb(BG_SLAB))
-            .border_sides(
-                [1.0, 1.0, 1.0, if is_ss { 3.0 } else { 1.0 }],
-                Color::srgb(if is_ss { SUPERSET_VIOLET } else { KEYCAP_LIP }),
+            .border_sides([1.0, 1.0, 1.0, left_width], Color::srgb(border_col));
+
+        if is_plyo || is_cardio {
+            card = card.child(
+                text(if is_plyo {
+                    "PLYO PRIMER · BEFORE LIFTS"
+                } else {
+                    "CARDIO FINISHER · AFTER LIFTS"
+                })
+                .font(mono(10.0, 700.0))
+                .color(Color::srgb(if is_plyo { SOLAR_YELLOW } else { SIGNAL_TEAL })),
             );
+        }
 
         for (s_idx, ex) in block.exercises.iter().enumerate() {
             let spec = s.catalog.get(&ex.exercise_id);
@@ -168,7 +193,19 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             } else {
                 String::new()
             };
-            let target = if ex.display_setting_lb > 0.0 {
+            let target = if is_conditioning_mode(block.execution_mode) {
+                let badge = execution_mode_badge(block.execution_mode);
+                if ex.display_setting_lb > 0.0 {
+                    format!(
+                        "{} rounds · {} @ {} {unit}",
+                        block.sets,
+                        badge,
+                        format_lb(ex.display_setting_lb)
+                    )
+                } else {
+                    format!("{} rounds · {badge}", block.sets)
+                }
+            } else if ex.display_setting_lb > 0.0 {
                 format!(
                     "{}×{}-{} @ {} {unit}",
                     block.sets,
@@ -179,15 +216,20 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             } else {
                 format!("{}×{}-{} reps", block.sets, ex.reps_min, ex.reps_max)
             };
-            let cap_note = ex.cap_adaptation.as_ref().map(|c| {
-                format!(
-                    "Capped at {} — {}-{} reps",
-                    format_lb(c.capped_setting_lb),
-                    c.adapted_reps.0,
-                    c.adapted_reps.1
-                )
-            });
+            let cap_note = if is_conditioning_mode(block.execution_mode) {
+                None
+            } else {
+                ex.cap_adaptation.as_ref().map(|c| {
+                    format!(
+                        "Capped at {} — {}-{} reps",
+                        format_lb(c.capped_setting_lb),
+                        c.adapted_reps.0,
+                        c.adapted_reps.1
+                    )
+                })
+            };
 
+            let has_cap_note = cap_note.is_some();
             let row_el = row()
                 .key(format!("plan_ex_{b_idx}_{s_idx}"))
                 .w_full()
@@ -215,7 +257,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(cap_note.unwrap_or(target))
                                 .font(mono(12.0, 500.0))
-                                .color(Color::srgb(if ex.cap_adaptation.is_some() {
+                                .color(Color::srgb(if has_cap_note {
                                     SAFETY_ORANGE
                                 } else {
                                     TEXT_SECONDARY
@@ -261,30 +303,99 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         plan_rows = plan_rows.child(card);
     }
 
-    // Warm-up & Stretch toggles (budgeted inside total duration)
-    let toggles = row()
-        .w_full()
-        .gap(8.0)
-        .child(
-            keycap(
-                "toggle_warmup",
-                if s.include_warmup { "Warm-up ON" } else { "Warm-up OFF" },
-                s.include_warmup,
-                44.0,
-            )
+    // Optional session blocks budgeted inside target duration (Warm-up, Plyo, Cardio, Stretch)
+    let toggle_cap = |key: &'static str, title: &'static str, sub: String, active: bool| -> El {
+        let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+        let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+        let bottom_lip = if active { 1.0 } else { 3.0 };
+        let title_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+        let sub_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+
+        col()
+            .key(key)
+            .role("button")
+            .label(format!("{title} {sub}"))
+            .focusable(true)
             .grow(1.0)
-            .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_warmup(now_ms, tx)),
-        )
-        .child(
-            keycap(
-                "toggle_stretch",
-                if s.include_stretch { "Stretch ON" } else { "Stretch OFF" },
-                s.include_stretch,
-                44.0,
+            .min_w(0.0)
+            .h(46.0)
+            .px(4.0)
+            .radius(6.0)
+            .fill(Color::srgb(fill))
+            .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+            .center()
+            .gap(1.0)
+            .child(
+                text(title)
+                    .font(sans(12.0, 700.0))
+                    .color(Color::srgb(title_col)),
             )
-            .grow(1.0)
-            .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_stretch(now_ms, tx)),
+            .child(
+                text(sub)
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(sub_col)),
+            )
+    };
+
+    let warmup_sub = if s.include_warmup {
+        format!("{}m", s.plan.warmup_min.max(6))
+    } else {
+        "OFF".to_string()
+    };
+    let plyo_sub = if s.include_plyo {
+        if s.plan.plyo_min > 0 {
+            format!("{}m", s.plan.plyo_min)
+        } else {
+            "ON".to_string()
+        }
+    } else {
+        "OFF".to_string()
+    };
+    let cardio_sub = if s.include_cardio {
+        if s.plan.cardio_min > 0 {
+            format!("{}m", s.plan.cardio_min)
+        } else {
+            "ON".to_string()
+        }
+    } else {
+        "OFF".to_string()
+    };
+    let stretch_sub = if s.include_stretch {
+        format!("{}m", s.plan.stretch_min.max(5))
+    } else {
+        "OFF".to_string()
+    };
+
+    let mut toggles = col().w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .child(
+                toggle_cap("toggle_warmup", "Warm-up", warmup_sub, s.include_warmup)
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_warmup(now_ms, tx)),
+            )
+            .child(
+                toggle_cap("toggle_plyo", "Plyo", plyo_sub, s.include_plyo)
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_plyo(now_ms, tx)),
+            )
+            .child(
+                toggle_cap("toggle_cardio", "Cardio", cardio_sub, s.include_cardio)
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_cardio(now_ms, tx)),
+            )
+            .child(
+                toggle_cap("toggle_stretch", "Stretch", stretch_sub, s.include_stretch)
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_stretch(now_ms, tx)),
+            ),
+    );
+
+    if let Some(note) = &s.plan.plyo_note {
+        toggles = toggles.child(
+            text(note.clone())
+                .font(mono(11.0, 500.0))
+                .color(Color::srgb(SOLAR_YELLOW))
+                .wrap(),
         );
+    }
 
     // 3x2 Split Override keycap grid
     let mut split_row_1 = row().w_full().gap(6.0);
