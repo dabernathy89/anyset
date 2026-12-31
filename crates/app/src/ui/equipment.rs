@@ -2,14 +2,14 @@
 //! add/remove equipment, typed load caps, and independent weighted-band settings.
 
 use anyset_domain::EquipmentConstraint;
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::app::{Overlay, State, equipment_label, format_lb};
 use crate::assets::equipment_fallback_code;
 use crate::theme::{
-    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP,
-    SAFETY_ORANGE, STATE_FATIGUED, STATE_READY, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap,
-    keycap, mono, primary_cta, sans, thumbnail_faceplate,
+    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
+    KEYCAP_LIP, SAFETY_ORANGE, STATE_FATIGUED, STATE_READY, TEXT_PRIMARY, TEXT_SECONDARY,
+    header_keycap, keycap, mono, primary_cta, sans, thumbnail_faceplate,
 };
 
 fn preset_key_slug(v: f32) -> String {
@@ -32,7 +32,7 @@ fn step_chip(
         .role("button")
         .label(label_s.clone())
         .focusable(true)
-        .h(38.0)
+        .h(42.0)
         .min_w(0.0)
         .px(6.0)
         .radius(6.0)
@@ -43,6 +43,99 @@ fn step_chip(
             text(label_s)
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(text_col)),
+        )
+}
+
+fn custom_step_chip(
+    key: impl Into<String>,
+    custom_value_lb: Option<f32>,
+) -> El {
+    let key_s = key.into();
+    let active = custom_value_lb.is_some();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    let a11y_label = match custom_value_lb {
+        Some(v) => format!("Edit custom increment ({} lb)", format_lb(v)),
+        None => "Custom increment".to_string(),
+    };
+
+    let inner = match custom_value_lb {
+        Some(v) => col()
+            .center()
+            .gap(1.0)
+            .child(
+                text("CUSTOM")
+                    .font(mono(8.5, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        text(format_lb(v))
+                            .font(mono(12.0, 700.0))
+                            .color(Color::srgb(fg)),
+                    )
+                    .child(icon(&ICON_EDIT, 11.0).color(Color::srgb(fg))),
+            ),
+        None => row()
+            .items_center()
+            .gap(5.0)
+            .child(
+                text("Custom")
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(fg)),
+            )
+            .child(icon(&ICON_EDIT, 11.0).color(Color::srgb(TEXT_SECONDARY))),
+    };
+
+    el().key(key_s)
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .h(42.0)
+        .min_w(0.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(inner)
+}
+
+fn editable_pin_keycap(key: impl Into<String>, label: impl Into<String>, active: bool) -> El {
+    let key_s = key.into();
+    let label_s = label.into();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key_s)
+        .role("button")
+        .label(format!("Edit {label_s}"))
+        .focusable(true)
+        .h(40.0)
+        .min_w(0.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(label_s)
+                        .font(sans(13.0, 700.0))
+                        .color(Color::srgb(fg)),
+                )
+                .child(icon(&ICON_EDIT, 12.0).color(Color::srgb(fg))),
         )
 }
 
@@ -73,16 +166,11 @@ fn increment_control_block(
         );
     }
 
-    let custom_active = !is_discrete_list && !matches_preset;
-    let custom_label = if custom_active {
-        format!("{} lb", format_lb(current_step))
-    } else {
-        "Custom".to_string()
-    };
+    let custom_val = (!is_discrete_list && !matches_preset).then_some(current_step);
     let id_custom = eq_id.to_string();
     chips = chips.child(
-        step_chip(format!("inc_custom_{eq_id}"), custom_label, custom_active)
-            .grow(1.6)
+        custom_step_chip(format!("inc_custom_{eq_id}"), custom_val)
+            .grow(1.9)
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.open_increment_editor(&id_custom, tx);
             }),
@@ -530,11 +618,10 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
                                 }),
                             )
                             .child(
-                                keycap(
+                                editable_pin_keycap(
                                     format!("stack_pin_{}", eq.equipment_id),
                                     pin_btn_label,
                                     add_on_pin_lb.is_some_and(|p| p > 0.0),
-                                    40.0,
                                 )
                                 .grow(1.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
