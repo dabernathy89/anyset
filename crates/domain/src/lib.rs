@@ -280,21 +280,68 @@ impl EquipmentConstraint {
                 bar_weight_lb,
                 max_total_lb,
                 smallest_plate_pair_lb,
-                ..
+                plate_pairs,
             } => {
                 let bar = bar_weight_lb.max(0.0);
-                let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
-                    *smallest_plate_pair_lb
+                let valid_pairs: Vec<(i32, u8)> = plate_pairs
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|(plate_lb, count)| plate_lb.is_finite() && *plate_lb > 0.0 && *count > 0)
+                    .map(|(plate_lb, count)| (((*plate_lb * 2.0 * 100.0).round() as i32), (*count).min(20)))
+                    .filter(|(pair_units, _)| *pair_units > 0)
+                    .collect();
+
+                if !valid_pairs.is_empty() {
+                    let bar_units = (bar * 100.0).round() as i32;
+                    let cap_units = max_total_lb
+                        .filter(|c| c.is_finite())
+                        .map(|c| ((c.max(bar) + 1e-4) * 100.0).round() as i32)
+                        .unwrap_or(i32::MAX);
+
+                    // Bounded DP in hundredths of a lb so symmetric plate pairs yield exact loads
+                    // without floating-point drift or combinatorial blowup.
+                    let mut totals = std::collections::BTreeSet::new();
+                    totals.insert(bar_units);
+                    for (pair_units, count) in valid_pairs {
+                        let mut next = totals.clone();
+                        for _ in 0..count {
+                            let prev_round: Vec<i32> = next.iter().copied().collect();
+                            let mut added = false;
+                            for t in prev_round {
+                                if let Some(sum) = t.checked_add(pair_units) {
+                                    if sum <= cap_units && next.len() < 4096 {
+                                        added |= next.insert(sum);
+                                    }
+                                }
+                            }
+                            if !added || next.len() >= 4096 {
+                                break;
+                            }
+                        }
+                        totals = next;
+                        if totals.len() >= 4096 {
+                            break;
+                        }
+                    }
+                    for t in totals {
+                        out.push(round2(t as f32 / 100.0));
+                    }
                 } else {
-                    5.0
-                };
-                let cap = max_total_lb.unwrap_or(bar + 600.0).max(bar);
-                let mut x = bar;
-                let mut guard = 0usize;
-                while x <= cap + 1e-4 && guard < 5000 {
-                    out.push(round2(x));
-                    x += step;
-                    guard += 1;
+                    let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0
+                    {
+                        *smallest_plate_pair_lb
+                    } else {
+                        5.0
+                    };
+                    let cap = max_total_lb.unwrap_or(bar + 600.0).max(bar);
+                    let mut x = bar;
+                    let mut guard = 0usize;
+                    while x <= cap + 1e-4 && guard < 5000 {
+                        out.push(round2(x));
+                        x += step;
+                        guard += 1;
+                    }
                 }
             }
             Self::SelectorizedStack {
@@ -800,5 +847,40 @@ mod tests {
             parsed.available_settings_lb(),
             vec![0.0, 5.0, 10.0, 15.0, 20.0]
         );
+    }
+
+    #[test]
+    fn plate_pairs_inventory_computes_exact_achievable_barbell_loads() {
+        let limited = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(405.0),
+            smallest_plate_pair_lb: 5.0,
+            plate_pairs: Some(vec![(45.0, 1), (10.0, 1)]),
+        };
+        assert_eq!(
+            limited.available_settings_lb(),
+            vec![45.0, 65.0, 135.0, 155.0]
+        );
+        assert_eq!(limited.max_setting_lb(), Some(155.0));
+        assert_eq!(limited.snap_setting_lb(120.0), Some(65.0));
+        assert_eq!(limited.next_setting_lb(65.0), Some(135.0));
+
+        // Capping below achievable pair sum filters out loads above max_total_lb
+        let capped = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(140.0),
+            smallest_plate_pair_lb: 5.0,
+            plate_pairs: Some(vec![(45.0, 1), (10.0, 1)]),
+        };
+        assert_eq!(capped.available_settings_lb(), vec![45.0, 65.0, 135.0]);
+
+        // Empty plate_pairs falls back cleanly to uniform stepping
+        let unlimited = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(55.0),
+            smallest_plate_pair_lb: 5.0,
+            plate_pairs: Some(vec![]),
+        };
+        assert_eq!(unlimited.available_settings_lb(), vec![45.0, 50.0, 55.0]);
     }
 }

@@ -4,7 +4,7 @@
 
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{EquipmentConstraint, ExecutionMode};
-use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
     InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
@@ -14,10 +14,10 @@ use crate::app::{
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
-    SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
-    bone_faceplate, header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate,
-    thumbnail_faceplate,
+    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
+    KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, header_keycap, keycap, mono,
+    primary_cta, sans, start_peak_faceplate, thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -43,6 +43,13 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::LocationPicker => Some(location_picker_sheet(s, now_ms, insets)),
         Overlay::NewLocation => Some(new_location_sheet(s, now_ms, insets)),
         Overlay::AddEquipment => Some(add_equipment_sheet(s, now_ms, scale, insets)),
+        Overlay::EquipmentEditor { equipment_id } => Some(equipment_editor_sheet(
+            s,
+            equipment_id,
+            now_ms,
+            scale,
+            insets,
+        )),
         Overlay::EditWeightIncrement { equipment_id } => Some(edit_weight_increment_sheet(
             s,
             equipment_id,
@@ -1778,12 +1785,1809 @@ fn edit_weight_increment_sheet(
         ),
     );
 
-    bottom_sheet(
+    bottom_sheet_returning(
         "edit_weight_increment_sheet",
         format!("{title} · Increment"),
         insets,
         body,
     )
+}
+
+/// Compact bottom sheet whose backdrop and Close button call `dismiss_current_overlay`
+/// so nested sheets (like `EditWeightIncrement`) return cleanly to their parent overlay.
+fn bottom_sheet_returning(
+    key: &'static str,
+    title: impl Into<String>,
+    insets: SafeInsets,
+    content: El,
+) -> El {
+    let close_btn = header_keycap("overlay_close_btn", "Close").on_press(
+        |st: &mut State, tx: &mut Tx| {
+            st.dismiss_current_overlay(tx);
+        },
+    );
+
+    col()
+        .key(key)
+        .role("dialog")
+        .modal_tx(false, |st: &mut State, tx: &mut Tx| {
+            st.dismiss_current_overlay(tx);
+        })
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .pt(48.0 + insets.top)
+        .fill(Color::srgba_u8(9, 11, 10, 200))
+        .child(
+            el().key("sheet_backdrop")
+                .w_full()
+                .grow(1.0)
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.dismiss_current_overlay(tx);
+                }),
+        )
+        .child(
+            col()
+                .key(format!("{key}_panel"))
+                .w_full()
+                .min_h(0.0)
+                .pt(14.0)
+                .pr(14.0 + insets.right)
+                .pb(16.0 + insets.bottom)
+                .pl(14.0 + insets.left)
+                .gap(12.0)
+                .fill(Color::srgb(BG_SLAB))
+                .border_sides([2.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .pb(8.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text(title.into())
+                                .font(sans(18.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(close_btn),
+                )
+                .child(content),
+        )
+}
+
+const BAND_COLORS: &[(&str, &str, Option<u32>)] = &[
+    ("none", "No color", None),
+    ("yellow", "Yellow", Some(0xFACC15)),
+    ("red", "Red", Some(0xEF4444)),
+    ("black", "Black", Some(0x111413)),
+    ("purple", "Purple", Some(0xA855F7)),
+    ("green", "Green", Some(0x22C55E)),
+    ("blue", "Blue", Some(0x3B82F6)),
+    ("gray", "Gray", Some(0x9CA3AF)),
+];
+
+const STANDARD_PLATE_SIZES: &[f32] = &[45.0, 35.0, 25.0, 10.0, 5.0, 2.5, 1.25];
+
+fn band_color_hex(tag: &str) -> Option<u32> {
+    BAND_COLORS
+        .iter()
+        .find(|(_, label, _)| label.eq_ignore_ascii_case(tag))
+        .and_then(|(_, _, hex)| *hex)
+}
+
+fn eq_key_slug(v: f32) -> String {
+    format_lb(v).replace('.', "_")
+}
+
+fn editor_section_label(label: impl Into<String>) -> El {
+    text(label.into())
+        .font(mono(11.0, 700.0))
+        .color(Color::srgb(TEXT_SECONDARY))
+}
+
+fn editor_chip(key: impl Into<String>, label: impl Into<String>, active: bool, h: f32) -> El {
+    let key_s = key.into();
+    let label_s = label.into();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let lip = if active { 1.0 } else { 3.0 };
+    let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key_s)
+        .role("button")
+        .label(label_s.clone())
+        .focusable(true)
+        .h(h)
+        .min_w(0.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label_s)
+                .font(mono(12.5, 700.0))
+                .color(Color::srgb(fg)),
+        )
+}
+
+fn editor_toggle_row(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    helper: impl Into<String>,
+    active: bool,
+) -> El {
+    let key_s = key.into();
+    let label_s = label.into();
+    let helper_s = helper.into();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let lip = if active { 1.0 } else { 3.0 };
+    let state_txt = if active { "ON" } else { "OFF" };
+    let state_col = if active { SAFETY_ORANGE } else { TEXT_SECONDARY };
+
+    row()
+        .key(key_s)
+        .role("button")
+        .label(format!("{label_s}: {state_txt}"))
+        .focusable(true)
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, lip, 1.0], Color::srgb(border))
+        .justify_between()
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(label_s)
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text(helper_s)
+                        .font(sans(11.5, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        )
+        .child(
+            text(state_txt)
+                .font(mono(12.5, 700.0))
+                .color(Color::srgb(state_col)),
+        )
+}
+
+fn editor_custom_step_chip(key: impl Into<String>, custom_value_lb: Option<f32>) -> El {
+    let key_s = key.into();
+    let active = custom_value_lb.is_some();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let lip = if active { 1.0 } else { 3.0 };
+    let fg = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    let a11y_label = match custom_value_lb {
+        Some(v) => format!("Edit custom increment ({} lb)", format_lb(v)),
+        None => "Custom increment".to_string(),
+    };
+
+    let inner = match custom_value_lb {
+        Some(v) => col()
+            .center()
+            .gap(1.0)
+            .child(
+                text("CUSTOM")
+                    .font(mono(8.5, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        text(format_lb(v))
+                            .font(mono(12.0, 700.0))
+                            .color(Color::srgb(fg)),
+                    )
+                    .child(icon(&ICON_EDIT, 11.0).color(Color::srgb(fg))),
+            ),
+        None => row()
+            .items_center()
+            .gap(4.0)
+            .child(
+                text("Custom")
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(fg)),
+            )
+            .child(icon(&ICON_EDIT, 11.0).color(Color::srgb(TEXT_SECONDARY))),
+    };
+
+    el().key(key_s)
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .h(48.0)
+        .min_w(0.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, lip, 1.0], Color::srgb(border))
+        .center()
+        .child(inner)
+}
+
+fn editor_increment_block(
+    eq_id: &str,
+    section_label: &str,
+    presets: &[f32],
+    current_step: f32,
+    now_ms: i64,
+) -> El {
+    let matches_preset = presets.iter().any(|&p| (p - current_step).abs() < 0.01);
+    let mut chips = row().w_full().gap(6.0).items_center();
+    for &p in presets {
+        let active = (p - current_step).abs() < 0.01;
+        let id_owned = eq_id.to_string();
+        let slug = eq_key_slug(p);
+        chips = chips.child(
+            editor_chip(format!("inc_preset_{eq_id}_{slug}"), format_lb(p), active, 48.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_equipment_increment(&id_owned, p, now_ms, tx);
+                }),
+        );
+    }
+    let custom_val = (!matches_preset).then_some(current_step);
+    let id_custom = eq_id.to_string();
+    chips = chips.child(
+        editor_custom_step_chip(format!("inc_custom_{eq_id}"), custom_val)
+            .grow(1.7)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.open_increment_editor(&id_custom, tx);
+            }),
+    );
+
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(editor_section_label(section_label))
+        .child(chips)
+}
+
+fn editor_stepper_row(
+    dec_key: impl Into<String>,
+    dec_label: impl Into<String>,
+    readout: impl Into<String>,
+    inc_key: impl Into<String>,
+    inc_label: impl Into<String>,
+    on_dec: impl Fn(&mut State, &mut Tx) + 'static,
+    on_inc: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            keycap(dec_key, dec_label, false, 48.0)
+                .grow(1.0)
+                .on_press(on_dec),
+        )
+        .child(
+            el().grow(1.3)
+                .min_w(0.0)
+                .h(48.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .child(
+                    text(readout.into())
+                        .font(mono(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            keycap(inc_key, inc_label, false, 48.0)
+                .grow(1.0)
+                .on_press(on_inc),
+        )
+}
+
+/// Full-screen Typed Equipment Editor covering all 5 `EquipmentConstraint` variants
+/// with a sticky live `"WHAT THIS CHANGES"` preview and instant SQLite persistence.
+fn equipment_editor_sheet(
+    s: &State,
+    equipment_id: &str,
+    now_ms: i64,
+    scale: f32,
+    insets: SafeInsets,
+) -> El {
+    let title = equipment_label(equipment_id);
+    let loc_name = s
+        .active_location()
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| "Location".into());
+
+    let Some(eq) = s
+        .location_equipment
+        .iter()
+        .find(|e| e.equipment_id == equipment_id)
+    else {
+        return modal_shell(
+            "equipment_editor_sheet",
+            title,
+            insets,
+            text("Equipment not found at this location.")
+                .font(sans(14.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    };
+
+    let eq_id_toggle = equipment_id.to_string();
+    let eq_id_rm = equipment_id.to_string();
+    let eq_icon = s.assets.equipment_image(equipment_id, 64.0, scale);
+    let category_label = EQUIPMENT_CATALOG
+        .iter()
+        .find(|t| t.id == equipment_id)
+        .map(|t| t.category)
+        .unwrap_or("Equipment");
+
+    let model_label = match &eq.constraint {
+        EquipmentConstraint::FreeWeight { per_hand: true, .. } => "FREE WEIGHT · PER HAND",
+        EquipmentConstraint::FreeWeight { per_hand: false, .. } => "FREE WEIGHT · SINGLE",
+        EquipmentConstraint::PlateLoaded { .. } => "PLATE-LOADED BAR / SLED",
+        EquipmentConstraint::SelectorizedStack { .. } => "SELECTORIZED WEIGHT STACK",
+        EquipmentConstraint::ResistanceBands { .. } => "LB-RATED RESISTANCE BANDS",
+        EquipmentConstraint::Station { .. } => "STATION / RACK / BENCH",
+    };
+
+    let on_fill = if eq.available {
+        BG_KEYCAP_PRESSED
+    } else {
+        BG_KEYCAP
+    };
+    let on_border = if eq.available {
+        SAFETY_ORANGE
+    } else {
+        KEYCAP_LIP
+    };
+    let on_lip = if eq.available { 1.0 } else { 3.0 };
+    let on_fg = if eq.available {
+        SAFETY_ORANGE
+    } else {
+        TEXT_SECONDARY
+    };
+
+    let top_bar = row()
+        .w_full()
+        .min_h(48.0)
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .pb(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            header_keycap("eq_editor_back_btn", "← Back")
+                .h(48.0)
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::None;
+                    tx.haptic(rune::Haptic::Selection);
+                }),
+        )
+        .child(
+            text(title)
+                .font(sans(18.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            el().key("eq_editor_toggle_btn")
+                .role("button")
+                .label(format!(
+                    "Turn {title} {}",
+                    if eq.available { "off" } else { "on" }
+                ))
+                .focusable(true)
+                .w(58.0)
+                .h(48.0)
+                .radius(6.0)
+                .fill(Color::srgb(on_fill))
+                .border_sides([1.0, 1.0, on_lip, 1.0], Color::srgb(on_border))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.toggle_equipment(&eq_id_toggle, now_ms, tx);
+                })
+                .child(
+                    text(if eq.available { "On" } else { "Off" })
+                        .font(sans(13.5, 700.0))
+                        .color(Color::srgb(on_fg)),
+                ),
+        );
+
+    let identity_strip = row()
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .items_center()
+        .child(thumbnail_faceplate(
+            format!("eq_editor_icon_{equipment_id}"),
+            eq_icon.as_ref(),
+            equipment_fallback_code(equipment_id),
+            format!("{title} icon"),
+            64.0,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(model_label)
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE))
+                        .wrap(),
+                )
+                .child(
+                    text(format!("{category_label} · {loc_name}"))
+                        .font(sans(13.5, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text("Changes save immediately and update Today's plan.")
+                        .font(sans(11.5, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
+
+    let mut body = col()
+        .key("eq_editor_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(identity_strip);
+
+    match &eq.constraint {
+        EquipmentConstraint::FreeWeight {
+            per_hand,
+            min_lb,
+            max_lb,
+            increment_lb,
+            discrete_lb,
+        } => {
+            let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                *increment_lb
+            } else {
+                5.0
+            };
+            let is_discrete = discrete_lb.as_ref().is_some_and(|l| !l.is_empty());
+            let unit_ea = if *per_hand { " lb ea" } else { " lb" };
+
+            let id_range = equipment_id.to_string();
+            let id_disc = equipment_id.to_string();
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(editor_section_label("WEIGHT MODEL"))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                editor_chip("fw_mode_range", "Even Steps", !is_discrete, 48.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_free_weight_mode_range(&id_range, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                editor_chip("fw_mode_discrete", "Discrete List", is_discrete, 48.0)
+                                    .label("Discrete Weight List")
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_free_weight_mode_discrete(&id_disc, now_ms, tx);
+                                    }),
+                            ),
+                    ),
+            );
+
+            if is_discrete {
+                let weights = discrete_lb.as_deref().unwrap_or(&[]);
+                let mut chip_grid = col().w_full().gap(6.0);
+                for chunk in weights.chunks(4) {
+                    let mut r = row().w_full().gap(6.0);
+                    for &w in chunk {
+                        let id_rm_w = equipment_id.to_string();
+                        let slug = eq_key_slug(w);
+                        r = r.child(
+                            el().key(format!("fw_discrete_chip_{slug}"))
+                                .role("button")
+                                .label(format!("Remove {} lb", format_lb(w)))
+                                .focusable(true)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(48.0)
+                                .px(6.0)
+                                .radius(6.0)
+                                .fill(Color::srgb(BG_KEYCAP))
+                                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                                .center()
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.remove_free_weight_discrete(&id_rm_w, w, now_ms, tx);
+                                })
+                                .child(
+                                    row()
+                                        .gap(4.0)
+                                        .items_center()
+                                        .child(
+                                            text(format_lb(w))
+                                                .font(mono(13.0, 700.0))
+                                                .color(Color::srgb(TEXT_PRIMARY)),
+                                        )
+                                        .child(
+                                            text("×")
+                                                .font(mono(13.0, 700.0))
+                                                .color(Color::srgb(TEXT_SECONDARY)),
+                                        ),
+                                ),
+                        );
+                    }
+                    chip_grid = chip_grid.child(r);
+                }
+
+                let id_add = equipment_id.to_string();
+                let add_row = row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(48.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                            .items_center()
+                            .child(
+                                text_input(&s.eq_discrete_input, mono(15.0, 700.0))
+                                    .key("eq_discrete_input")
+                                    .label("New discrete weight in pounds")
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .single_line()
+                                    .placeholder("e.g. 53", Color::srgb(TEXT_SECONDARY))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .on_edit(|st: &mut State| &mut st.eq_discrete_input),
+                            )
+                            .child(
+                                text(if *per_hand { "lb ea" } else { "lb" })
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        el().key("fw_discrete_add_btn")
+                            .role("button")
+                            .label("Add weight")
+                            .focusable(true)
+                            .h(48.0)
+                            .px(14.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_KEYCAP))
+                            .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                            .center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.add_free_weight_discrete(&id_add, now_ms, tx);
+                            })
+                            .child(
+                                text("+ Add")
+                                    .font(sans(13.5, 700.0))
+                                    .color(Color::srgb(SAFETY_ORANGE)),
+                            ),
+                    );
+
+                body = body.child(
+                    col()
+                        .key("fw_discrete_section")
+                        .w_full()
+                        .gap(6.0)
+                        .child(editor_section_label(if *per_hand {
+                            "WEIGHTS PER HAND · TAP TO REMOVE"
+                        } else {
+                            "DISCRETE WEIGHTS · TAP TO REMOVE"
+                        }))
+                        .child(chip_grid)
+                        .child(add_row),
+                );
+            } else {
+                let id_min_d = equipment_id.to_string();
+                let id_min_i = equipment_id.to_string();
+                let id_max_d = equipment_id.to_string();
+                let id_max_i = equipment_id.to_string();
+
+                body = body
+                    .child(
+                        col()
+                            .key("fw_min_section")
+                            .w_full()
+                            .gap(5.0)
+                            .child(editor_section_label(if *per_hand {
+                                "LIGHTEST (PER HAND)"
+                            } else {
+                                "LIGHTEST (MIN LB)"
+                            }))
+                            .child(editor_stepper_row(
+                                "fw_min_dec",
+                                format!("−{}", format_lb(step)),
+                                format!("{}{unit_ea}", format_lb(*min_lb)),
+                                "fw_min_inc",
+                                format!("+{}", format_lb(step)),
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_free_weight_min(&id_min_d, -step, now_ms, tx);
+                                },
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_free_weight_min(&id_min_i, step, now_ms, tx);
+                                },
+                            )),
+                    )
+                    .child(
+                        col()
+                            .key("fw_max_section")
+                            .w_full()
+                            .gap(5.0)
+                            .child(editor_section_label(if *per_hand {
+                                "HEAVIEST (PER HAND)"
+                            } else {
+                                "HEAVIEST (MAX LB)"
+                            }))
+                            .child(editor_stepper_row(
+                                "fw_max_dec",
+                                format!("−{}", format_lb(step)),
+                                format!("{}{unit_ea}", format_lb(*max_lb)),
+                                "fw_max_inc",
+                                format!("+{}", format_lb(step)),
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_free_weight_cap(&id_max_d, -step, now_ms, tx);
+                                },
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_free_weight_cap(&id_max_i, step, now_ms, tx);
+                                },
+                            )),
+                    )
+                    .child(editor_increment_block(
+                        equipment_id,
+                        if *per_hand {
+                            "INCREMENT PER HAND (LB)"
+                        } else {
+                            "WEIGHT INCREMENT (LB)"
+                        },
+                        &[1.0, 2.5, 5.0, 10.0],
+                        step,
+                        now_ms,
+                    ));
+            }
+        }
+        EquipmentConstraint::PlateLoaded {
+            bar_weight_lb,
+            max_total_lb,
+            smallest_plate_pair_lb,
+            plate_pairs,
+        } => {
+            let max_lb = max_total_lb.unwrap_or(405.0);
+            let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
+                *smallest_plate_pair_lb
+            } else {
+                5.0
+            };
+            let max_delta = step.max(25.0);
+            let using_inv = plate_pairs.as_ref().is_some_and(|p| !p.is_empty());
+
+            let mut bar_presets = row().w_full().gap(6.0);
+            for preset in [45.0f32, 35.0, 20.0] {
+                let id_p = equipment_id.to_string();
+                let active = (*bar_weight_lb - preset).abs() < 0.01;
+                bar_presets = bar_presets.child(
+                    editor_chip(
+                        format!("bar_preset_{}", preset as i32),
+                        format!("{} lb", preset as i32),
+                        active,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_plate_bar_weight(&id_p, preset, now_ms, tx);
+                    }),
+                );
+            }
+
+            let id_bd = equipment_id.to_string();
+            let id_bi = equipment_id.to_string();
+            let id_md = equipment_id.to_string();
+            let id_mi = equipment_id.to_string();
+
+            body = body
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(editor_section_label("EMPTY BAR / SLED WEIGHT"))
+                        .child(bar_presets)
+                        .child(editor_stepper_row(
+                            "bar_dec",
+                            "−5 lb",
+                            format!("{} lb", format_lb(*bar_weight_lb)),
+                            "bar_inc",
+                            "+5 lb",
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_plate_bar_weight(&id_bd, -5.0, now_ms, tx);
+                            },
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_plate_bar_weight(&id_bi, 5.0, now_ms, tx);
+                            },
+                        )),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(editor_section_label("MAX TOTAL LOAD"))
+                        .child(editor_stepper_row(
+                            "plate_max_dec",
+                            format!("−{}", format_lb(max_delta)),
+                            format!("{} lb", format_lb(max_lb)),
+                            "plate_max_inc",
+                            format!("+{}", format_lb(max_delta)),
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_plate_max(&id_md, -max_delta, now_ms, tx);
+                            },
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_plate_max(&id_mi, max_delta, now_ms, tx);
+                            },
+                        )),
+                )
+                .child(editor_increment_block(
+                    equipment_id,
+                    "SMALLEST PLATE PAIR — BOTH SIDES (LB)",
+                    &[1.0, 2.5, 5.0, 10.0],
+                    step,
+                    now_ms,
+                ))
+                .child(
+                    text(format!(
+                        "Smallest plate per side: {} lb",
+                        format_lb(step / 2.0)
+                    ))
+                    .font(mono(11.5, 500.0))
+                    .color(Color::srgb(STATE_READY))
+                    .wrap(),
+                );
+
+            // Collapsible Plate Pairs Inventory
+            let inv_status = if using_inv {
+                format!(
+                    "Using inventory ({} loads)",
+                    eq.constraint.available_settings_lb().len()
+                )
+            } else {
+                "Unlimited plates".into()
+            };
+            let arrow = if s.eq_show_plate_inventory { "▾" } else { "▸" };
+            let mut inv_section = col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .key("plate_inv_toggle")
+                        .role("button")
+                        .label("Toggle plate inventory pairs")
+                        .focusable(true)
+                        .w_full()
+                        .min_h(48.0)
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_KEYCAP))
+                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.toggle_plate_inventory_visible(tx);
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text("Plate Inventory (pairs)")
+                                        .font(sans(14.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
+                                )
+                                .child(
+                                    text(inv_status)
+                                        .font(mono(11.5, 500.0))
+                                        .color(Color::srgb(TEXT_SECONDARY)),
+                                ),
+                        )
+                        .child(
+                            text(arrow)
+                                .font(mono(16.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+
+            if s.eq_show_plate_inventory {
+                let id_use = equipment_id.to_string();
+                let id_unlim = equipment_id.to_string();
+                inv_section = inv_section.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            editor_chip("plate_inv_mode_use", "Use Inventory", using_inv, 48.0)
+                                .grow(1.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.set_plate_inventory_enabled(&id_use, true, now_ms, tx);
+                                }),
+                        )
+                        .child(
+                            editor_chip(
+                                "plate_inv_mode_unlimited",
+                                "Unlimited Plates",
+                                !using_inv,
+                                48.0,
+                            )
+                            .grow(1.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.set_plate_inventory_enabled(&id_unlim, false, now_ms, tx);
+                            }),
+                        ),
+                );
+
+                for &plate in STANDARD_PLATE_SIZES {
+                    let count = plate_pairs
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .find(|(w, _)| (*w - plate).abs() < 0.01)
+                        .map(|(_, c)| *c)
+                        .unwrap_or(0);
+                    let slug = eq_key_slug(plate);
+                    let id_pd = equipment_id.to_string();
+                    let id_pi = equipment_id.to_string();
+                    inv_section = inv_section.child(
+                        row()
+                            .w_full()
+                            .min_h(48.0)
+                            .px(10.0)
+                            .py(4.0)
+                            .gap(8.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                            .items_center()
+                            .child(
+                                text(format!("{} lb", format_lb(plate)))
+                                    .font(mono(13.5, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                keycap(format!("plate_pair_dec_{slug}"), "−", false, 40.0)
+                                    .w(48.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_plate_pair_count(&id_pd, plate, -1, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                text(format!("{count} pairs"))
+                                    .font(mono(12.5, 700.0))
+                                    .color(Color::srgb(if count > 0 {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    })),
+                            )
+                            .child(
+                                keycap(format!("plate_pair_inc_{slug}"), "+", false, 40.0)
+                                    .w(48.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_plate_pair_count(&id_pi, plate, 1, now_ms, tx);
+                                    }),
+                            ),
+                    );
+                }
+            }
+
+            body = body.child(inv_section);
+        }
+        EquipmentConstraint::SelectorizedStack {
+            min_lb,
+            max_lb,
+            increment_lb,
+            add_on_pin_lb,
+            pulley_ratio,
+        } => {
+            let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                *increment_lb
+            } else {
+                10.0
+            };
+            let active_pin = add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0);
+
+            let id_mind = equipment_id.to_string();
+            let id_mini = equipment_id.to_string();
+            let id_maxd = equipment_id.to_string();
+            let id_maxi = equipment_id.to_string();
+            let id_pin_none = equipment_id.to_string();
+            let id_pin_custom = equipment_id.to_string();
+            let id_p1 = equipment_id.to_string();
+            let id_p2 = equipment_id.to_string();
+
+            let mut pin_row = row().w_full().gap(6.0).child(
+                editor_chip("pin_none", "None", active_pin.is_none(), 48.0)
+                    .grow(1.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_stack_add_on_pin(&id_pin_none, None, now_ms, tx);
+                    }),
+            );
+            for (val, key) in [(2.5f32, "pin_2_5"), (5.0, "pin_5"), (7.5, "pin_7_5")] {
+                let id_pv = equipment_id.to_string();
+                let is_sel = active_pin.is_some_and(|p| (p - val).abs() < 0.01);
+                pin_row = pin_row.child(
+                    editor_chip(key, format_lb(val), is_sel, 48.0)
+                        .grow(1.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.set_stack_add_on_pin(&id_pv, Some(val), now_ms, tx);
+                        }),
+                );
+            }
+
+            let is_two_to_one = *pulley_ratio == anyset_domain::PulleyRatio::TwoToOne;
+            let pulley_helper = if is_two_to_one {
+                "120 on stack feels like 60"
+            } else {
+                "120 on stack feels like 120"
+            };
+
+            body = body
+                .child(
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(editor_section_label("LIGHTEST (MIN LB)"))
+                        .child(editor_stepper_row(
+                            "stack_min_dec",
+                            format!("−{}", format_lb(step)),
+                            format!("{} lb", format_lb(*min_lb)),
+                            "stack_min_inc",
+                            format!("+{}", format_lb(step)),
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_stack_min(&id_mind, -step, now_ms, tx);
+                            },
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_stack_min(&id_mini, step, now_ms, tx);
+                            },
+                        )),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(editor_section_label("HEAVIEST (MAX LB)"))
+                        .child(editor_stepper_row(
+                            "stack_max_dec",
+                            format!("−{}", format_lb(step)),
+                            format!("{} lb", format_lb(*max_lb)),
+                            "stack_max_inc",
+                            format!("+{}", format_lb(step)),
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_stack_cap(&id_maxd, -step, now_ms, tx);
+                            },
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.adjust_stack_cap(&id_maxi, step, now_ms, tx);
+                            },
+                        )),
+                )
+                .child(editor_increment_block(
+                    equipment_id,
+                    "STACK STEP (LB)",
+                    &[5.0, 10.0, 15.0, 20.0],
+                    step,
+                    now_ms,
+                ))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(editor_section_label("ADD-ON PIN (LB)"))
+                                .child(
+                                    el().key(format!("stack_pin_{equipment_id}"))
+                                        .role("button")
+                                        .label("Edit custom stack step and add-on pin")
+                                        .focusable(true)
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(4.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            st.open_increment_editor(&id_pin_custom, tx);
+                                        })
+                                        .child(
+                                            row()
+                                                .gap(4.0)
+                                                .items_center()
+                                                .child(
+                                                    text("Custom pin")
+                                                        .font(mono(11.0, 700.0))
+                                                        .color(Color::srgb(TEXT_SECONDARY)),
+                                                )
+                                                .child(
+                                                    icon(&ICON_EDIT, 11.0)
+                                                        .color(Color::srgb(TEXT_SECONDARY)),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(pin_row),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(editor_section_label("PULLEY RATIO"))
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    editor_chip("pulley_1_1", "1:1 Actual", !is_two_to_one, 48.0)
+                                        .grow(1.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            st.set_stack_pulley_ratio(
+                                                &id_p1,
+                                                anyset_domain::PulleyRatio::OneToOne,
+                                                now_ms,
+                                                tx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    editor_chip(
+                                        "pulley_2_1",
+                                        "2:1 Half Felt",
+                                        is_two_to_one,
+                                        48.0,
+                                    )
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_stack_pulley_ratio(
+                                            &id_p2,
+                                            anyset_domain::PulleyRatio::TwoToOne,
+                                            now_ms,
+                                            tx,
+                                        );
+                                    }),
+                                ),
+                        )
+                        .child(
+                            text(pulley_helper)
+                                .font(mono(11.5, 500.0))
+                                .color(Color::srgb(STATE_READY)),
+                        ),
+                );
+        }
+        EquipmentConstraint::ResistanceBands {
+            bands,
+            allow_stacking,
+            uses,
+        } => {
+            body = body.child(
+                text("A band is its resistance weight. Color only helps you find it.")
+                    .font(sans(13.0, 400.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            );
+
+            if bands.is_empty() {
+                body = body.child(
+                    el().w_full()
+                        .px(12.0)
+                        .py(14.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .child(
+                            text("No bands added yet — add your first band by weight rating.")
+                                .font(sans(13.0, 500.0))
+                                .color(Color::srgb(TEXT_SECONDARY))
+                                .wrap(),
+                        ),
+                );
+            }
+
+            for b in bands {
+                let expanded = s.eq_expanded_band_id.as_deref() == Some(b.id.as_str());
+                let b_id_exp = b.id.clone();
+                let range_str = match (b.min_lb, b.max_lb) {
+                    (Some(lo), Some(hi)) => format!("{}–{} stretch", format_lb(lo), format_lb(hi)),
+                    _ => "1 rating".into(),
+                };
+                let count_str = if b.count >= 2 { "Pair" } else { "Single" };
+
+                let mut color_badge = row().gap(5.0).items_center();
+                if let Some(tag) = &b.color_tag {
+                    if let Some(hex) = band_color_hex(tag) {
+                        color_badge = color_badge
+                            .child(
+                                el().w(14.0)
+                                    .h(14.0)
+                                    .radius(3.0)
+                                    .fill(Color::srgb(hex))
+                                    .border_sides(
+                                        [1.0, 1.0, 1.0, 1.0],
+                                        Color::srgb(if hex == 0x111413 {
+                                            TEXT_MUTED
+                                        } else {
+                                            BORDER_HAIRLINE
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                text(tag.clone())
+                                    .font(sans(12.0, 600.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            );
+                    }
+                }
+
+                let header_row = row()
+                    .key(format!("band_expand_{}", b.id))
+                    .role("button")
+                    .label(format!("Edit {} lb band", format_lb(b.effective_lb)))
+                    .focusable(true)
+                    .w_full()
+                    .min_h(56.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.toggle_expand_band(&b_id_exp, tx);
+                    })
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(format!(
+                                    "{} lb · {range_str} · {count_str}",
+                                    format_lb(b.effective_lb)
+                                ))
+                                .font(mono(13.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                            )
+                            .child(color_badge),
+                    )
+                    .child(
+                        text(if expanded { "▾" } else { "▸" })
+                            .font(mono(16.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    );
+
+                let mut band_card = col()
+                    .key(format!("band_row_{}", b.id))
+                    .w_full()
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides(
+                        [1.0, 1.0, 1.0, 1.0],
+                        Color::srgb(if expanded {
+                            SAFETY_ORANGE
+                        } else {
+                            KEYCAP_LIP
+                        }),
+                    )
+                    .child(header_row);
+
+                if expanded {
+                    let has_range = b.min_lb.is_some() && b.max_lb.is_some();
+                    let eq_eff_d = equipment_id.to_string();
+                    let eq_eff_i = equipment_id.to_string();
+                    let b_eff_d = b.id.clone();
+                    let b_eff_i = b.id.clone();
+                    let eq_one = equipment_id.to_string();
+                    let eq_rng = equipment_id.to_string();
+                    let b_one = b.id.clone();
+                    let b_rng = b.id.clone();
+                    let eq_c1 = equipment_id.to_string();
+                    let eq_c2 = equipment_id.to_string();
+                    let b_c1 = b.id.clone();
+                    let b_c2 = b.id.clone();
+                    let b_rm = b.id.clone();
+
+                    let mut expanded_panel = col()
+                        .w_full()
+                        .px(10.0)
+                        .pb(10.0)
+                        .pt(6.0)
+                        .gap(10.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(4.0)
+                                .child(editor_section_label("RESISTANCE RATING"))
+                                .child(editor_stepper_row(
+                                    "band_eff_dec",
+                                    "−5 lb",
+                                    format!("{} lb", format_lb(b.effective_lb)),
+                                    "band_eff_inc",
+                                    "+5 lb",
+                                    move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_band_effective_lb(
+                                            &eq_eff_d, &b_eff_d, -5.0, now_ms, tx,
+                                        );
+                                    },
+                                    move |st: &mut State, tx: &mut Tx| {
+                                        st.adjust_band_effective_lb(
+                                            &eq_eff_i, &b_eff_i, 5.0, now_ms, tx,
+                                        );
+                                    },
+                                )),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    editor_chip("band_range_one", "One Weight", !has_range, 48.0)
+                                        .grow(1.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            st.set_band_stretch_range_mode(
+                                                &eq_one, &b_one, false, now_ms, tx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    editor_chip(
+                                        "band_range_stretch",
+                                        "Stretch Range",
+                                        has_range,
+                                        48.0,
+                                    )
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_band_stretch_range_mode(
+                                            &eq_rng, &b_rng, true, now_ms, tx,
+                                        );
+                                    }),
+                                ),
+                        );
+
+                    if has_range {
+                        let min_v = b.min_lb.unwrap_or(10.0);
+                        let max_v = b.max_lb.unwrap_or(30.0);
+                        let eq_mnd = equipment_id.to_string();
+                        let eq_mni = equipment_id.to_string();
+                        let eq_mxd = equipment_id.to_string();
+                        let eq_mxi = equipment_id.to_string();
+                        let b_mnd = b.id.clone();
+                        let b_mni = b.id.clone();
+                        let b_mxd = b.id.clone();
+                        let b_mxi = b.id.clone();
+
+                        expanded_panel = expanded_panel
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .child(editor_section_label("STRETCH MIN"))
+                                    .child(editor_stepper_row(
+                                        "band_min_dec",
+                                        "−5 lb",
+                                        format!("{} lb", format_lb(min_v)),
+                                        "band_min_inc",
+                                        "+5 lb",
+                                        move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_band_min_lb(
+                                                &eq_mnd, &b_mnd, -5.0, now_ms, tx,
+                                            );
+                                        },
+                                        move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_band_min_lb(
+                                                &eq_mni, &b_mni, 5.0, now_ms, tx,
+                                            );
+                                        },
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .child(editor_section_label("STRETCH MAX"))
+                                    .child(editor_stepper_row(
+                                        "band_max_dec",
+                                        "−5 lb",
+                                        format!("{} lb", format_lb(max_v)),
+                                        "band_max_inc",
+                                        "+5 lb",
+                                        move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_band_max_lb(
+                                                &eq_mxd, &b_mxd, -5.0, now_ms, tx,
+                                            );
+                                        },
+                                        move |st: &mut State, tx: &mut Tx| {
+                                            st.adjust_band_max_lb(
+                                                &eq_mxi, &b_mxi, 5.0, now_ms, tx,
+                                            );
+                                        },
+                                    )),
+                            );
+                    }
+
+                    expanded_panel = expanded_panel.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .child(
+                                editor_chip("band_count_1", "Single", b.count < 2, 48.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_band_count(&eq_c1, &b_c1, 1, now_ms, tx);
+                                    }),
+                            )
+                            .child(
+                                editor_chip("band_count_2", "Matching Pair", b.count >= 2, 48.0)
+                                    .grow(1.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_band_count(&eq_c2, &b_c2, 2, now_ms, tx);
+                                    }),
+                            ),
+                    );
+
+                    // 2-row labeled color swatch grid (NEVER color-only!)
+                    let mut color_grid = col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(editor_section_label("COLOR TAG (OPTIONAL)"));
+                    for chunk in BAND_COLORS.chunks(4) {
+                        let mut cr = row().w_full().gap(5.0);
+                        for &(slug, label, hex_opt) in chunk {
+                            let is_sel = match (&b.color_tag, hex_opt) {
+                                (None, None) => true,
+                                (Some(cur), Some(_)) => cur.eq_ignore_ascii_case(label),
+                                _ => false,
+                            };
+                            let eq_col = equipment_id.to_string();
+                            let b_col = b.id.clone();
+                            let next_val = if hex_opt.is_some() { Some(label) } else { None };
+                            let fill = if is_sel { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+                            let border = if is_sel { SAFETY_ORANGE } else { KEYCAP_LIP };
+                            let lip = if is_sel { 1.0 } else { 3.0 };
+                            let fg = if is_sel { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+                            let mut inner = row().gap(4.0).items_center();
+                            if let Some(hex) = hex_opt {
+                                inner = inner.child(
+                                    el().w(12.0)
+                                        .h(12.0)
+                                        .radius(2.0)
+                                        .fill(Color::srgb(hex))
+                                        .border_sides(
+                                            [1.0, 1.0, 1.0, 1.0],
+                                            Color::srgb(if hex == 0x111413 {
+                                                TEXT_MUTED
+                                            } else {
+                                                BORDER_HAIRLINE
+                                            }),
+                                        ),
+                                );
+                            }
+                            inner = inner.child(
+                                text(if hex_opt.is_some() { label } else { "None" })
+                                    .font(sans(11.0, 700.0))
+                                    .color(Color::srgb(fg)),
+                            );
+
+                            cr = cr.child(
+                                el().key(format!("band_color_{slug}"))
+                                    .role("button")
+                                    .label(format!("Color tag {label}"))
+                                    .focusable(true)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .h(48.0)
+                                    .px(4.0)
+                                    .radius(6.0)
+                                    .fill(Color::srgb(fill))
+                                    .border_sides([1.0, 1.0, lip, 1.0], Color::srgb(border))
+                                    .center()
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.set_band_color_tag(
+                                            &eq_col, &b_col, next_val, now_ms, tx,
+                                        );
+                                    })
+                                    .child(inner),
+                            );
+                        }
+                        color_grid = color_grid.child(cr);
+                    }
+
+                    expanded_panel = expanded_panel.child(color_grid).child(
+                        el().key(format!("band_rm_{}", b.id))
+                            .role("button")
+                            .label(format!("Delete {} lb band", format_lb(b.effective_lb)))
+                            .focusable(true)
+                            .w_full()
+                            .h(48.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_SLAB))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_FATIGUED))
+                            .center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.remove_weighted_band(&b_rm, now_ms, tx);
+                            })
+                            .child(
+                                text("Delete Band")
+                                    .font(sans(13.5, 700.0))
+                                    .color(Color::srgb(STATE_FATIGUED)),
+                            ),
+                    );
+
+                    band_card = band_card.child(expanded_panel);
+                }
+
+                body = body.child(band_card);
+            }
+
+            // Add new band row
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        keycap("band_new_dec", "−5", false, 48.0)
+                            .w(54.0)
+                            .on_press(|st: &mut State, tx: &mut Tx| st.adjust_new_band_lb(-5, tx)),
+                    )
+                    .child(
+                        el().grow(1.0)
+                            .min_w(0.0)
+                            .h(48.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                            .center()
+                            .child(
+                                text(format!("{} lb band", s.new_band_lb))
+                                    .font(mono(13.5, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            ),
+                    )
+                    .child(
+                        keycap("band_new_inc", "+5", false, 48.0)
+                            .w(54.0)
+                            .on_press(|st: &mut State, tx: &mut Tx| st.adjust_new_band_lb(5, tx)),
+                    )
+                    .child(
+                        el().key("band_add_btn")
+                            .role("button")
+                            .label("Add band")
+                            .focusable(true)
+                            .h(48.0)
+                            .px(12.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_KEYCAP))
+                            .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                            .center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.add_weighted_band(now_ms, tx);
+                            })
+                            .child(
+                                text("+ Add")
+                                    .font(sans(13.5, 700.0))
+                                    .color(Color::srgb(SAFETY_ORANGE)),
+                            ),
+                    ),
+            );
+
+            // Stacking toggle + live stack sums preview
+            let all_sums = eq.constraint.available_settings_lb();
+            let sums_txt = if all_sums.is_empty() {
+                "None yet".into()
+            } else {
+                let shown: Vec<String> = all_sums.iter().take(10).map(|w| format_lb(*w)).collect();
+                let tail = if all_sums.len() > 10 {
+                    format!(" … ({} total)", all_sums.len())
+                } else {
+                    String::new()
+                };
+                format!("{} lb{tail}", shown.join(", "))
+            };
+            body = body
+                .child(
+                    editor_toggle_row(
+                        "band_stack_toggle",
+                        "Allow Stacking",
+                        "Combine 2–3 bands for heavier resistance",
+                        *allow_stacking,
+                    )
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.toggle_band_stacking(now_ms, tx);
+                    }),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(3.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .child(
+                            text("AVAILABLE STACKS")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        )
+                        .child(
+                            text(sums_txt)
+                                .font(mono(12.0, 700.0))
+                                .color(Color::srgb(STATE_READY))
+                                .wrap(),
+                        ),
+                );
+
+            // THREE independent BandUses toggles
+            let eq_u1 = equipment_id.to_string();
+            let eq_u2 = equipment_id.to_string();
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(editor_section_label("USE FOR"))
+                    .child(
+                        editor_toggle_row(
+                            "band_use_standalone",
+                            "Standalone Exercises",
+                            "Band presses, rows, curls, and face pulls",
+                            uses.standalone,
+                        )
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.toggle_band_use_standalone(&eq_u1, now_ms, tx);
+                        }),
+                    )
+                    .child(
+                        editor_toggle_row(
+                            "band_use_assistance",
+                            "Assisted Pull-Ups & Dips",
+                            "Suggests lightest band needed to hit target reps",
+                            uses.assistance,
+                        )
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.toggle_band_use_assistance(&eq_u2, now_ms, tx);
+                        }),
+                    )
+                    .child(
+                        editor_toggle_row(
+                            "band_use_cap_boost",
+                            "Weight-Cap Boost",
+                            "Offers bands to boost capped dumbbell lifts",
+                            uses.cap_boost,
+                        )
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.toggle_band_cap_boost(now_ms, tx);
+                        }),
+                    ),
+            );
+        }
+        EquipmentConstraint::Station {
+            supports_added_weight,
+            max_added_weight_lb,
+            added_weight_increment_lb,
+        } => {
+            let id_st = equipment_id.to_string();
+            body = body.child(
+                editor_toggle_row(
+                    "station_added_toggle",
+                    "Supports Added Weight",
+                    "Dip belt, weighted vest, or dumbbell held between feet",
+                    *supports_added_weight,
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.toggle_station_supports_added_weight(&id_st, now_ms, tx);
+                }),
+            );
+
+            if *supports_added_weight {
+                let max_lb = max_added_weight_lb.unwrap_or(90.0);
+                let step = added_weight_increment_lb
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(5.0);
+                let id_sd = equipment_id.to_string();
+                let id_si = equipment_id.to_string();
+                body = body
+                    .child(
+                        col()
+                            .key("station_max_section")
+                            .w_full()
+                            .gap(5.0)
+                            .child(editor_section_label("MAX ADDED WEIGHT"))
+                            .child(editor_stepper_row(
+                                "station_max_dec",
+                                format!("−{}", format_lb(step)),
+                                format!("+{} lb", format_lb(max_lb)),
+                                "station_max_inc",
+                                format!("+{}", format_lb(step)),
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_station_max_added_weight(
+                                        &id_sd, -step, now_ms, tx,
+                                    );
+                                },
+                                move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_station_max_added_weight(
+                                        &id_si, step, now_ms, tx,
+                                    );
+                                },
+                            )),
+                    )
+                    .child(editor_increment_block(
+                        equipment_id,
+                        "ADDED WEIGHT STEP (LB)",
+                        &[1.0, 2.5, 5.0, 10.0],
+                        step,
+                        now_ms,
+                    ));
+            } else {
+                body = body.child(
+                    text("No weight settings needed — toggle On/Off to control exercise availability.")
+                        .key("station_unweighted_note")
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                );
+            }
+        }
+    }
+
+    if let Some(msg) = &s.eq_editor_feedback {
+        body = body.child(
+            el().key("eq_editor_feedback")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                .child(
+                    text(msg.clone())
+                        .font(sans(12.5, 600.0))
+                        .color(Color::srgb(SOLAR_YELLOW))
+                        .wrap(),
+                ),
+        );
+    }
+
+    // Destructive footer inside scroll
+    body = body.child(
+        el().key("eq_editor_remove_btn")
+            .role("button")
+            .label(format!("Remove {title} from {loc_name}"))
+            .focusable(true)
+            .w_full()
+            .h(48.0)
+            .mt(6.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_FATIGUED))
+            .center()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.remove_equipment_and_close_editor(&eq_id_rm, now_ms, tx);
+            })
+            .child(
+                text(format!("Remove from {loc_name}"))
+                    .font(sans(13.5, 700.0))
+                    .color(Color::srgb(STATE_FATIGUED)),
+            ),
+    );
+
+    // Sticky bottom live preview + DONE CTA
+    let preview_line = s.equipment_live_preview(eq);
+    let sticky_footer = col()
+        .w_full()
+        .gap(8.0)
+        .pt(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            col()
+                .key("eq_live_preview")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(3.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .child(
+                    text("WHAT THIS CHANGES")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    text(preview_line)
+                        .font(mono(12.5, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                ),
+        )
+        .child(
+            primary_cta("eq_editor_done_btn", "DONE", false).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::None;
+                    tx.haptic(rune::Haptic::Selection);
+                },
+            ),
+        );
+
+    col()
+        .key("equipment_editor_sheet")
+        .role("dialog")
+        .modal_tx(false, |st: &mut State, tx: &mut Tx| {
+            st.overlay = Overlay::None;
+            tx.haptic(rune::Haptic::Selection);
+        })
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .pt(10.0 + insets.top)
+        .pr(14.0 + insets.right)
+        .pb(12.0 + insets.bottom)
+        .pl(14.0 + insets.left)
+        .gap(10.0)
+        .fill(Color::srgb(BG_CANVAS))
+        .child(top_bar)
+        .child(body)
+        .child(sticky_footer)
 }
 
 fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
