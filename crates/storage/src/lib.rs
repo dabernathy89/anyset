@@ -748,6 +748,117 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn list_all_completed_sets(&self) -> Result<Vec<WorkoutSet>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
+             FROM workout_sets
+             WHERE completed_at IS NOT NULL
+               AND set_kind != 'warmup'
+             ORDER BY completed_at ASC, set_index ASC",
+        )?;
+        let rows = stmt.query_map([], map_workout_set_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Returns `(session, ordered blocks, ordered sets across blocks)` for a single session.
+    pub fn get_session_detail(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(WorkoutSession, Vec<ExerciseBlock>, Vec<WorkoutSet>)>, StorageError> {
+        let session = self
+            .conn
+            .query_row(
+                "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status
+                 FROM workout_sessions
+                 WHERE id = ?1",
+                params![session_id],
+                |row| {
+                    let rec: String = row.get(5)?;
+                    let chosen: String = row.get(6)?;
+                    Ok(WorkoutSession {
+                        id: row.get(0)?,
+                        location_id: row.get(1)?,
+                        started_at: row.get(2)?,
+                        ended_at: row.get(3)?,
+                        target_duration_min: row.get(4)?,
+                        recommended_split: serde_json::from_str(&format!("\"{rec}\""))
+                            .unwrap_or(SplitKind::FullBody),
+                        chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
+                            .unwrap_or(SplitKind::FullBody),
+                        include_warmup: row.get::<_, i64>(7)? != 0,
+                        include_plyo: row.get::<_, i64>(8)? != 0,
+                        include_cardio: row.get::<_, i64>(9)? != 0,
+                        include_stretch: row.get::<_, i64>(10)? != 0,
+                        status: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let blocks = self.list_exercise_blocks(session_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT ws.id, ws.block_id, ws.exercise_id, ws.set_index, ws.set_kind,
+                    ws.target_weight_lb, ws.target_reps_min, ws.target_reps_max, ws.target_rir,
+                    ws.actual_weight_lb, ws.actual_reps, ws.actual_rir,
+                    ws.target_distance_m, ws.target_duration_sec, ws.target_pace_sec_per_km,
+                    ws.actual_distance_m, ws.actual_duration_sec, ws.actual_pace_sec_per_km,
+                    ws.actual_watts, ws.actual_calories, ws.actual_rpe, ws.actual_rest_sec, ws.completed_at
+             FROM workout_sets ws
+             INNER JOIN exercise_blocks eb ON eb.id = ws.block_id
+             WHERE eb.session_id = ?1
+             ORDER BY eb.block_order ASC, ws.set_index ASC",
+        )?;
+        let sets = stmt
+            .query_map(params![session_id], map_workout_set_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some((session, blocks, sets)))
+    }
+
+    /// Returns completed non-warmup set counts keyed by `session_id` in a single query.
+    pub fn list_session_set_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT eb.session_id, COUNT(ws.id)
+             FROM exercise_blocks eb
+             INNER JOIN workout_sets ws ON ws.block_id = eb.id
+             WHERE ws.set_kind != 'warmup'
+             GROUP BY eb.session_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (sid, count) = r?;
+            out.insert(sid, count);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a workout session and cascades cleanly to its `exercise_blocks` and `workout_sets`
+    /// inside a single SQLite transaction.
+    pub fn delete_workout_session(&mut self, session_id: &str) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM workout_sets WHERE block_id IN (SELECT id FROM exercise_blocks WHERE session_id = ?1)",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM exercise_blocks WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM workout_sessions WHERE id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Returns completed non-warmup sets for `exercise_id` ordered most-recent first (across all
     /// history, not limited to 14 days), joined with optional session and location context.
     pub fn list_exercise_history(
@@ -1481,5 +1592,113 @@ mod tests {
         assert_eq!(swap_hist.len(), 1);
         assert_eq!(swap_hist[0].set.id, "s-swap");
         assert_eq!(swap_hist[0].location_id.as_deref(), Some("loc-comm"));
+    }
+
+    #[test]
+    fn delete_workout_session_cascades_blocks_and_sets_atomically() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        let mk_sess = |id: &str, started_at: i64| WorkoutSession {
+            id: id.into(),
+            location_id: "loc-home".into(),
+            started_at,
+            ended_at: Some(started_at + 2400),
+            target_duration_min: 45,
+            recommended_split: SplitKind::Lower,
+            chosen_split: SplitKind::Upper,
+            include_warmup: true,
+            include_plyo: false,
+            include_cardio: false,
+            include_stretch: false,
+            status: "completed".into(),
+        };
+        let mk_blk = |id: &str, sid: &str, order: u16, ex: &str| ExerciseBlock {
+            id: id.into(),
+            session_id: sid.into(),
+            block_order: order,
+            execution_mode: ExecutionMode::Sequential,
+            group_label: None,
+            group_slot: None,
+            transition_sec: None,
+            planned_exercise_id: ex.into(),
+            cap_adaptation: None,
+            tempo_cue: None,
+            burst_target_count: None,
+            block_time_cap_sec: None,
+            rest_between_sets_sec: 120,
+            intra_set_rest_sec: None,
+        };
+        let mk_set = |id: &str, bid: &str, ex: &str, idx: u16, kind: SetKind, ts: i64| WorkoutSet {
+            id: id.into(),
+            block_id: bid.into(),
+            exercise_id: ex.into(),
+            set_index: idx,
+            set_kind: kind,
+            target_weight_lb: Some(110.0),
+            target_reps_min: Some(8),
+            target_reps_max: Some(12),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(110.0),
+            actual_reps: Some(10),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: Some(120),
+            completed_at: Some(ts),
+        };
+
+        store.upsert_workout_session(&mk_sess("sess-del", 1_000), 1_000).unwrap();
+        store.upsert_exercise_block(&mk_blk("blk-del-1", "sess-del", 0, "db-bench-press"), 1_000).unwrap();
+        store.upsert_exercise_block(&mk_blk("blk-del-2", "sess-del", 1, "one-arm-dumbbell-row"), 1_000).unwrap();
+        store.upsert_workout_set(&mk_set("s-del-1", "blk-del-1", "db-bench-press", 0, SetKind::Working, 1_100), 1_100).unwrap();
+        store.upsert_workout_set(&mk_set("s-del-2", "blk-del-1", "dumbbell-floor-press", 1, SetKind::Working, 1_200), 1_200).unwrap();
+        store.upsert_workout_set(&mk_set("s-del-3", "blk-del-2", "one-arm-dumbbell-row", 0, SetKind::Working, 1_300), 1_300).unwrap();
+        store.upsert_workout_set(&mk_set("s-del-4", "blk-del-2", "one-arm-dumbbell-row", 1, SetKind::Warmup, 1_250), 1_250).unwrap();
+
+        // Keep an unrelated session to verify delete only touches target session
+        store.upsert_workout_session(&mk_sess("sess-keep", 5_000), 5_000).unwrap();
+        store.upsert_exercise_block(&mk_blk("blk-keep", "sess-keep", 0, "db-bench-press"), 5_000).unwrap();
+        store.upsert_workout_set(&mk_set("s-keep-1", "blk-keep", "db-bench-press", 0, SetKind::Working, 5_100), 5_100).unwrap();
+
+        // Verify get_session_detail returns blocks & sets in block_order, set_index order
+        let (sess, blocks, sets) = store.get_session_detail("sess-del").unwrap().unwrap();
+        assert_eq!(sess.id, "sess-del");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(sets.len(), 4);
+        assert_eq!(sets[0].id, "s-del-1");
+        assert_eq!(sets[1].id, "s-del-2");
+        assert_eq!(sets[2].id, "s-del-3");
+
+        // Verify set counts exclude warmup
+        let counts = store.list_session_set_counts().unwrap();
+        assert_eq!(counts.get("sess-del"), Some(&3));
+        assert_eq!(counts.get("sess-keep"), Some(&1));
+
+        // Verify list_all_completed_sets excludes warmup and spans full history
+        let all_sets = store.list_all_completed_sets().unwrap();
+        assert_eq!(all_sets.len(), 4);
+        assert!(all_sets.iter().all(|s| s.set_kind != SetKind::Warmup));
+
+        // Delete target session atomically
+        store.delete_workout_session("sess-del").unwrap();
+
+        assert!(store.get_session_detail("sess-del").unwrap().is_none());
+        assert!(store.list_exercise_blocks("sess-del").unwrap().is_empty());
+        assert!(store.list_sets_for_block("blk-del-1").unwrap().is_empty());
+        assert!(store.list_sets_for_block("blk-del-2").unwrap().is_empty());
+
+        // Unrelated session stays completely intact
+        let kept = store.get_session_detail("sess-keep").unwrap().unwrap();
+        assert_eq!(kept.1.len(), 1);
+        assert_eq!(kept.2.len(), 1);
+        assert_eq!(store.list_workout_sessions().unwrap().len(), 1);
+        assert_eq!(store.list_all_completed_sets().unwrap().len(), 1);
     }
 }

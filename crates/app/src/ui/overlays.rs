@@ -7,7 +7,8 @@ use anyset_domain::{EquipmentConstraint, ExecutionMode};
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
-    InfoReturn, Overlay, State, VisionScanState, equipment_label, format_lb, format_relative_age,
+    HistoryPrSort, HistoryTab, InfoReturn, Overlay, State, VisionScanState, equipment_label,
+    format_delta_lb, format_e1rm_lb, format_lb, format_relative_age, format_utc_date,
     history_display_weight_lb, history_unit_tag, muscle_label, pattern_label, short_unit_label,
     split_label,
 };
@@ -16,8 +17,8 @@ use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
     BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
     SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
-    bone_faceplate, header_keycap, keycap, mono, primary_cta, sans, start_peak_faceplate,
-    thumbnail_faceplate,
+    bone_faceplate, e1rm_bar_sparkline, header_keycap, keycap, mono, primary_cta, sans,
+    start_peak_faceplate, thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -50,7 +51,13 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             insets,
         )),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
-        Overlay::History => Some(history_sheet(s, insets)),
+        Overlay::History => Some(history_sheet(s, now_ms, insets)),
+        Overlay::SessionDetail { session_id } => {
+            Some(session_detail_sheet(s, session_id, now_ms, insets))
+        }
+        Overlay::ConfirmDeleteSession { session_id } => {
+            Some(confirm_delete_session_sheet(s, session_id, now_ms, insets))
+        }
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
@@ -680,9 +687,9 @@ fn info_sheet(
         }
     }
 
-    // Exercise history (all-time SQLite sessions + cross-location best e1RM)
-    let hist = s.exercise_history_summary(exercise_id);
+    // Exercise history (all-time SQLite sessions + cross-location best e1RM + trend bars)
     let now_sec = now_ms / 1000;
+    let hist = s.exercise_history_summary_at(exercise_id, now_sec);
     let unit_tag = history_unit_tag(spec);
 
     let mut hist_header = row()
@@ -701,7 +708,7 @@ fn info_sheet(
         );
     if let Some(e1rm) = hist.best_e1rm_lb {
         hist_header = hist_header.child(
-            text(format!("BEST {} LB e1RM", format_lb(e1rm)))
+            text(format!("BEST {} e1RM", format_e1rm_lb(e1rm).to_uppercase()))
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(STATE_READY)),
         );
@@ -712,6 +719,74 @@ fn info_sheet(
         .w_full()
         .gap(6.0)
         .child(hist_header);
+
+    if let Some(trend) = &hist.trend {
+        if trend.points_lb.len() >= 2 {
+            let min_pt = trend
+                .points_lb
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let headline = match trend.delta_30d_lb {
+                Some(delta) => format!(
+                    "{} ({} / 30d)",
+                    format_e1rm_lb(trend.latest_e1rm_lb),
+                    format_delta_lb(delta)
+                ),
+                None => format_e1rm_lb(trend.latest_e1rm_lb),
+            };
+            let headline_color = match trend.delta_30d_lb {
+                Some(d) if d >= 0.0 => STATE_READY,
+                _ => TEXT_SECONDARY,
+            };
+
+            hist_section = hist_section.child(
+                col()
+                    .key("info_e1rm_trend_box")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                text(format!("e1RM TREND ({} SESSIONS)", trend.points_lb.len()))
+                                    .font(mono(11.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            )
+                            .child(
+                                text(headline)
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(headline_color)),
+                            ),
+                    )
+                    .child(e1rm_bar_sparkline(&trend.points_lb, 44.0, 14.0))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                text(format!("Low {}", format_e1rm_lb(min_pt)))
+                                    .font(mono(11.0, 500.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            )
+                            .child(
+                                text(format!("Best {}", format_e1rm_lb(trend.best_e1rm_lb)))
+                                    .font(mono(11.0, 700.0))
+                                    .color(Color::srgb(STATE_READY)),
+                            ),
+                    ),
+            );
+        }
+    }
 
     if hist.sessions.is_empty() {
         hist_section = hist_section.child(
@@ -1949,147 +2024,993 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     modal_shell("settings_sync_sheet", "Sync & Export", insets, body)
 }
 
-fn history_sheet(s: &State, insets: SafeInsets) -> El {
+fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    let now_sec = now_ms / 1000;
     let sessions = s.store.list_workout_sessions().unwrap_or_default();
+    let set_counts = s.store.list_session_set_counts().unwrap_or_default();
+    let all_sets = s.store.list_all_completed_sets().unwrap_or_default();
 
-    // Compute best RIR-normalized e1RM per exercise across all locations (Home <-> Commercial continuity)
-    let mut best_by_ex: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
-    for ws in &s.history {
-        if let Some(e1rm) = anyset_engine::best_exercise_e1rm_lb(&ws.exercise_id, &s.history) {
-            best_by_ex
-                .entry(ws.exercise_id.clone())
-                .and_modify(|v| *v = v.max(e1rm))
-                .or_insert(e1rm);
+    // Build all-history ExerciseTrendSummary entries (no 14-day cutoff, no take(10) cap)
+    let mut seen_ex: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for ws in &all_sets {
+        seen_ex.insert(ws.exercise_id.clone());
+    }
+    let mut trends: Vec<anyset_engine::ExerciseTrendSummary> = seen_ex
+        .into_iter()
+        .filter_map(|ex_id| anyset_engine::compute_exercise_trend(&ex_id, &all_sets, now_sec))
+        .collect();
+    let total_pr_count = trends.len();
+
+    let tabs = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            keycap(
+                "history_tab_sessions",
+                format!("Sessions ({})", sessions.len()),
+                s.history_tab == HistoryTab::Sessions,
+                48.0,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.set_history_tab(HistoryTab::Sessions, tx);
+            }),
+        )
+        .child(
+            keycap(
+                "history_tab_prs",
+                format!("Exercise PRs ({total_pr_count})"),
+                s.history_tab == HistoryTab::ExercisePrs,
+                48.0,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.set_history_tab(HistoryTab::ExercisePrs, tx);
+            }),
+        );
+
+    let mut scroll_body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default());
+
+    match s.history_tab {
+        HistoryTab::Sessions => {
+            // 7-Day Volume Summary Strip
+            let week_cutoff = now_sec - 7 * 86_400;
+            let sess_7d = sessions
+                .iter()
+                .filter(|sess| sess.started_at >= week_cutoff)
+                .count();
+            let mut muscle_vols: Vec<(anyset_domain::MuscleGroup, f32)> = s
+                .recovery
+                .muscles
+                .values()
+                .filter(|m| m.weekly_effective_sets >= 0.1)
+                .map(|m| (m.muscle, m.weekly_effective_sets))
+                .collect();
+            let total_eff: f32 = muscle_vols.iter().map(|(_, v)| *v).sum();
+            muscle_vols.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| muscle_label(a.0).cmp(muscle_label(b.0)))
+            });
+            let top_muscles = if muscle_vols.is_empty() {
+                "No hard sets logged in the last 7 days.".to_string()
+            } else {
+                muscle_vols
+                    .into_iter()
+                    .take(3)
+                    .map(|(m, v)| format!("{} {}", muscle_label(m), format_lb(v)))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+
+            scroll_body = scroll_body.child(
+                col()
+                    .key("history_7d_volume_strip")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        text(format!(
+                            "LAST 7 DAYS · {sess_7d} {} · {total_eff:.0} EFF. SETS",
+                            if sess_7d == 1 { "SESSION" } else { "SESSIONS" }
+                        ))
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE))
+                        .wrap(),
+                    )
+                    .child(
+                        text(top_muscles)
+                            .font(mono(12.0, 600.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                    ),
+            );
+
+            if sessions.is_empty() {
+                scroll_body = scroll_body.child(
+                    col()
+                        .key("history_sessions_empty")
+                        .w_full()
+                        .px(12.0)
+                        .py(14.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text("No workouts logged yet.")
+                                .font(sans(14.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        )
+                        .child(
+                            text("Start Today's session to track completed sets, swaps, and recovery volume.")
+                                .font(sans(13.0, 400.0))
+                                .color(Color::srgb(TEXT_SECONDARY))
+                                .wrap(),
+                        ),
+                );
+            } else {
+                for sess in &sessions {
+                    let loc_name = s
+                        .locations
+                        .iter()
+                        .find(|l| l.id == sess.location_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or(&sess.location_id);
+                    let age = format_relative_age(sess.started_at, now_sec);
+                    let dur_min = match sess.ended_at {
+                        Some(end) if end > sess.started_at => ((end - sess.started_at) / 60).max(1),
+                        _ => sess.target_duration_min as i64,
+                    };
+                    let sets_n = set_counts.get(&sess.id).copied().unwrap_or(0);
+                    let overridden = sess.chosen_split != sess.recommended_split;
+                    let sid_tap = sess.id.clone();
+
+                    let mut title_row = row().w_full().gap(8.0).items_center().child(
+                        text(split_label(sess.chosen_split))
+                            .font(sans(15.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    );
+                    if overridden {
+                        title_row = title_row.child(
+                            text("OVERRIDE")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(SAFETY_ORANGE)),
+                        );
+                    }
+
+                    scroll_body = scroll_body.child(
+                        row()
+                            .key(format!("history_sess_{}", sess.id))
+                            .role("button")
+                            .label(format!(
+                                "Open {} session from {age}",
+                                split_label(sess.chosen_split)
+                            ))
+                            .focusable(true)
+                            .w_full()
+                            .min_h(68.0)
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(10.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                            .justify_between()
+                            .items_center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_session_detail(sid_tap.clone(), tx);
+                            })
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(4.0)
+                                    .child(title_row)
+                                    .child(
+                                        text(format!(
+                                            "{age} · {loc_name} · {dur_min}m · {sets_n} {}",
+                                            if sets_n == 1 { "set" } else { "sets" }
+                                        ))
+                                        .font(mono(12.0, 500.0))
+                                        .color(Color::srgb(TEXT_SECONDARY))
+                                        .wrap(),
+                                    ),
+                            )
+                            .child(
+                                text("›")
+                                    .font(mono(18.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    );
+                }
+            }
+        }
+        HistoryTab::ExercisePrs => {
+            let query = s.history_pr_search.text.trim().to_lowercase();
+            let has_query = !query.is_empty();
+
+            let mut search_bar = row()
+                .w_full()
+                .h(48.0)
+                .pl(12.0)
+                .pr(if has_query { 4.0 } else { 12.0 })
+                .gap(6.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .items_center()
+                .child(
+                    text_input(&s.history_pr_search, sans(14.0, 500.0))
+                        .key("history_pr_search_input")
+                        .label("Search logged exercises")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .single_line()
+                        .placeholder("Search logged exercises…", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.history_pr_search),
+                );
+            if has_query {
+                search_bar = search_bar.child(
+                    el().key("history_pr_search_clear")
+                        .role("button")
+                        .label("Clear search")
+                        .focusable(true)
+                        .w(40.0)
+                        .h(40.0)
+                        .radius(4.0)
+                        .center()
+                        .on_press(|st: &mut State, tx: &mut Tx| st.clear_history_pr_search(tx))
+                        .child(
+                            text("×")
+                                .font(mono(18.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+            }
+
+            let sort_row = row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    keycap(
+                        "history_sort_recent",
+                        "Recent",
+                        s.history_pr_sort == HistoryPrSort::Recent,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_history_pr_sort(HistoryPrSort::Recent, tx);
+                    }),
+                )
+                .child(
+                    keycap(
+                        "history_sort_best",
+                        "Best e1RM",
+                        s.history_pr_sort == HistoryPrSort::BestE1rm,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.set_history_pr_sort(HistoryPrSort::BestE1rm, tx);
+                    }),
+                );
+
+            scroll_body = scroll_body.child(search_bar).child(sort_row);
+
+            if has_query {
+                trends.retain(|t| {
+                    let name = s
+                        .catalog
+                        .get(&t.exercise_id)
+                        .map(|e| e.name.as_str())
+                        .unwrap_or(&t.exercise_id);
+                    name.to_lowercase().contains(&query)
+                        || t.exercise_id.to_lowercase().contains(&query)
+                });
+            }
+
+            match s.history_pr_sort {
+                HistoryPrSort::Recent => trends.sort_by(|a, b| {
+                    b.last_performed_at
+                        .cmp(&a.last_performed_at)
+                        .then_with(|| b.best_e1rm_lb.total_cmp(&a.best_e1rm_lb))
+                        .then_with(|| a.exercise_id.cmp(&b.exercise_id))
+                }),
+                HistoryPrSort::BestE1rm => trends.sort_by(|a, b| {
+                    b.best_e1rm_lb
+                        .total_cmp(&a.best_e1rm_lb)
+                        .then_with(|| b.last_performed_at.cmp(&a.last_performed_at))
+                        .then_with(|| a.exercise_id.cmp(&b.exercise_id))
+                }),
+            }
+
+            if trends.is_empty() {
+                if has_query {
+                    scroll_body = scroll_body.child(
+                        col()
+                            .key("history_prs_search_empty")
+                            .w_full()
+                            .px(12.0)
+                            .py(14.0)
+                            .gap(10.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                            .child(
+                                text(format!(
+                                    "No logged exercises match \"{}\".",
+                                    s.history_pr_search.text.trim()
+                                ))
+                                .font(sans(13.0, 500.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                            )
+                            .child(
+                                keycap("history_prs_reset_search_btn", "Clear Search", false, 48.0)
+                                    .w_full()
+                                    .on_press(|st: &mut State, tx: &mut Tx| {
+                                        st.clear_history_pr_search(tx);
+                                    }),
+                            ),
+                    );
+                } else {
+                    scroll_body = scroll_body.child(
+                        text("Complete your first working sets to track RIR-normalized strength curves across locations.")
+                            .font(sans(13.0, 400.0))
+                            .color(Color::srgb(TEXT_SECONDARY))
+                            .wrap(),
+                    );
+                }
+            } else {
+                for (idx, trend) in trends.iter().enumerate() {
+                    let name = s
+                        .catalog
+                        .get(&trend.exercise_id)
+                        .map(|e| e.name.as_str())
+                        .unwrap_or(&trend.exercise_id);
+                    let age = format_relative_age(trend.last_performed_at, now_sec);
+                    let has_trend = trend.points_lb.len() >= 2;
+                    let sub_line = if has_trend {
+                        format!("{age} · {} exposures", trend.points_lb.len())
+                    } else {
+                        format!("{age} · First exposure")
+                    };
+                    let ex_id_tap = trend.exercise_id.clone();
+
+                    let mut right_col = col().items_end().gap(2.0).child(
+                        text(format_e1rm_lb(trend.best_e1rm_lb))
+                            .font(mono(13.0, 700.0))
+                            .color(Color::srgb(STATE_READY)),
+                    );
+                    if let Some(delta) = trend.delta_30d_lb {
+                        let d_col = if delta >= 0.0 {
+                            STATE_READY
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        right_col = right_col.child(
+                            text(format!("{} / 30d", format_delta_lb(delta)))
+                                .font(mono(11.0, 600.0))
+                                .color(Color::srgb(d_col)),
+                        );
+                    }
+
+                    let mut pr_row = row()
+                        .key(format!("history_ex_{idx}"))
+                        .role("button")
+                        .label(format!("Exercise info for {name}"))
+                        .focusable(true)
+                        .w_full()
+                        .min_h(64.0)
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .justify_between()
+                        .items_center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.open_exercise_info(
+                                ex_id_tap.clone(),
+                                None,
+                                None,
+                                InfoReturn::History,
+                                tx,
+                            );
+                        })
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(name)
+                                        .font(sans(14.0, 600.0))
+                                        .color(Color::srgb(TEXT_PRIMARY))
+                                        .wrap(),
+                                )
+                                .child(
+                                    text(sub_line)
+                                        .font(mono(11.0, 500.0))
+                                        .color(Color::srgb(TEXT_SECONDARY))
+                                        .wrap(),
+                                ),
+                        );
+
+                    if has_trend {
+                        let start = trend.points_lb.len().saturating_sub(5);
+                        pr_row = pr_row.child(e1rm_bar_sparkline(&trend.points_lb[start..], 24.0, 5.0));
+                    }
+
+                    pr_row = pr_row.child(right_col);
+                    scroll_body = scroll_body.child(pr_row);
+                }
+            }
         }
     }
 
-    let mut body = col()
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(tabs)
+        .child(scroll_body);
+
+    modal_shell("history_sheet", "History & Strength", insets, body)
+}
+
+fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeInsets) -> El {
+    let now_sec = now_ms / 1000;
+    let detail = s.store.get_session_detail(session_id).ok().flatten();
+    let Some((sess, blocks, sets)) = detail else {
+        return modal_shell_with_close_label(
+            "session_detail_sheet",
+            "Session Detail",
+            "Back",
+            insets,
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    text("Session not found.")
+                        .font(sans(14.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        );
+    };
+
+    let loc_name = s
+        .locations
+        .iter()
+        .find(|l| l.id == sess.location_id)
+        .map(|l| l.name.as_str())
+        .unwrap_or(&sess.location_id);
+    let age = format_relative_age(sess.started_at, now_sec);
+    let date_str = format_utc_date(sess.started_at);
+    let dur_label = match sess.ended_at {
+        Some(end) if end > sess.started_at => format!("{}m actual", ((end - sess.started_at) / 60).max(1)),
+        _ => format!("{}m budget", sess.target_duration_min),
+    };
+    let working_sets: Vec<&anyset_domain::WorkoutSet> = sets
+        .iter()
+        .filter(|ws| ws.set_kind != anyset_domain::SetKind::Warmup)
+        .collect();
+    let total_sets = working_sets.len();
+    let overridden = sess.chosen_split != sess.recommended_split;
+
+    // Metadata well
+    let mut meta_top = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(sess.status.to_uppercase())
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(STATE_READY)),
+        );
+    if overridden {
+        meta_top = meta_top.child(
+            text(format!(
+                "OVERRIDE · REC: {}",
+                split_label(sess.recommended_split).to_uppercase()
+            ))
+            .font(mono(11.0, 700.0))
+            .color(Color::srgb(SAFETY_ORANGE)),
+        );
+    }
+
+    let meta_well = col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(meta_top)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!("{age} · {date_str}"))
+                        .font(mono(12.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    text(dur_label)
+                        .font(mono(12.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(loc_name)
+                        .font(sans(13.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "{total_sets} {}",
+                        if total_sets == 1 { "set" } else { "sets" }
+                    ))
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        );
+
+    // Credited muscle volume computed strictly per set via `ws.exercise_id`
+    let mut credited: std::collections::HashMap<anyset_domain::MuscleGroup, f32> =
+        std::collections::HashMap::new();
+    for ws in &working_sets {
+        if let Some(ex) = s.catalog.get(&ws.exercise_id) {
+            for contrib in &ex.muscles {
+                *credited.entry(contrib.muscle).or_insert(0.0) += contrib.weight;
+            }
+        }
+    }
+    let mut credited_list: Vec<(anyset_domain::MuscleGroup, f32)> = credited.into_iter().collect();
+    credited_list.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| muscle_label(a.0).cmp(muscle_label(b.0)))
+    });
+
+    let mut vol_well = col()
+        .key("session_credited_volume")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            text("CREDITED MUSCLE VOLUME")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        );
+    if credited_list.is_empty() {
+        vol_well = vol_well.child(
+            text("No working sets recorded in this session.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    } else {
+        for chunk in credited_list.chunks(2) {
+            let mut r = row().w_full().gap(12.0).items_center();
+            for &(mg, val) in chunk {
+                r = r.child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(muscle_label(mg))
+                                .font(sans(13.0, 500.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(format_lb(val))
+                                .font(mono(12.0, 700.0))
+                                .color(Color::srgb(STATE_READY)),
+                        ),
+                );
+            }
+            if chunk.len() == 1 {
+                r = r.child(el().grow(1.0));
+            }
+            vol_well = vol_well.child(r);
+        }
+    }
+
+    let mut scroll_body = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(10.0)
         .scroll(ScrollSpec::default())
+        .child(meta_well)
+        .child(vol_well)
         .child(
-            text("ESTIMATED 1RM (CROSS-LOCATION)")
-                .font(mono(12.0, 700.0))
-                .color(Color::srgb(SAFETY_ORANGE)),
+            text(format!("LOGGED BLOCKS ({})", blocks.len()))
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
         );
 
-    if best_by_ex.is_empty() {
-        body = body.child(
-            text("Complete your first sets to track RIR-normalized strength curves across locations.")
-                .font(sans(13.0, 400.0))
-                .color(Color::srgb(TEXT_SECONDARY))
-                .wrap(),
-        );
-    } else {
-        for (idx, (ex_id, e1rm)) in best_by_ex.into_iter().take(10).enumerate() {
-            let name = s
-                .catalog
-                .get(&ex_id)
-                .map(|e| e.name.as_str())
-                .unwrap_or(&ex_id);
-            let ex_id_tap = ex_id.clone();
-            body = body.child(
+    for (blk_idx, blk) in blocks.iter().enumerate() {
+        let planned_name = s
+            .catalog
+            .get(&blk.planned_exercise_id)
+            .map(|e| e.name.as_str())
+            .unwrap_or(&blk.planned_exercise_id);
+        let blk_sets: Vec<&anyset_domain::WorkoutSet> = sets
+            .iter()
+            .filter(|ws| ws.block_id == blk.id)
+            .collect();
+        let is_ss = blk.execution_mode == ExecutionMode::Superset;
+
+        // Detect mid-block swaps while preserving distinct swapped exercise names in order
+        let mut swapped_to: Vec<String> = Vec::new();
+        for ws in &blk_sets {
+            if ws.exercise_id != blk.planned_exercise_id {
+                if !swapped_to.contains(&ws.exercise_id) {
+                    swapped_to.push(ws.exercise_id.clone());
+                }
+            }
+        }
+        let has_swap = !swapped_to.is_empty();
+
+        let mut blk_card = col()
+            .key(format!("session_blk_{blk_idx}"))
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides(
+                [1.0, 1.0, 1.0, if is_ss { 3.0 } else { 1.0 }],
+                Color::srgb(if is_ss {
+                    SUPERSET_VIOLET
+                } else {
+                    BORDER_HAIRLINE
+                }),
+            )
+            .child(
                 row()
-                    .key(format!("history_ex_{idx}"))
-                    .role("button")
-                    .label(format!("Exercise info for {name}"))
-                    .focusable(true)
                     .w_full()
-                    .px(10.0)
-                    .py(10.0)
-                    .gap(8.0)
-                    .radius(6.0)
-                    .fill(Color::srgb(BG_RECESS))
-                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .justify_between()
                     .items_center()
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.open_exercise_info(
-                            ex_id_tap.clone(),
-                            None,
-                            None,
-                            InfoReturn::History,
-                            tx,
-                        );
-                    })
+                    .gap(8.0)
                     .child(
-                        text(name)
-                            .font(sans(14.0, 600.0))
+                        text(format!("{} · {planned_name}", blk_idx + 1))
+                            .font(sans(14.0, 700.0))
                             .color(Color::srgb(TEXT_PRIMARY))
                             .grow(1.0)
                             .min_w(0.0)
                             .wrap(),
-                    )
-                    .child(
-                        text(format!("{} lb e1RM  ›", format_lb(e1rm)))
-                            .font(mono(13.0, 700.0))
-                            .color(Color::srgb(STATE_READY)),
                     ),
             );
+
+        if has_swap {
+            let swap_names = swapped_to
+                .iter()
+                .map(|id| {
+                    s.catalog
+                        .get(id)
+                        .map(|e| e.name.as_str())
+                        .unwrap_or(id.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            blk_card = blk_card.child(
+                text(format!("Swapped from {planned_name} → {swap_names}"))
+                    .key(format!("session_swap_note_{blk_idx}"))
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(SOLAR_YELLOW))
+                    .wrap(),
+            );
         }
+
+        if blk_sets.is_empty() {
+            blk_card = blk_card.child(
+                text("No sets logged for this block.")
+                    .font(sans(12.0, 400.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            );
+        } else {
+            for (set_i, ws) in blk_sets.iter().enumerate() {
+                let set_spec = s.catalog.get(&ws.exercise_id);
+                let is_swapped_set = ws.exercise_id != blk.planned_exercise_id;
+                let (metric_text, effort_text) = if let (Some(w_total), Some(reps)) =
+                    (ws.actual_weight_lb, ws.actual_reps)
+                {
+                    let disp_w = history_display_weight_lb(w_total, set_spec);
+                    let unit = if set_spec.is_some_and(|e| e.load_display == anyset_domain::LoadDisplayMode::PerHandPair) {
+                        "lb ea"
+                    } else {
+                        "lb"
+                    };
+                    let metric = if disp_w > 0.0 {
+                        format!("{} {unit} × {reps}", format_lb(disp_w))
+                    } else {
+                        format!("BW × {reps}")
+                    };
+                    let effort = ws
+                        .actual_rir
+                        .map(|r| format!("{} RIR", format_lb(r)))
+                        .unwrap_or_default();
+                    (metric, effort)
+                } else if let Some(reps) = ws.actual_reps {
+                    let effort = ws
+                        .actual_rir
+                        .map(|r| format!("{} RIR", format_lb(r)))
+                        .unwrap_or_default();
+                    (format!("BW × {reps}"), effort)
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(d) = ws.actual_distance_m {
+                        parts.push(format!("{}m", format_lb(d)));
+                    }
+                    if let Some(dur) = ws.actual_duration_sec {
+                        parts.push(format_mmss_sec(dur));
+                    }
+                    let effort = ws
+                        .actual_rpe
+                        .map(|r| format!("RPE {r:.1}"))
+                        .unwrap_or_default();
+                    (
+                        if parts.is_empty() {
+                            "Completed".into()
+                        } else {
+                            parts.join(" · ")
+                        },
+                        effort,
+                    )
+                };
+
+                let set_label = if is_swapped_set {
+                    let actual_name = set_spec
+                        .map(|e| e.name.as_str())
+                        .unwrap_or(&ws.exercise_id);
+                    format!("Set {} ({actual_name})", set_i + 1)
+                } else {
+                    format!("Set {}", set_i + 1)
+                };
+
+                blk_card = blk_card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .pt(2.0)
+                        .child(
+                            text(set_label)
+                                .font(mono(12.0, 500.0))
+                                .color(Color::srgb(if is_swapped_set {
+                                    SOLAR_YELLOW
+                                } else {
+                                    TEXT_SECONDARY
+                                }))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(metric_text)
+                                .font(mono(12.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        )
+                        .child(
+                            text(effort_text)
+                                .font(mono(12.0, 500.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+            }
+        }
+
+        scroll_body = scroll_body.child(blk_card);
     }
 
-    body = body.child(
-        text(format!("RECENT SESSIONS ({})", sessions.len()))
-            .font(mono(12.0, 700.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
-    );
+    let sid_share = sess.id.clone();
+    let sid_del = sess.id.clone();
+    let mut footer = col()
+        .w_full()
+        .pt(8.0)
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE));
 
-    if sessions.is_empty() {
-        body = body.child(
-            text("No completed sessions yet — start today's workout to log your first session.")
-                .font(sans(13.0, 400.0))
-                .color(Color::srgb(TEXT_SECONDARY))
+    if let Some(fb) = &s.share_feedback {
+        footer = footer.child(
+            text(fb.clone())
+                .font(mono(12.0, 500.0))
+                .color(Color::srgb(STATE_READY))
                 .wrap(),
         );
-    } else {
-        for sess in sessions.iter().take(12) {
-            let loc_name = s
-                .locations
-                .iter()
-                .find(|l| l.id == sess.location_id)
-                .map(|l| l.name.as_str())
-                .unwrap_or(&sess.location_id);
-            body = body.child(
-                row()
-                    .w_full()
-                    .px(10.0)
-                    .py(10.0)
-                    .gap(8.0)
-                    .radius(6.0)
-                    .fill(Color::srgb(BG_RECESS))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(split_label(sess.chosen_split))
-                                    .font(sans(15.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY))
-                                    .wrap(),
-                            )
-                            .child(
-                                text(format!("{loc_name} · {}m budget", sess.target_duration_min))
-                                    .font(mono(12.0, 500.0))
-                                    .color(Color::srgb(TEXT_SECONDARY))
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        text(sess.status.to_uppercase())
-                            .font(mono(11.0, 700.0))
-                            .color(Color::srgb(STATE_READY)),
-                    ),
-            );
-        }
     }
 
-    modal_shell("history_sheet", "History & Strength", insets, body)
+    footer = footer
+        .child(
+            keycap(
+                "session_share_openset_btn",
+                "SHARE OPENSET v1 JSON",
+                false,
+                52.0,
+            )
+            .w_full()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.share_session_openset(&sid_share, "session_share_openset_btn", tx);
+            }),
+        )
+        .child(
+            el().key("session_delete_btn")
+                .role("button")
+                .label("Delete session")
+                .focusable(true)
+                .w_full()
+                .h(52.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.request_delete_session(sid_del.clone(), tx);
+                })
+                .child(
+                    text("DELETE SESSION")
+                        .font(mono(14.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
+                ),
+        );
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(scroll_body)
+        .child(footer);
+
+    modal_shell_with_close_label(
+        "session_detail_sheet",
+        split_label(sess.chosen_split),
+        "Back",
+        insets,
+        body,
+    )
+}
+
+fn confirm_delete_session_sheet(
+    s: &State,
+    session_id: &str,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let detail = s.store.get_session_detail(session_id).ok().flatten();
+    let (split_name, set_count) = match detail {
+        Some((sess, _, sets)) => {
+            let n = sets
+                .iter()
+                .filter(|ws| ws.set_kind != anyset_domain::SetKind::Warmup)
+                .count();
+            (split_label(sess.chosen_split).to_string(), n)
+        }
+        None => ("Session".to_string(), 0),
+    };
+
+    let sid_confirm = session_id.to_string();
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Delete this session? Logged sets will be removed and Today's recovery will recalculate.")
+                .font(sans(14.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .justify_between()
+                .items_center()
+                .child(
+                    text(split_name)
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(format!(
+                        "{set_count} {}",
+                        if set_count == 1 { "set" } else { "sets" }
+                    ))
+                    .font(mono(13.0, 600.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            keycap("cancel_delete_session_btn", "KEEP SESSION", false, 52.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.dismiss_current_overlay(tx);
+                }),
+        )
+        .child(
+            el().key("confirm_delete_session_btn")
+                .role("button")
+                .label("Confirm delete session")
+                .focusable(true)
+                .w_full()
+                .h(52.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.confirm_delete_session(&sid_confirm, now_ms, tx);
+                })
+                .child(
+                    text("DELETE SESSION")
+                        .font(mono(14.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
+                ),
+        );
+
+    bottom_sheet("confirm_delete_session_sheet", "Delete session?", insets, body)
 }
 
 fn vision_scan_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {

@@ -184,3 +184,92 @@ pub fn best_exercise_e1rm_lb(exercise_id: &str, history: &[WorkoutSet]) -> Optio
     }
     best
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExerciseTrendSummary {
+    pub exercise_id: String,
+    pub latest_e1rm_lb: f32,
+    pub best_e1rm_lb: f32,
+    pub delta_30d_lb: Option<f32>,
+    pub last_performed_at: i64,
+    /// Chronological (oldest -> newest) best-set e1RM points for up to the last 8 sessions.
+    pub points_lb: Vec<f32>,
+}
+
+/// Groups completed non-warmup sets for `exercise_id` by day bucket (`completed_at / 86_400`),
+/// computes each exposure's best Epley e1RM, and returns a chronological trend summary.
+pub fn compute_exercise_trend(
+    exercise_id: &str,
+    history: &[WorkoutSet],
+    now_epoch_sec: i64,
+) -> Option<ExerciseTrendSummary> {
+    let mut by_day: std::collections::BTreeMap<i64, (i64, f32)> = std::collections::BTreeMap::new();
+
+    for set in history {
+        if set.exercise_id != exercise_id || set.set_kind == SetKind::Warmup {
+            continue;
+        }
+        let Some(completed_at) = set.completed_at else {
+            continue;
+        };
+        let (Some(w), Some(r)) = (set.actual_weight_lb, set.actual_reps) else {
+            continue;
+        };
+        let e1rm = estimate_e1rm_epley(w, r, set.actual_rir.unwrap_or(2.0));
+        if e1rm <= 0.0 {
+            continue;
+        }
+        let day_bucket = completed_at.div_euclid(86_400);
+        by_day
+            .entry(day_bucket)
+            .and_modify(|(ts, best)| {
+                if completed_at > *ts {
+                    *ts = completed_at;
+                }
+                if e1rm > *best {
+                    *best = e1rm;
+                }
+            })
+            .or_insert((completed_at, e1rm));
+    }
+
+    if by_day.is_empty() {
+        return None;
+    }
+
+    let exposures: Vec<(i64, f32)> = by_day.into_values().collect();
+    let best_e1rm_lb = exposures
+        .iter()
+        .map(|(_, e)| *e)
+        .fold(0.0f32, f32::max);
+    let &(last_performed_at, latest_e1rm_lb) = exposures.last()?;
+
+    let window_start = now_epoch_sec - 30 * 86_400;
+    let delta_30d_lb = if exposures.len() >= 2 && last_performed_at >= window_start {
+        let in_window: Vec<(i64, f32)> = exposures
+            .iter()
+            .copied()
+            .filter(|(ts, _)| *ts >= window_start && *ts <= now_epoch_sec)
+            .collect();
+        if in_window.len() >= 2 {
+            Some(in_window.last().unwrap().1 - in_window.first().unwrap().1)
+        } else {
+            let prev = exposures[exposures.len() - 2].1;
+            Some(latest_e1rm_lb - prev)
+        }
+    } else {
+        None
+    };
+
+    let start_idx = exposures.len().saturating_sub(8);
+    let points_lb = exposures[start_idx..].iter().map(|(_, e)| *e).collect();
+
+    Some(ExerciseTrendSummary {
+        exercise_id: exercise_id.to_string(),
+        latest_e1rm_lb,
+        best_e1rm_lb,
+        delta_30d_lb,
+        last_performed_at,
+        points_lb,
+    })
+}

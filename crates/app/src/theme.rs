@@ -160,6 +160,67 @@ pub fn recessed_well() -> El {
         .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
 }
 
+/// Compact pure-Rune e1RM bar chart (`values` chronological oldest -> newest).
+/// Zero decorative gradients or curves — solid instrument bars inside a `BG_RECESS` well.
+pub fn e1rm_bar_sparkline(values: &[f32], height: f32, bar_width: f32) -> El {
+    let inner_h = height.max(12.0);
+    let pad_x = if bar_width >= 10.0 { 8.0 } else { 4.0 };
+    let pad_y = if bar_width >= 10.0 { 6.0 } else { 4.0 };
+    let gap = if bar_width >= 10.0 { 5.0 } else { 3.0 };
+
+    let min = values
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max = values
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let is_flat = !min.is_finite() || !max.is_finite() || (max - min).abs() < 0.01;
+    let floor = min * 0.9;
+    let range = (max - floor).max(1.0);
+
+    let last_idx = values.len().saturating_sub(1);
+    let latest_rising = values.len() >= 2 && values[last_idx] >= values[last_idx - 1];
+
+    let mut bars = row()
+        .h(inner_h)
+        .gap(gap)
+        .items_end();
+
+    for (idx, &val) in values.iter().enumerate() {
+        let norm = if is_flat {
+            0.62
+        } else {
+            ((val - floor) / range).clamp(0.18, 1.0)
+        };
+        let bar_h = (inner_h * norm).max(4.0);
+        let fill_col = if idx == last_idx {
+            if latest_rising {
+                STATE_READY
+            } else {
+                TEXT_PRIMARY
+            }
+        } else {
+            TEXT_SECONDARY
+        };
+        bars = bars.child(
+            el().w(bar_width)
+                .h(bar_h)
+                .radius(2.0)
+                .fill(Color::srgb(fill_col)),
+        );
+    }
+
+    el().px(pad_x)
+        .py(pad_y)
+        .radius(4.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .center()
+        .child(bars)
+}
+
 /// Segmented set/round progress rail (`1..=total`, active highlighted in Safety Orange or custom).
 pub fn segmented_rail(current_1based: usize, total: usize, active_color: u32) -> El {
     let count = total.max(1);
