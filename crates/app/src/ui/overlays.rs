@@ -3,7 +3,7 @@
 //! Mid-Block Swap Sheet, RIR Help, and Location Picker.
 
 use anyset_android_bridge::RestAlertMode;
-use anyset_domain::{EquipmentConstraint, ExecutionMode};
+use anyset_domain::{EquipmentConstraint, ExercisePreference, ExecutionMode};
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
 use crate::app::{
@@ -503,16 +503,16 @@ fn info_sheet(
         (Some(b_idx), Some(s_idx)) => {
             if let Some(a) = &s.active {
                 let blk = a.blocks.get(b_idx);
-                (
-                    blk.and_then(|b| b.slots.get(s_idx)),
-                    blk.map(|b| b.total_rounds),
-                )
+                let slot = blk
+                    .and_then(|b| b.slots.get(s_idx))
+                    .filter(|p| p.exercise_id == exercise_id);
+                (slot, slot.and(blk.map(|b| b.total_rounds)))
             } else {
                 let blk = s.plan.blocks.get(b_idx);
-                (
-                    blk.and_then(|b| b.exercises.get(s_idx)),
-                    blk.map(|b| b.sets),
-                )
+                let slot = blk
+                    .and_then(|b| b.exercises.get(s_idx))
+                    .filter(|p| p.exercise_id == exercise_id);
+                (slot, slot.and(blk.map(|b| b.sets)))
             }
         }
         _ => (None, None),
@@ -536,6 +536,85 @@ fn info_sheet(
             name,
             format!("MUSCLES: {muscles_str}"),
         ));
+
+    // Per-exercise preference controls (Favorite / Dislike / Exclude) — 48dp tactile keycaps
+    let cur_pref = s.exercise_preferences.get(exercise_id).copied();
+    let pref_keycap = |key: &'static str,
+                       label: &'static str,
+                       active: bool,
+                       accent_hex: u32,
+                       ex_id: String,
+                       pref: ExercisePreference| {
+        let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+        let border = if active { accent_hex } else { KEYCAP_LIP };
+        let bottom_lip = if active { 1.0 } else { 3.0 };
+        let text_col = if active { accent_hex } else { TEXT_PRIMARY };
+        el().key(key)
+            .role("button")
+            .label(if active {
+                format!("{label} (active — tap to clear)")
+            } else {
+                label.to_string()
+            })
+            .focusable(true)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(48.0)
+            .px(6.0)
+            .radius(6.0)
+            .fill(Color::srgb(fill))
+            .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+            .center()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.set_exercise_preference(&ex_id, pref, now_ms, tx);
+            })
+            .child(
+                text(label)
+                    .font(sans(13.0, 700.0))
+                    .color(Color::srgb(text_col)),
+            )
+    };
+
+    body = body.child(
+        row()
+            .key("info_pref_bar")
+            .w_full()
+            .gap(8.0)
+            .child(pref_keycap(
+                "pref_favorite_btn",
+                "Favorite",
+                cur_pref == Some(ExercisePreference::Favorite),
+                STATE_READY,
+                exercise_id.to_string(),
+                ExercisePreference::Favorite,
+            ))
+            .child(pref_keycap(
+                "pref_dislike_btn",
+                "Dislike",
+                cur_pref == Some(ExercisePreference::Disliked),
+                SOLAR_YELLOW,
+                exercise_id.to_string(),
+                ExercisePreference::Disliked,
+            ))
+            .child(pref_keycap(
+                "pref_exclude_btn",
+                "Exclude",
+                cur_pref == Some(ExercisePreference::Excluded),
+                STATE_FATIGUED,
+                exercise_id.to_string(),
+                ExercisePreference::Excluded,
+            )),
+    );
+
+    if cur_pref == Some(ExercisePreference::Excluded) {
+        body = body.child(
+            text("Excluded from Today's plans and Swap suggestions (tap again to restore).")
+                .key("pref_excluded_note")
+                .font(sans(12.0, 500.0))
+                .color(Color::srgb(STATE_FATIGUED))
+                .wrap(),
+        );
+    }
 
     // Overview metadata well: movement pattern, required equipment, and today's planned target
     if spec.is_some() || prescribed.is_some() {
@@ -885,17 +964,19 @@ fn info_sheet(
     }
 
     if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
-        body = body.child(
-            keycap("info_swap_btn", "Swap This Exercise", false, 44.0)
-                .w_full()
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    st.overlay = Overlay::Swap {
-                        block_idx: b_idx,
-                        slot_idx: s_idx,
-                    };
-                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                }),
-        );
+        if prescribed.is_some() {
+            body = body.child(
+                keycap("info_swap_btn", "Swap This Exercise", false, 48.0)
+                    .w_full()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.overlay = Overlay::Swap {
+                            block_idx: b_idx,
+                            slot_idx: s_idx,
+                        };
+                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                    }),
+            );
+        }
     }
 
     body = body.child(
@@ -914,30 +995,68 @@ fn info_sheet(
 
 fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: SafeInsets) -> El {
     let candidates = s.swap_candidates(block_idx, slot_idx);
+    let excluded_hidden = s.excluded_swap_count(block_idx, slot_idx);
+    let prefer_mode = s.swap_prefer_mode;
+
+    let mode_toggle = row()
+        .key("swap_mode_toggle")
+        .w_full()
+        .gap(8.0)
+        .child(
+            keycap("swap_mode_today", "Just Today", !prefer_mode, 48.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.set_swap_prefer_mode(false, tx)),
+        )
+        .child(
+            keycap("swap_mode_prefer", "Prefer From Now On", prefer_mode, 48.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .on_press(|st: &mut State, tx: &mut Tx| st.set_swap_prefer_mode(true, tx)),
+        );
+
+    let mut content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(mode_toggle)
+        .child(
+            text(if prefer_mode {
+                "Picking a lift swaps it now and marks it Favorite for future automatic plans."
+            } else {
+                "Mid-block swaps keep already-logged sets credited to their original exercise."
+            })
+            .font(sans(12.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+        );
+
     let mut list = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .scroll(ScrollSpec::default())
-        .child(
-            text("Mid-block swaps keep already-logged sets credited to their original exercise.")
-                .font(sans(12.0, 400.0))
-                .color(Color::srgb(TEXT_SECONDARY))
-                .wrap(),
-        );
+        .scroll(ScrollSpec::default());
 
     if candidates.is_empty() {
         list = list.child(
-            text("No other same-pattern exercises available with your current location equipment.")
-                .font(sans(14.0, 500.0))
-                .color(Color::srgb(TEXT_PRIMARY))
-                .wrap(),
+            text(if excluded_hidden > 0 {
+                "All alternatives for this pattern are excluded. Clear exclusions in Exercise Info to restore options."
+            } else {
+                "No other same-pattern exercises available with your current location equipment."
+            })
+            .font(sans(14.0, 500.0))
+            .color(Color::srgb(TEXT_PRIMARY))
+            .wrap(),
         );
     } else {
         for (idx, cand) in candidates.into_iter().enumerate() {
             let ex_id = cand.exercise_id.clone();
             let spec = s.catalog.get(&ex_id);
+            let pref = s.exercise_preferences.get(&ex_id).copied();
             let thumb = s.assets.exercise_start_image(spec, &ex_id, 48.0, scale);
             let thumb_code = exercise_fallback_code(&cand.name);
             let thumb_alt = format!("{} illustration", cand.name);
@@ -953,6 +1072,57 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                 format!("{}-{} reps", cand.prescribed.reps_min, cand.prescribed.reps_max)
             };
 
+            let mut badges = row().gap(6.0).items_center();
+            let mut has_badge = false;
+            if pref == Some(ExercisePreference::Favorite) {
+                has_badge = true;
+                badges = badges.child(
+                    text("FAVORITE")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
+                );
+            }
+            if cand.avoids_cap {
+                has_badge = true;
+                badges = badges.child(
+                    text("AVOIDS CAP")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
+                );
+            }
+            if pref == Some(ExercisePreference::Disliked) {
+                has_badge = true;
+                badges = badges.child(
+                    text("DISLIKED")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                );
+            }
+
+            let mut meta = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(cand.name)
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                )
+                .child(
+                    text(target_str)
+                        .font(mono(12.0, 600.0))
+                        .color(Color::srgb(if cand.avoids_cap {
+                            STATE_READY
+                        } else {
+                            TEXT_SECONDARY
+                        }))
+                        .wrap(),
+                );
+            if has_badge {
+                meta = meta.child(badges);
+            }
+
             let ex_id_info = ex_id.clone();
             list = list.child(
                 row()
@@ -960,7 +1130,7 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                     .w_full()
                     .px(10.0)
                     .py(10.0)
-                    .gap(10.0)
+                    .gap(8.0)
                     .radius(6.0)
                     .fill(Color::srgb(BG_RECESS))
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
@@ -971,41 +1141,17 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                         thumb.as_ref(),
                         thumb_code,
                         thumb_alt,
-                        48.0,
+                        44.0,
                     ))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(cand.name)
-                                    .font(sans(15.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY))
-                                    .wrap(),
-                            )
-                            .child(
-                                text(if cand.avoids_cap {
-                                    format!("{target_str} · AVOIDS CAP")
-                                } else {
-                                    target_str
-                                })
-                                .font(mono(12.0, 600.0))
-                                .color(Color::srgb(if cand.avoids_cap {
-                                    STATE_READY
-                                } else {
-                                    TEXT_SECONDARY
-                                }))
-                                .wrap(),
-                            ),
-                    )
+                    .child(meta)
                     .child(
                         row()
                             .gap(6.0)
                             .items_center()
                             .child(
-                                keycap(format!("swap_info_{idx}"), "Info", false, 40.0).on_press(
-                                    move |st: &mut State, tx: &mut Tx| {
+                                keycap(format!("swap_info_{idx}"), "Info", false, 48.0)
+                                    .px(10.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
                                         st.open_exercise_info(
                                             ex_id_info.clone(),
                                             None,
@@ -1016,22 +1162,38 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                                             },
                                             tx,
                                         );
-                                    },
-                                ),
+                                    }),
                             )
                             .child(
-                                keycap(format!("swap_pick_{idx}"), "Use", false, 40.0).on_press(
-                                    move |st: &mut State, tx: &mut Tx| {
+                                keycap(format!("swap_pick_{idx}"), "Use", false, 48.0)
+                                    .px(12.0)
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
                                         st.apply_swap(block_idx, slot_idx, &ex_id, tx);
-                                    },
-                                ),
+                                    }),
                             ),
                     ),
             );
         }
     }
 
-    modal_shell("swap_sheet", "Swap Exercise", insets, list)
+    content = content.child(list);
+
+    if excluded_hidden > 0 {
+        let noun = if excluded_hidden == 1 {
+            "exercise"
+        } else {
+            "exercises"
+        };
+        content = content.child(
+            text(format!("{excluded_hidden} excluded {noun} hidden"))
+                .key("swap_excluded_footer")
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    }
+
+    modal_shell("swap_sheet", "Swap Exercise", insets, content)
 }
 
 fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
@@ -1912,6 +2074,42 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         .child(
             primary_cta("settings_sync_now_btn", "SYNC OUTBOX NOW", false)
                 .on_press(|st: &mut State, tx: &mut Tx| st.trigger_sync(tx)),
+        )
+        .child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .child(
+                    text("TRAINING")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    keycap(
+                        "pref_advanced_lifts_toggle",
+                        if s.include_advanced_lifts {
+                            "Include Advanced Lifts in Auto-Picks: ON"
+                        } else {
+                            "Include Advanced Lifts in Auto-Picks: OFF"
+                        },
+                        s.include_advanced_lifts,
+                        48.0,
+                    )
+                    .w_full()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.toggle_include_advanced_lifts(now_ms, tx);
+                    }),
+                )
+                .child(
+                    text("Adds Olympic lifts, pistol squats, and high-skill moves to automatic plans")
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
         )
         .child(workout_timer_display_controls(s, now_ms))
         .child(

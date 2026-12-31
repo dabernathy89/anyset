@@ -475,12 +475,35 @@ pub struct MuscleContribution {
     pub weight: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPickTier {
+    /// Curated 60-100 mainstream strength lifts eligible for automatic workout picks.
+    Mainstream,
+    /// High-skill / advanced lifts (e.g., pistol squats, muscle-ups, barbell behind-the-neck,
+    /// Olympic lifts, dragon flags) — eligible for auto-pick ONLY when user opts in.
+    Advanced,
+    /// Default for non-curated RepDB entries, static holds, balance drills, and rehab moves:
+    /// excluded from automatic picks, always available via Swap & Search (or if user Favorites).
+    #[default]
+    ManualOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExercisePreference {
+    Favorite,
+    Disliked,
+    Excluded,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExerciseSpec {
     pub id: String,
     pub name: String,
     pub category: ExerciseCategory,
     pub pattern: MovementPattern,
+    pub auto_pick_tier: AutoPickTier,
     pub is_compound: bool,
     pub is_unilateral: bool,
     pub is_bodyweight: bool,

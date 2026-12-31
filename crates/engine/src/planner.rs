@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use anyset_catalog::ExerciseCatalog;
+use anyset_catalog::{ExerciseCatalog, is_excluded_auto_pick_slug_or_name};
 use anyset_domain::{
-    ExerciseCategory, ExerciseSpec, ExecutionMode, LocationEquipment, MuscleGroup, SplitKind,
-    WorkoutSet,
+    AutoPickTier, ExerciseCategory, ExercisePreference, ExerciseSpec, ExecutionMode,
+    LocationEquipment, MovementPattern, MuscleGroup, SetKind, SplitKind, WorkoutSet,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,9 @@ pub struct PlanRequest<'a> {
     pub include_cardio: bool,
     pub include_stretch: bool,
     pub allow_supersets: bool,
+    pub exercise_preferences: &'a HashMap<String, ExercisePreference>,
+    pub include_advanced_lifts: bool,
+    pub now_epoch_sec: i64,
 }
 
 pub fn exercise_available(ex: &ExerciseSpec, location_equipment: &[LocationEquipment]) -> bool {
@@ -210,6 +213,7 @@ fn plan_plyo_primer(
         .all()
         .filter(|ex| {
             ex.category == ExerciseCategory::Plyometrics
+                && req.exercise_preferences.get(&ex.id) != Some(&ExercisePreference::Excluded)
                 && exercise_available(ex, req.location_equipment)
         })
         .collect();
@@ -342,6 +346,7 @@ fn plan_cardio_finisher(
         .all()
         .filter(|ex| {
             !exclude_ids.contains(&ex.id)
+                && req.exercise_preferences.get(&ex.id) != Some(&ExercisePreference::Excluded)
                 && exercise_available(ex, req.location_equipment)
                 && (ex.category == ExerciseCategory::Cardio
                     || matches!(
@@ -504,62 +509,163 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         .round()
         .max(15.0) as u16;
 
-    // Filter candidate exercises to current location + split
-    let mut candidates: Vec<(&ExerciseSpec, f32)> = catalog
-        .all()
-        .filter(|ex| {
-            if reserved_ids.contains(&ex.id) {
-                return false;
-            }
-            let cat_ok = if chosen_split == SplitKind::Conditioning {
-                matches!(
-                    ex.category,
-                    ExerciseCategory::Cardio
-                        | ExerciseCategory::Plyometrics
-                        | ExerciseCategory::Strength
-                )
-            } else {
-                ex.category == ExerciseCategory::Strength
-            };
-            cat_ok
-                && exercise_available(ex, req.location_equipment)
-                && (chosen_split == SplitKind::Conditioning
-                    || ex
-                        .primary_muscles()
-                        .any(|m| muscle_matches_split(m, chosen_split)))
-        })
-        .map(|ex| {
-            let muscle_score: f32 = if ex.muscles.is_empty() {
-                5.0
-            } else {
-                ex.muscles
-                    .iter()
-                    .filter(|c| muscle_matches_split(c.muscle, chosen_split))
-                    .map(|c| {
-                        let st = req.recovery.muscles.get(&c.muscle);
-                        let due = st.map(|s| s.due_score).unwrap_or(5.0);
-                        let ready = st.map(|s| s.readiness).unwrap_or(0.8);
-                        c.weight * (due + 2.0 * ready)
-                    })
-                    .sum()
-            };
-            let compound_bonus = if ex.is_compound { 1.35 } else { 1.0 };
-            let curated_bonus = if !ex.cap_escalation_chain.is_empty() { 1.15 } else { 1.0 };
-            let conditioning_bonus = if chosen_split == SplitKind::Conditioning
-                && (matches!(
-                    ex.category,
-                    ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
-                ) || is_conditioning_equipment(ex.primary_equipment.as_str()))
-            {
-                2.2
-            } else {
-                1.0
-            };
-            (ex, muscle_score * compound_bonus * curated_bonus * conditioning_bonus)
-        })
-        .collect();
+    // Build recent history lookups for 6-8 week staple compound stability and accessory rotation.
+    let mut last_used_by_ex: HashMap<&str, i64> = HashMap::new();
+    let mut newest_acc_by_pattern: HashMap<MovementPattern, (&str, i64)> = HashMap::new();
+    for ws in req.history {
+        let Some(ts) = ws.completed_at else {
+            continue;
+        };
+        if ws.set_kind == SetKind::Warmup || ts > req.now_epoch_sec {
+            continue;
+        }
+        let age_sec = req.now_epoch_sec - ts;
+        if age_sec > 56 * 86_400 {
+            continue;
+        }
+        last_used_by_ex
+            .entry(ws.exercise_id.as_str())
+            .and_modify(|prev| {
+                if ts > *prev {
+                    *prev = ts;
+                }
+            })
+            .or_insert(ts);
 
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        if age_sec <= 10 * 86_400 {
+            if let Some(ex) = catalog.get(&ws.exercise_id) {
+                if !ex.is_compound {
+                    newest_acc_by_pattern
+                        .entry(ex.pattern)
+                        .and_modify(|prev| {
+                            if ts > prev.1 {
+                                *prev = (ws.exercise_id.as_str(), ts);
+                            }
+                        })
+                        .or_insert((ws.exercise_id.as_str(), ts));
+                }
+            }
+        }
+    }
+
+    let collect_candidates = |allow_fallback: bool| -> Vec<(&ExerciseSpec, f32)> {
+        let mut out: Vec<(&ExerciseSpec, f32)> = catalog
+            .all()
+            .filter(|ex| {
+                if reserved_ids.contains(&ex.id) {
+                    return false;
+                }
+                let pref = req.exercise_preferences.get(&ex.id).copied();
+                if pref == Some(ExercisePreference::Excluded) {
+                    return false;
+                }
+                let cat_ok = if chosen_split == SplitKind::Conditioning {
+                    matches!(
+                        ex.category,
+                        ExerciseCategory::Cardio
+                            | ExerciseCategory::Plyometrics
+                            | ExerciseCategory::Strength
+                    )
+                } else {
+                    ex.category == ExerciseCategory::Strength
+                };
+                if !cat_ok {
+                    return false;
+                }
+                // Gate automatic strength picks to curated Mainstream allowlist
+                // (+ opt-in Advanced + user-Favorited exercises).
+                if chosen_split != SplitKind::Conditioning && ex.category == ExerciseCategory::Strength {
+                    let tier_ok = ex.auto_pick_tier == AutoPickTier::Mainstream
+                        || (req.include_advanced_lifts
+                            && ex.auto_pick_tier == AutoPickTier::Advanced)
+                        || pref == Some(ExercisePreference::Favorite);
+                    if !tier_ok {
+                        if !allow_fallback {
+                            return false;
+                        }
+                        if is_excluded_auto_pick_slug_or_name(&ex.id, &ex.name) {
+                            return false;
+                        }
+                    }
+                }
+                exercise_available(ex, req.location_equipment)
+                    && (chosen_split == SplitKind::Conditioning
+                        || ex
+                            .primary_muscles()
+                            .any(|m| muscle_matches_split(m, chosen_split)))
+            })
+            .map(|ex| {
+                let muscle_score: f32 = if ex.muscles.is_empty() {
+                    5.0
+                } else {
+                    ex.muscles
+                        .iter()
+                        .filter(|c| muscle_matches_split(c.muscle, chosen_split))
+                        .map(|c| {
+                            let st = req.recovery.muscles.get(&c.muscle);
+                            let due = st.map(|s| s.due_score).unwrap_or(5.0);
+                            let ready = st.map(|s| s.readiness).unwrap_or(0.8);
+                            c.weight * (due + 2.0 * ready)
+                        })
+                        .sum()
+                };
+                let pref = req.exercise_preferences.get(&ex.id).copied();
+                let pref_mult = match pref {
+                    Some(ExercisePreference::Favorite) => 1.65,
+                    Some(ExercisePreference::Disliked) => 0.45,
+                    _ => 1.0,
+                };
+                // 6-8 week staple compound stability vs. accessory-only rotation
+                let rotation_mult = if ex.is_compound {
+                    if last_used_by_ex.contains_key(ex.id.as_str())
+                        && pref != Some(ExercisePreference::Disliked)
+                    {
+                        1.22
+                    } else {
+                        1.0
+                    }
+                } else if pref != Some(ExercisePreference::Favorite)
+                    && newest_acc_by_pattern
+                        .get(&ex.pattern)
+                        .is_some_and(|(newest_id, _)| *newest_id == ex.id.as_str())
+                {
+                    0.72
+                } else {
+                    1.0
+                };
+                let compound_bonus = if ex.is_compound { 1.35 } else { 1.0 };
+                let curated_bonus = if !ex.cap_escalation_chain.is_empty() { 1.15 } else { 1.0 };
+                let conditioning_bonus = if chosen_split == SplitKind::Conditioning
+                    && (matches!(
+                        ex.category,
+                        ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
+                    ) || is_conditioning_equipment(ex.primary_equipment.as_str()))
+                {
+                    2.2
+                } else {
+                    1.0
+                };
+                (
+                    ex,
+                    muscle_score
+                        * compound_bonus
+                        * curated_bonus
+                        * conditioning_bonus
+                        * pref_mult
+                        * rotation_mult,
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        out
+    };
+
+    // Primary pass uses curated Mainstream (+ opt-in Advanced + Favorites).
+    // Safety fallback only engages if a sparse gym yields zero mainstream candidates.
+    let mut candidates = collect_candidates(false);
+    if candidates.is_empty() && chosen_split != SplitKind::Conditioning {
+        candidates = collect_candidates(true);
+    }
 
     // Scale exercise count and per-muscle cap cleanly with the remaining main time budget
     let max_exercises: usize = match effective_main_min {
@@ -572,6 +678,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     let max_per_muscle: usize = match effective_main_min {
         0..=37 => 2,
         38..=59 => 3,
+        _ if chosen_split == SplitKind::Lower => 5,
         _ => 4,
     };
     let base_sets_for = |ex: &ExerciseSpec| -> u8 {
@@ -828,12 +935,15 @@ fn prescribe_for_history(
 }
 
 /// Ranks biomechanically similar exercises available at the current location for 1-tap swapping.
+/// Always allows `ManualOnly` and `Advanced` RepDB entries so users can manually choose any lift,
+/// while hard-filtering `Excluded` exercises and prioritizing `Favorite` and `Mainstream` options.
 pub fn rank_similar_swaps(
     catalog: &ExerciseCatalog,
     current: &ExerciseSpec,
     current_is_capped: bool,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    exercise_preferences: &HashMap<String, ExercisePreference>,
     limit: usize,
 ) -> Vec<SwapCandidate> {
     let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
@@ -841,6 +951,9 @@ pub fn rank_similar_swaps(
 
     for cand in catalog.by_pattern(current.pattern) {
         if cand.id == current.id || cand.category != current.category {
+            continue;
+        }
+        if exercise_preferences.get(&cand.id) == Some(&ExercisePreference::Excluded) {
             continue;
         }
         if !exercise_available(cand, location_equipment) {
@@ -869,12 +982,59 @@ pub fn rank_similar_swaps(
     out.sort_by(|a, b| {
         let a_chain = current.cap_escalation_chain.contains(&a.exercise_id);
         let b_chain = current.cap_escalation_chain.contains(&b.exercise_id);
+        let a_pref = exercise_preferences.get(&a.exercise_id).copied();
+        let b_pref = exercise_preferences.get(&b.exercise_id).copied();
+        let a_fav = a_pref == Some(ExercisePreference::Favorite);
+        let b_fav = b_pref == Some(ExercisePreference::Favorite);
+        let a_main = catalog
+            .get(&a.exercise_id)
+            .is_some_and(|e| e.auto_pick_tier == AutoPickTier::Mainstream);
+        let b_main = catalog
+            .get(&b.exercise_id)
+            .is_some_and(|e| e.auto_pick_tier == AutoPickTier::Mainstream);
+        let a_not_disliked = a_pref != Some(ExercisePreference::Disliked);
+        let b_not_disliked = b_pref != Some(ExercisePreference::Disliked);
         b_chain
             .cmp(&a_chain)
+            .then_with(|| b_fav.cmp(&a_fav))
+            .then_with(|| b_main.cmp(&a_main))
             .then_with(|| b.avoids_cap.cmp(&a.avoids_cap))
             .then_with(|| b.primary_overlap.total_cmp(&a.primary_overlap))
+            .then_with(|| b_not_disliked.cmp(&a_not_disliked))
             .then_with(|| a.name.cmp(&b.name))
     });
     out.truncate(limit);
     out
+}
+
+/// Counts same-pattern available exercises currently hidden from Swap by `Excluded` preference.
+pub fn count_excluded_swaps(
+    catalog: &ExerciseCatalog,
+    current: &ExerciseSpec,
+    location_equipment: &[LocationEquipment],
+    exercise_preferences: &HashMap<String, ExercisePreference>,
+) -> usize {
+    let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
+    catalog
+        .by_pattern(current.pattern)
+        .into_iter()
+        .filter(|cand| {
+            if cand.id == current.id || cand.category != current.category {
+                return false;
+            }
+            if exercise_preferences.get(&cand.id) != Some(&ExercisePreference::Excluded) {
+                return false;
+            }
+            if !exercise_available(cand, location_equipment) {
+                return false;
+            }
+            let cand_primary: HashSet<MuscleGroup> = cand.primary_muscles().collect();
+            let overlap = if cur_primary.is_empty() {
+                0.0
+            } else {
+                (cur_primary.intersection(&cand_primary).count() as f32) / (cur_primary.len() as f32)
+            };
+            overlap >= 0.5
+        })
+        .count()
 }
