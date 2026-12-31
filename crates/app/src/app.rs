@@ -218,6 +218,9 @@ pub struct ActiveWorkout {
     // Wall-clock rest / short-pause timers (doze/sleep proof)
     pub rest_started_at_ms: i64,
     pub rest_duration_sec: i32,
+    /// When Long Rest auto-advances at 0:00, records the deadline timestamp so the
+    /// Active Set session bar displays bone-white overrun (`+0:12`) until the set is logged.
+    pub rest_overrun_since_ms: Option<i64>,
     pub timer_id: u64,
     pub rest_alert_fired: bool,
     pub short_pause_burst: u8,
@@ -249,6 +252,11 @@ pub struct State {
     pub include_plyo: bool,
     pub include_cardio: bool,
     pub include_stretch: bool,
+    pub allow_supersets: bool,
+    pub default_target_rir: f32,
+    pub rest_auto_advance: bool,
+    pub rest_duration_scale: f32,
+    pub default_hands_free_myo_reps: bool,
     pub reacclimation_dismissed: bool,
     pub bypass_reacclimation: bool,
     pub plan: PlannedWorkout,
@@ -480,6 +488,30 @@ impl State {
         let include_plyo = bool_setting(&store, "include_plyo", false);
         let include_cardio = bool_setting(&store, "include_cardio", false);
         let include_stretch = bool_setting(&store, "include_stretch", false);
+        let allow_supersets = bool_setting(&store, "allow_supersets", true);
+        let default_target_rir = store
+            .get_setting("default_target_rir")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .map(normalize_target_rir)
+            .unwrap_or(2.0);
+        let target_duration_min = store
+            .get_setting("target_duration_min")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<u16>().ok())
+            .map(|m| m.clamp(20, 90))
+            .unwrap_or(45);
+        let rest_auto_advance = bool_setting(&store, "rest_auto_advance", false);
+        let rest_duration_scale = store
+            .get_setting("rest_duration_scale")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .map(normalize_rest_scale)
+            .unwrap_or(1.0);
+        let default_hands_free_myo_reps = bool_setting(&store, "hands_free_myo_reps", false);
         let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
 
         let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
@@ -489,13 +521,15 @@ impl State {
                 location_equipment: &location_equipment,
                 history: &history,
                 recovery: &recovery,
-                target_duration_min: 45,
+                target_duration_min,
                 split_override: None,
                 include_warmup,
                 include_plyo,
                 include_cardio,
                 include_stretch,
-                allow_supersets: true,
+                allow_supersets,
+                default_target_rir,
+                rest_duration_scale,
                 exercise_preferences: &exercise_preferences,
                 include_advanced_lifts,
                 bypass_reacclimation: false,
@@ -519,12 +553,17 @@ impl State {
             muscle_targets,
             history,
             recovery,
-            target_duration_min: 45,
+            target_duration_min,
             split_override: None,
             include_warmup,
             include_plyo,
             include_cardio,
             include_stretch,
+            allow_supersets,
+            default_target_rir,
+            rest_auto_advance,
+            rest_duration_scale,
+            default_hands_free_myo_reps,
             reacclimation_dismissed: false,
             bypass_reacclimation: false,
             plan,
@@ -751,7 +790,7 @@ impl State {
                             } else {
                                 TimerKind::LongRest
                             };
-                            Some((active.timer_id, kind, active.hands_free_myo_reps))
+                            Some((active.timer_id, kind, active.hands_free_myo_reps, end_ms))
                         } else {
                             None
                         }
@@ -762,7 +801,7 @@ impl State {
                 None
             };
 
-            if let Some((timer_id, kind, hands_free)) = alert_to_fire {
+            if let Some((timer_id, kind, hands_free, end_ms)) = alert_to_fire {
                 self.platform
                     .play_timer_alert(timer_id, kind, self.rest_alert_mode);
                 // iOS has no native alert bridge yet, so the completion pulse goes through Rune.
@@ -772,6 +811,25 @@ impl State {
                     tx.haptic(Haptic::Notify(HapticOutcome::Success));
                 } else if kind == TimerKind::ShortPause && (hands_free || ios_pulse) {
                     tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                }
+                if kind == TimerKind::LongRest && self.rest_auto_advance {
+                    if let Some(active) = &mut self.active {
+                        if let Some(blk) = active.blocks.get_mut(active.block_idx) {
+                            blk.current_round = (blk.current_round + 1).min(blk.total_rounds);
+                            blk.active_slot = 0;
+                        }
+                        active.phase = WorkoutPhase::ActiveSet;
+                        active.short_pause_burst = 0;
+                        active.station_started_at_ms = now_ms;
+                        active.rest_overrun_since_ms = Some(end_ms);
+                        active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                        Self::sync_inputs_for_current_slot(
+                            &self.catalog,
+                            &self.location_equipment,
+                            active,
+                        );
+                    }
+                    self.cancel_phase_timer();
                 }
                 changed = true;
             }
@@ -1259,7 +1317,9 @@ impl State {
                 include_plyo: self.include_plyo,
                 include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
-                allow_supersets: true,
+                allow_supersets: self.allow_supersets,
+                default_target_rir: self.default_target_rir,
+                rest_duration_scale: self.rest_duration_scale,
                 exercise_preferences: &self.exercise_preferences,
                 include_advanced_lifts: self.include_advanced_lifts,
                 bypass_reacclimation: self.bypass_reacclimation,
@@ -1346,8 +1406,56 @@ impl State {
     }
 
     pub fn set_duration(&mut self, mins: u16, now_ms: i64, tx: &mut Tx) {
-        self.target_duration_min = mins;
+        self.target_duration_min = mins.clamp(20, 90);
+        let _ = self
+            .store
+            .set_setting("target_duration_min", &self.target_duration_min.to_string());
         self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_allow_supersets(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.allow_supersets = !self.allow_supersets;
+        let _ = self
+            .store
+            .set_setting("allow_supersets", if self.allow_supersets { "1" } else { "0" });
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_default_target_rir(&mut self, rir: f32, now_ms: i64, tx: &mut Tx) {
+        self.default_target_rir = normalize_target_rir(rir);
+        let _ = self.store.set_setting(
+            "default_target_rir",
+            &format!("{}", self.default_target_rir.round() as u8),
+        );
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_rest_auto_advance(&mut self, tx: &mut Tx) {
+        self.rest_auto_advance = !self.rest_auto_advance;
+        let _ = self
+            .store
+            .set_setting("rest_auto_advance", if self.rest_auto_advance { "1" } else { "0" });
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_rest_duration_scale(&mut self, scale: f32, now_ms: i64, tx: &mut Tx) {
+        self.rest_duration_scale = normalize_rest_scale(scale);
+        let raw = format!("{:.2}", self.rest_duration_scale);
+        let trimmed = if raw == "1.00" { "1.0" } else { raw.as_str() };
+        let _ = self.store.set_setting("rest_duration_scale", trimmed);
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_default_hands_free_myo_reps(&mut self, tx: &mut Tx) {
+        self.default_hands_free_myo_reps = !self.default_hands_free_myo_reps;
+        let _ = self.store.set_setting(
+            "hands_free_myo_reps",
+            if self.default_hands_free_myo_reps { "1" } else { "0" },
+        );
         tx.haptic(Haptic::Selection);
     }
 
@@ -2014,9 +2122,10 @@ impl State {
             input_distance_m: 0.0,
             distance_step_m: 50.0,
             input_rpe: 8.0,
-            hands_free_myo_reps: false,
+            hands_free_myo_reps: self.default_hands_free_myo_reps,
             rest_started_at_ms: now_ms,
             rest_duration_sec: 120,
+            rest_overrun_since_ms: None,
             timer_id: 0,
             rest_alert_fired: false,
             short_pause_burst: 0,
@@ -2114,13 +2223,17 @@ impl State {
     }
 
     pub fn toggle_hands_free_myo_reps(&mut self, now_ms: i64, tx: &mut Tx) {
-        let in_short_pause = {
+        let (in_short_pause, new_val) = {
             let Some(active) = &mut self.active else {
                 return;
             };
             active.hands_free_myo_reps = !active.hands_free_myo_reps;
-            active.phase == WorkoutPhase::ShortPause
+            (active.phase == WorkoutPhase::ShortPause, active.hands_free_myo_reps)
         };
+        self.default_hands_free_myo_reps = new_val;
+        let _ = self
+            .store
+            .set_setting("hands_free_myo_reps", if new_val { "1" } else { "0" });
         if in_short_pause {
             self.sync_active_timer_update(now_ms);
         }
@@ -2312,9 +2425,10 @@ impl State {
             input_distance_m: 0.0,
             distance_step_m: 50.0,
             input_rpe: 8.0,
-            hands_free_myo_reps: false,
+            hands_free_myo_reps: self.default_hands_free_myo_reps,
             rest_started_at_ms: now_ms,
             rest_duration_sec: 90,
+            rest_overrun_since_ms: None,
             timer_id: 0,
             rest_alert_fired: false,
             short_pause_burst: 0,
@@ -2584,6 +2698,7 @@ impl State {
             rpe: if is_conditioning { Some(active.input_rpe) } else { None },
         });
         active.station_started_at_ms = now_ms;
+        active.rest_overrun_since_ms = None;
         active.last_logged_set_id = Some(set_id);
         active.last_logged_block_idx = Some(b_idx);
         active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
@@ -2637,6 +2752,7 @@ impl State {
                 return;
             };
             active.short_pause_burst = 0;
+            active.rest_overrun_since_ms = None;
             let Some(blk) = active.blocks.get_mut(active.block_idx) else {
                 return;
             };
@@ -2742,6 +2858,7 @@ impl State {
             }
             active.phase = WorkoutPhase::ActiveSet;
             active.short_pause_burst = 0;
+            active.rest_overrun_since_ms = None;
             active.station_started_at_ms = now_ms;
             active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
             Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
@@ -2779,6 +2896,7 @@ impl State {
                 active.block_idx = idx;
                 active.phase = WorkoutPhase::ActiveSet;
                 active.short_pause_burst = 0;
+                active.rest_overrun_since_ms = None;
                 active.station_started_at_ms = now_ms;
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
                 Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
@@ -2832,6 +2950,7 @@ impl State {
         let now_sec = now_ms / 1000;
         if let Some(active) = &mut self.active {
             active.phase = WorkoutPhase::ActiveSet;
+            active.rest_overrun_since_ms = None;
             active.timer_id = 0;
             active.rest_alert_fired = true;
             let session = WorkoutSession {
@@ -2916,6 +3035,7 @@ impl State {
             is_capped,
             &self.location_equipment,
             &self.history,
+            self.default_target_rir,
             &self.exercise_preferences,
             self.now_ms / 1000,
             self.bypass_reacclimation,
@@ -2945,6 +3065,7 @@ impl State {
                         alt,
                         &self.location_equipment,
                         &self.history,
+                        self.default_target_rir,
                         self.now_ms / 1000,
                         self.bypass_reacclimation,
                     );
@@ -2977,6 +3098,7 @@ impl State {
             spec,
             &self.location_equipment,
             &self.history,
+            self.default_target_rir,
             self.now_ms / 1000,
             self.bypass_reacclimation,
         );
@@ -3347,6 +3469,26 @@ fn round2_lb(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
 }
 
+fn normalize_target_rir(v: f32) -> f32 {
+    if v <= 1.5 {
+        1.0
+    } else if v >= 2.5 {
+        3.0
+    } else {
+        2.0
+    }
+}
+
+fn normalize_rest_scale(v: f32) -> f32 {
+    if v <= 0.87 {
+        0.75
+    } else if v >= 1.12 {
+        1.25
+    } else {
+        1.0
+    }
+}
+
 pub fn format_lb(v: f32) -> String {
     let r = round2_lb(v);
     if (r - r.round()).abs() < 0.005 {
@@ -3613,7 +3755,9 @@ pub fn start() {
                             include_plyo: s.include_plyo,
                             include_cardio: s.include_cardio,
                             include_stretch: false,
-                            allow_supersets: true,
+                            allow_supersets: s.allow_supersets,
+                            default_target_rir: s.default_target_rir,
+                            rest_duration_scale: s.rest_duration_scale,
                             exercise_preferences: &s.exercise_preferences,
                             include_advanced_lifts: s.include_advanced_lifts,
                             bypass_reacclimation: false,
@@ -3630,6 +3774,24 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("workout-overrun", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.rest_auto_advance = true;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now - 195_000, &mut tx);
+                if let Some(active) = s.active.as_mut() {
+                    active.cta_lock_until_ms = 0;
+                }
+                s.log_current_set(now - 150_000, &mut tx);
+                if let Some(active) = s.active.as_mut() {
+                    active.rest_started_at_ms =
+                        now - (active.rest_duration_sec as i64) * 1000 - 12_000;
+                }
+                s.poll_timers(now, &mut tx);
             }),
             ("today-reacclimation", |s| {
                 let now_sec = s.now_ms / 1000;
@@ -4039,7 +4201,9 @@ mod tests {
                     include_plyo: state.include_plyo,
                     include_cardio: state.include_cardio,
                     include_stretch: false,
-                    allow_supersets: true,
+                    allow_supersets: state.allow_supersets,
+                    default_target_rir: state.default_target_rir,
+                    rest_duration_scale: state.rest_duration_scale,
                     exercise_preferences: &state.exercise_preferences,
                     include_advanced_lifts: state.include_advanced_lifts,
                     bypass_reacclimation: false,
@@ -4134,6 +4298,8 @@ mod tests {
         rt.state.sync_url_input = TextEdit::new("https://anyset-api.example.workers.dev");
         rt.state.sync_user_input = TextEdit::new("demo-user");
         rt.frame(0.35);
+        rt.wheel(200.0, 500.0, -400.0);
+        rt.frame(0.38);
         tap(&mut rt, "settings_save_config_btn", 0.4);
         assert_eq!(
             rt.state.store.get_setting("sync_url").unwrap().as_deref(),
@@ -4358,9 +4524,11 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
-        // Open Sync & Export sheet and tap SYNC OUTBOX NOW
+        // Open Settings sheet, scroll down past Training Preferences, and tap SYNC OUTBOX NOW
         tap(&mut rt, "sync_settings_btn", 0.1);
         assert_eq!(rt.state.overlay, Overlay::Settings);
+        rt.wheel(200.0, 400.0, -600.0);
+        rt.frame(0.15);
         tap(&mut rt, "settings_sync_now_btn", 0.2);
         assert_eq!(rt.state.sync_status, SyncStatus::Syncing);
 
@@ -5819,6 +5987,199 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn training_preferences_persist_across_relaunch_and_affect_plan_and_swaps() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let db_path = std::env::temp_dir().join(format!(
+            "anyset-issue-21-{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        let store = LocalStore::open(&db_path, "test-device").expect("open temp sqlite");
+        let st = State::from_store_with_label_and_platform(
+            load_catalog(),
+            store,
+            base_ms,
+            "Temp SQLite".into(),
+            Box::new(RecordingPlatformBridge::default()),
+        );
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Open Settings, toggle all 5 preferences, close Settings, pick 60m duration on Today
+        tap(&mut rt, "sync_settings_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        tap(&mut rt, "pref_supersets_toggle", 0.15);
+        tap(&mut rt, "pref_rir_1", 0.2);
+        tap(&mut rt, "pref_rest_auto_advance_toggle", 0.25);
+        tap(&mut rt, "pref_rest_short", 0.3);
+        tap(&mut rt, "pref_hands_free_myo_toggle", 0.35);
+        tap(&mut rt, "overlay_close_btn", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        rt.wheel(200.0, 500.0, -900.0);
+        rt.frame(0.45);
+        tap(&mut rt, "dur_60", 0.5);
+        assert_eq!(rt.state.target_duration_min, 60);
+
+        // Verify narrow 360dp width has zero overflow on Settings sheet controls
+        let mut rt360 = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            env,
+        );
+        rt360.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt360.frame(0.0);
+        tap(&mut rt360, "sync_settings_btn", 0.1);
+        for key in [
+            "pref_supersets_toggle",
+            "pref_rir_3",
+            "pref_rest_auto_advance_toggle",
+            "pref_rest_ext",
+            "pref_hands_free_myo_toggle",
+            "pref_advanced_lifts_toggle",
+        ] {
+            let (kx, _ky) = rt360
+                .find(key)
+                .unwrap_or_else(|| panic!("expected key `{key}` in 360dp Settings"));
+            assert!(kx < 350.0, "key `{key}` overflowed 360dp viewport: x={kx}");
+        }
+
+        // Cold relaunch: open a brand-new State against the same temp SQLite file
+        drop(rt);
+        let reloaded_store = LocalStore::open(&db_path, "test-device").expect("reopen temp sqlite");
+        let reloaded = State::from_store_with_label_and_platform(
+            load_catalog(),
+            reloaded_store,
+            base_ms,
+            "Reloaded SQLite".into(),
+            Box::new(RecordingPlatformBridge::default()),
+        );
+        assert!(!reloaded.allow_supersets);
+        assert_eq!(reloaded.default_target_rir, 1.0);
+        assert!(reloaded.rest_auto_advance);
+        assert!((reloaded.rest_duration_scale - 0.75).abs() < 0.01);
+        assert!(reloaded.default_hands_free_myo_reps);
+        assert_eq!(reloaded.target_duration_min, 60);
+
+        assert!(!reloaded.plan.blocks.is_empty());
+        assert!(
+            reloaded
+                .plan
+                .blocks
+                .iter()
+                .all(|b| b.execution_mode != ExecutionMode::Superset),
+            "reloaded plan must not contain supersets"
+        );
+        for blk in &reloaded.plan.blocks {
+            for ex in &blk.exercises {
+                assert_eq!(ex.target_rir, 1.0);
+            }
+        }
+
+        // Verify swap candidates and apply_swap inherit default_target_rir = 1.0
+        let swaps = reloaded.swap_candidates(0, 0);
+        assert!(!swaps.is_empty());
+        for cand in &swaps {
+            assert_eq!(cand.prescribed.target_rir, 1.0);
+        }
+
+        let mut rt2 = Runtime::new(reloaded, view::view, (412.0, 915.0), env);
+        rt2.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt2.frame(0.0);
+        let swap_id = swaps[0].exercise_id.clone();
+        rt2.state.apply_swap(0, 0, &swap_id, &mut Tx::default());
+        assert_eq!(rt2.state.plan.blocks[0].exercises[0].target_rir, 1.0);
+
+        // Starting workout initializes hands_free_myo_reps from default
+        tap(&mut rt2, "start_workout_btn", 0.1);
+        assert!(rt2.state.active.as_ref().unwrap().hands_free_myo_reps);
+
+        // Toggling hands-free during workout also persists the default
+        rt2.state.toggle_hands_free_myo_reps(base_ms, &mut Tx::default());
+        assert!(!rt2.state.default_hands_free_myo_reps);
+        assert_eq!(
+            rt2.state.store.get_setting("hands_free_myo_reps").unwrap().as_deref(),
+            Some("0")
+        );
+
+        drop(rt2);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn long_rest_auto_advances_at_zero_and_shows_overrun_in_session_bar() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        let _ = recorder.take_calls();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Enable rest_auto_advance and start Push workout without warm-up
+        rt.state.toggle_rest_auto_advance(&mut Tx::default());
+        assert!(rt.state.rest_auto_advance);
+        tap(&mut rt, "split_push", 0.1);
+        tap(&mut rt, "toggle_warmup", 0.15);
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        let _ = recorder.take_calls();
+
+        // Log Set 1 -> enters LongRest
+        let log_ms = base_ms + 2_000;
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(log_ms as u64));
+        rt.frame(0.25);
+        tap(&mut rt, "log_set_btn", 0.3);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 1);
+
+        // Advance past rest end by 12s -> poll_timers fires alert, auto-advances to Set 2, cancels timer
+        let rest_start_ms = rt.state.active.as_ref().unwrap().rest_started_at_ms;
+        let rest_dur_ms = (rt.state.active.as_ref().unwrap().rest_duration_sec as i64) * 1000;
+        let end_ms = rest_start_ms + rest_dur_ms;
+        let over_ms = end_ms + 12_000;
+        let _ = recorder.take_calls();
+
+        assert!(rt.state.poll_timers(over_ms, &mut Tx::default()));
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.phase, WorkoutPhase::ActiveSet);
+        assert_eq!(active.blocks[0].current_round, 2);
+        assert_eq!(active.rest_overrun_since_ms, Some(end_ms));
+        let calls = recorder.take_calls();
+        assert!(
+            calls.iter().any(|c| matches!(c, RecordedPlatformCall::PlayAlert { kind: TimerKind::LongRest, .. })),
+            "expected LongRest alert before auto-advance, got {calls:?}"
+        );
+        assert!(
+            calls.contains(&RecordedPlatformCall::CancelTimer),
+            "expected CancelTimer after auto-advance, got {calls:?}"
+        );
+
+        // Verify bone-white overrun pill renders in session bar
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(over_ms as u64));
+        rt.frame(0.4);
+        assert!(rt.find("session_overrun_pill").is_some());
+
+        // Logging Set 2 clears rest_overrun_since_ms and hides the pill
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((over_ms + 2_000) as u64));
+        rt.frame(0.5);
+        tap(&mut rt, "log_set_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().rest_overrun_since_ms, None);
+        assert!(rt.find("session_overrun_pill").is_none());
     }
 
     #[test]

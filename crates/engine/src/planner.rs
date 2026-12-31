@@ -74,11 +74,19 @@ pub struct PlanRequest<'a> {
     pub include_cardio: bool,
     pub include_stretch: bool,
     pub allow_supersets: bool,
+    pub default_target_rir: f32,
+    pub rest_duration_scale: f32,
     pub exercise_preferences: &'a HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
     /// Skip the post-layoff load reduction ("Use Full Load").
     pub bypass_reacclimation: bool,
     pub now_epoch_sec: i64,
+}
+
+fn scaled_rest_sec(base_sec: u16, scale: f32) -> u16 {
+    let scaled = (base_sec as f32) * scale.clamp(0.5, 1.75);
+    let rounded = (scaled / 15.0).round() * 15.0;
+    (rounded as u16).clamp(30, 300)
 }
 
 pub fn exercise_available(ex: &ExerciseSpec, location_equipment: &[LocationEquipment]) -> bool {
@@ -528,6 +536,7 @@ fn plan_plyo_primer(
                 ex,
                 req.location_equipment,
                 req.history,
+                req.default_target_rir,
                 req.now_epoch_sec,
                 req.bypass_reacclimation,
             );
@@ -646,6 +655,7 @@ fn plan_cardio_finisher(
                 ex,
                 req.location_equipment,
                 req.history,
+                req.default_target_rir,
                 req.now_epoch_sec,
                 req.bypass_reacclimation,
             );
@@ -985,7 +995,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             } else {
                 ExecutionMode::Sequential
             };
-            let cost = estimate_block_min_for_mode(mode, sets, 1, ex.default_rest_sec);
+            let rest_sec = scaled_rest_sec(ex.default_rest_sec, req.rest_duration_scale);
+            let cost = estimate_block_min_for_mode(mode, sets, 1, rest_sec);
             if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
                 used_min += cost;
                 used_patterns.insert(ex.pattern);
@@ -1087,11 +1098,12 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 if allowed < 2 {
                     continue;
                 }
+                let rest_sec = scaled_rest_sec(ex.default_rest_sec, req.rest_duration_scale);
                 let cost = estimate_block_min_for_mode(
                     ExecutionMode::Sequential,
                     allowed,
                     1,
-                    ex.default_rest_sec,
+                    rest_sec,
                 );
                 if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
                     used_min += cost;
@@ -1123,6 +1135,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             ex_a,
             req.location_equipment,
             req.history,
+            req.default_target_rir,
             req.now_epoch_sec,
             req.bypass_reacclimation,
         );
@@ -1146,6 +1159,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 ex_b,
                 req.location_equipment,
                 req.history,
+                req.default_target_rir,
                 req.now_epoch_sec,
                 req.bypass_reacclimation,
             );
@@ -1157,7 +1171,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 group_label: Some(label),
                 exercises: vec![presc_a, presc_b],
                 sets: sets_a.min(chosen_sets[j]).min(3),
-                rest_between_sets_sec: 90,
+                rest_between_sets_sec: scaled_rest_sec(90, req.rest_duration_scale),
             });
         } else {
             paired[idx] = true;
@@ -1174,7 +1188,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 group_label: None,
                 exercises: vec![presc_a],
                 sets: sets_a,
-                rest_between_sets_sec: ex_a.default_rest_sec,
+                rest_between_sets_sec: scaled_rest_sec(ex_a.default_rest_sec, req.rest_duration_scale),
             });
         }
     }
@@ -1338,14 +1352,16 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             if allowed < 2 {
                 continue;
             }
+            let rest_sec = scaled_rest_sec(ex.default_rest_sec, req.rest_duration_scale);
             let cost =
-                estimate_block_min_for_mode(ExecutionMode::Sequential, allowed, 1, ex.default_rest_sec);
+                estimate_block_min_for_mode(ExecutionMode::Sequential, allowed, 1, rest_sec);
             if current_min + cost <= work_budget + 2.0 {
                 let presc = prescribe_for_history(
                     catalog,
                     ex,
                     req.location_equipment,
                     req.history,
+                    req.default_target_rir,
                     req.now_epoch_sec,
                     req.bypass_reacclimation,
                 );
@@ -1364,7 +1380,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     group_label: None,
                     exercises: vec![presc],
                     sets: allowed,
-                    rest_between_sets_sec: ex.default_rest_sec,
+                    rest_between_sets_sec: rest_sec,
                 });
             }
         }
@@ -1490,20 +1506,22 @@ fn adjusted_sets_for_fatigue(ex: &ExerciseSpec, recovery: &RecoverySnapshot) -> 
 
 /// Prescribes `ex` from logged history, reducing the load after a layoff unless
 /// `bypass_reacclimation` is set. Falls back to a generic e1RM for never-logged exercises.
+#[allow(clippy::too_many_arguments)]
 pub fn prescribe_for_history(
     catalog: &ExerciseCatalog,
     ex: &ExerciseSpec,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    target_rir: f32,
     now_epoch_sec: i64,
     bypass_reacclimation: bool,
 ) -> PrescribedExercise {
-    const TARGET_RIR: f32 = 2.0;
+    let target_rir = target_rir.clamp(0.0, 4.0);
     let Some(est) =
-        working_exercise_e1rm(&ex.id, history, now_epoch_sec, ex.default_rep_max, TARGET_RIR)
+        working_exercise_e1rm(&ex.id, history, now_epoch_sec, ex.default_rep_max, target_rir)
     else {
         let default_e1rm = if ex.is_compound { 135.0 } else { 55.0 };
-        return prescribe_exercise(catalog, ex, location_equipment, default_e1rm, TARGET_RIR);
+        return prescribe_exercise(catalog, ex, location_equipment, default_e1rm, target_rir);
     };
 
     let (working_e1rm_lb, reacclimation_pct) = if bypass_reacclimation {
@@ -1516,7 +1534,7 @@ pub fn prescribe_for_history(
         all_time_pr_lb: Some(est.all_time_pr_lb),
         reacclimation_pct,
         progression_cue: est.progression_cue,
-        ..prescribe_exercise(catalog, ex, location_equipment, working_e1rm_lb, TARGET_RIR)
+        ..prescribe_exercise(catalog, ex, location_equipment, working_e1rm_lb, target_rir)
     }
 }
 
@@ -1531,6 +1549,7 @@ pub fn rank_similar_swaps(
     current_is_capped: bool,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    target_rir: f32,
     exercise_preferences: &HashMap<String, ExercisePreference>,
     now_epoch_sec: i64,
     bypass_reacclimation: bool,
@@ -1561,6 +1580,7 @@ pub fn rank_similar_swaps(
             cand,
             location_equipment,
             history,
+            target_rir,
             now_epoch_sec,
             bypass_reacclimation,
         );
