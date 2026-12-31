@@ -310,9 +310,15 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .px(10.0)
                 .py(8.0)
+                .gap(4.0)
                 .radius(6.0)
                 .fill(Color::srgb(BG_RECESS))
-                .border_sides([1.0, 1.0, 1.0, 3.0], Color::srgb(SIGNAL_TEAL))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("VOLUME CAP")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
                 .child(
                     text(cap_note.clone())
                         .font(mono(11.0, 500.0))
