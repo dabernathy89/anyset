@@ -13,14 +13,14 @@ use anyset_android_bridge::{
 };
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseSpec, ExecutionMode, LoadDisplayMode,
-    Location, LocationEquipment, MovementPattern, MuscleGroup, MuscleTarget, SetKind, SplitKind,
-    WorkoutSession, WorkoutSet,
+    BandSpec, EquipmentConstraint, ExerciseBlock, ExercisePreference, ExerciseSpec,
+    ExecutionMode, LoadDisplayMode, Location, LocationEquipment, MovementPattern, MuscleGroup,
+    MuscleTarget, SetKind, SplitKind, WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
-    BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
-    SwapCandidate, WarmupRampSet, compute_recovery, display_to_total_load, plan_workout,
-    prescribe_for_history, rank_similar_swaps,
+    BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
+    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_for_history,
+    rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -293,6 +293,10 @@ pub struct State {
     pub history_pr_sort: HistoryPrSort,
     #[cfg(target_os = "ios")]
     last_keep_awake_sent: bool,
+    // Issue #19: Exercise preferences, opt-in advanced auto-picks, and swap mode
+    pub exercise_preferences: HashMap<String, ExercisePreference>,
+    pub include_advanced_lifts: bool,
+    pub swap_prefer_mode: bool,
 }
 
 /// High enough that an exercise's all-time best is never cut off, as it was at 200 sets.
@@ -462,6 +466,7 @@ impl State {
             .unwrap_or_default();
         let muscle_targets = store.list_muscle_targets().unwrap_or_default();
         let history = store.list_all_completed_sets().unwrap_or_default();
+        let exercise_preferences = store.list_exercise_preferences().unwrap_or_default();
 
         let bool_setting = |store: &LocalStore, key: &str, default: bool| -> bool {
             store
@@ -475,6 +480,7 @@ impl State {
         let include_plyo = bool_setting(&store, "include_plyo", false);
         let include_cardio = bool_setting(&store, "include_cardio", false);
         let include_stretch = bool_setting(&store, "include_stretch", false);
+        let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
 
         let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
         let plan = plan_workout(
@@ -490,6 +496,8 @@ impl State {
                 include_cardio,
                 include_stretch,
                 allow_supersets: true,
+                exercise_preferences: &exercise_preferences,
+                include_advanced_lifts,
                 bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
             },
@@ -553,6 +561,9 @@ impl State {
             history_pr_sort: HistoryPrSort::Recent,
             #[cfg(target_os = "ios")]
             last_keep_awake_sent: false,
+            exercise_preferences,
+            include_advanced_lifts,
+            swap_prefer_mode: false,
         };
         state.sync_keep_screen_on();
         state
@@ -1234,6 +1245,7 @@ impl State {
             .list_location_equipment(&self.active_location_id)
             .unwrap_or_default();
         self.history = self.store.list_all_completed_sets().unwrap_or_default();
+        self.exercise_preferences = self.store.list_exercise_preferences().unwrap_or_default();
         self.recovery = compute_recovery(&self.catalog, &self.muscle_targets, &self.history, now_sec);
         self.plan = plan_workout(
             &self.catalog,
@@ -1248,10 +1260,53 @@ impl State {
                 include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
                 allow_supersets: true,
+                exercise_preferences: &self.exercise_preferences,
+                include_advanced_lifts: self.include_advanced_lifts,
                 bypass_reacclimation: self.bypass_reacclimation,
                 now_epoch_sec: now_sec,
             },
         );
+    }
+
+    pub fn set_exercise_preference(
+        &mut self,
+        exercise_id: &str,
+        pref: ExercisePreference,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let next = if self.exercise_preferences.get(exercise_id) == Some(&pref) {
+            None
+        } else {
+            Some(pref)
+        };
+        let _ = self.store.set_exercise_preference(exercise_id, next, now_sec);
+        match next {
+            Some(p) => {
+                self.exercise_preferences.insert(exercise_id.to_string(), p);
+            }
+            None => {
+                self.exercise_preferences.remove(exercise_id);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_include_advanced_lifts(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_advanced_lifts = !self.include_advanced_lifts;
+        let _ = self.store.set_setting(
+            "include_advanced_auto_picks",
+            if self.include_advanced_lifts { "1" } else { "0" },
+        );
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_swap_prefer_mode(&mut self, prefer: bool, tx: &mut Tx) {
+        self.swap_prefer_mode = prefer;
+        tx.haptic(Haptic::Selection);
     }
 
     // -------------------------------------------------------------------------
@@ -2861,6 +2916,7 @@ impl State {
             is_capped,
             &self.location_equipment,
             &self.history,
+            &self.exercise_preferences,
             self.now_ms / 1000,
             self.bypass_reacclimation,
             6,
@@ -2869,6 +2925,8 @@ impl State {
         // If the pattern only had 1 available exercise at this location, include same-primary-muscle backups
         if cands.is_empty() {
             let primary: Vec<MuscleGroup> = spec.primary_muscles().collect();
+            let mut regular = Vec::new();
+            let mut excluded = Vec::new();
             for alt in self.catalog.all() {
                 if alt.id == spec.id || alt.category != spec.category {
                     continue;
@@ -2877,6 +2935,11 @@ impl State {
                     continue;
                 }
                 if alt.primary_muscles().any(|m| primary.contains(&m)) {
+                    let is_excl =
+                        self.exercise_preferences.get(&alt.id) == Some(&ExercisePreference::Excluded);
+                    if !is_excl && regular.len() >= 5 {
+                        continue;
+                    }
                     let presc = prescribe_for_history(
                         &self.catalog,
                         alt,
@@ -2885,18 +2948,22 @@ impl State {
                         self.now_ms / 1000,
                         self.bypass_reacclimation,
                     );
-                    cands.push(SwapCandidate {
+                    let item = SwapCandidate {
                         exercise_id: alt.id.clone(),
                         name: alt.name.clone(),
                         avoids_cap: is_capped && presc.cap_adaptation.is_none(),
                         prescribed: presc,
                         primary_overlap: 1.0,
-                    });
-                    if cands.len() >= 5 {
-                        break;
+                    };
+                    if is_excl {
+                        excluded.push(item);
+                    } else {
+                        regular.push(item);
                     }
                 }
             }
+            regular.extend(excluded);
+            cands = regular;
         }
         cands
     }
@@ -2914,6 +2981,18 @@ impl State {
             self.bypass_reacclimation,
         );
 
+        let persist_favorite = self.swap_prefer_mode;
+        if persist_favorite {
+            let now_sec = self.now_ms / 1000;
+            let _ = self.store.set_exercise_preference(
+                new_exercise_id,
+                Some(ExercisePreference::Favorite),
+                now_sec,
+            );
+            self.exercise_preferences
+                .insert(new_exercise_id.to_string(), ExercisePreference::Favorite);
+        }
+
         if let Some(active) = &mut self.active {
             if let Some(blk) = active.blocks.get_mut(block_idx) {
                 if let Some(slot) = blk.slots.get_mut(slot_idx) {
@@ -2929,6 +3008,7 @@ impl State {
             }
         }
 
+        self.swap_prefer_mode = false;
         self.overlay = Overlay::None;
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
@@ -3534,6 +3614,8 @@ pub fn start() {
                             include_cardio: s.include_cardio,
                             include_stretch: false,
                             allow_supersets: true,
+                            exercise_preferences: &s.exercise_preferences,
+                            include_advanced_lifts: s.include_advanced_lifts,
                             bypass_reacclimation: false,
                             now_epoch_sec: s.now_ms / 1000,
                         },
@@ -3958,6 +4040,8 @@ mod tests {
                     include_cardio: state.include_cardio,
                     include_stretch: false,
                     allow_supersets: true,
+                    exercise_preferences: &state.exercise_preferences,
+                    include_advanced_lifts: state.include_advanced_lifts,
                     bypass_reacclimation: false,
                     now_epoch_sec: base_ms / 1000,
                 },
@@ -6116,5 +6200,92 @@ mod tests {
             .iter()
             .flat_map(|b| &b.exercises)
             .all(|e| e.reacclimation_pct.is_none()));
+    }
+
+    #[test]
+    fn info_exclude_and_swap_prefer_mode_persist_preferences_in_sqlite() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Select Push so db-bench-press / horizontal press leads
+        tap(&mut rt, "split_push", 0.1);
+        let original_first = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
+
+        // Open Info on opening lift via real UI keycap and tap Exclude -> immediately removes it from Today plan
+        tap(&mut rt, "today_info_0_0", 0.2);
+        assert!(matches!(rt.state.overlay, Overlay::Info { .. }));
+        tap(&mut rt, "pref_exclude_btn", 0.3);
+        assert_eq!(
+            rt.state
+                .store
+                .list_exercise_preferences()
+                .unwrap()
+                .get(&original_first),
+            Some(&ExercisePreference::Excluded)
+        );
+        assert!(rt.find("pref_excluded_note").is_some());
+        let after_first = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
+        assert_ne!(
+            after_first, original_first,
+            "excluding opening lift must immediately replace it in Today plan"
+        );
+
+        // Close Info, open Swap on the replacement slot -> excluded lift sits at the bottom with EXCLUDED badge
+        tap(&mut rt, "overlay_close_btn", 0.35);
+        tap(&mut rt, "today_swap_0_0", 0.4);
+        assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
+        let cands = rt.state.swap_candidates(0, 0);
+        let excl_pos = cands
+            .iter()
+            .position(|c| c.exercise_id == original_first)
+            .expect("excluded lift should remain available at the bottom of Swap");
+        assert_eq!(
+            excl_pos,
+            cands.len() - 1,
+            "sole excluded lift must sit at the very bottom of Swap"
+        );
+        assert!(rt.find(&format!("swap_excluded_badge_{excl_pos}")).is_some());
+        assert!(rt.find("swap_excluded_footer").is_none());
+
+        // Toggle Prefer From Now On, pick first candidate -> persists Favorite in SQLite
+        tap(&mut rt, "swap_mode_prefer", 0.5);
+        assert!(rt.state.swap_prefer_mode);
+        let picked_id = cands[0].exercise_id.clone();
+        tap(&mut rt, "swap_pick_0", 0.6);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert!(!rt.state.swap_prefer_mode);
+        assert_eq!(
+            rt.state
+                .store
+                .list_exercise_preferences()
+                .unwrap()
+                .get(&picked_id),
+            Some(&ExercisePreference::Favorite)
+        );
+
+        // Settings toggle for Advanced Lifts persists in SQLite sync_state
+        rt.state.overlay = Overlay::Settings;
+        rt.frame(0.7);
+        rt.state.toggle_include_advanced_lifts(base_ms, &mut Tx::default());
+        assert!(rt.state.include_advanced_lifts);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("include_advanced_auto_picks")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 }
