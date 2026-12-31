@@ -193,16 +193,21 @@ pub fn segmented_rail(current_1based: usize, total: usize, active_color: u32) ->
     rail
 }
 
-/// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
-pub fn recovery_gauge(label: &str, readiness: f32) -> El {
-    let filled = ((readiness.clamp(0.0, 1.0) * 10.0).round() as usize).clamp(0, 10);
-    let color = if readiness >= 0.72 {
+/// Semantic readiness color matching Field Instrument gauge thresholds.
+pub fn readiness_color(readiness: f32) -> u32 {
+    if readiness >= 0.72 {
         STATE_READY
     } else if readiness >= 0.45 {
         SOLAR_YELLOW
     } else {
         STATE_FATIGUED
-    };
+    }
+}
+
+/// 10-pip hardware readiness gauge bar (reused on Today and the 18-Muscle sheet).
+pub fn readiness_pips(readiness: f32) -> El {
+    let filled = ((readiness.clamp(0.0, 1.0) * 10.0).round() as usize).clamp(0, 10);
+    let color = readiness_color(readiness);
 
     let mut pips = row().gap(3.0).items_center();
     for i in 0..10 {
@@ -217,7 +222,11 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
                 ),
         );
     }
+    pips
+}
 
+/// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
+pub fn recovery_gauge(label: &str, readiness: f32) -> El {
     row()
         .w_full()
         .justify_between()
@@ -231,7 +240,7 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(pips)
+                .child(readiness_pips(readiness))
                 .child(
                     text(format!("{:>3}%", (readiness * 100.0).round() as u32))
                         .font(mono(12.0, 700.0))

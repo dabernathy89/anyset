@@ -5,8 +5,8 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    Overlay, State, execution_mode_badge, format_lb, is_conditioning_mode, short_unit_label,
-    split_label,
+    MuscleSheetTab, Overlay, State, execution_mode_badge, format_lb, is_conditioning_mode,
+    short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
@@ -118,7 +118,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
 
-    // Compact 4-row muscle recovery gauges
+    // Tappable recovery gauge slab -> full 18-muscle + systemic readiness sheet
+    let systemic_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
     let gauge_muscles = [
         ("Chest", MuscleGroup::Chest),
         ("Back / Lats", MuscleGroup::Lats),
@@ -126,13 +127,22 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         ("Hamstrings", MuscleGroup::Hamstrings),
     ];
     let mut gauges = col()
+        .key("today_recovery_card")
+        .role("button")
+        .label(format!(
+            "Inspect all 18 muscles and systemic readiness, {systemic_pct} percent"
+        ))
+        .focusable(true)
         .w_full()
         .px(12.0)
         .py(10.0)
         .gap(6.0)
         .radius(8.0)
         .fill(Color::srgb(BG_SLAB))
-        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP));
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.open_muscle_readiness(MuscleSheetTab::Readiness, tx);
+        });
     for (label, m) in gauge_muscles {
         let ready = s
             .recovery
@@ -142,6 +152,28 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .unwrap_or(1.0);
         gauges = gauges.child(recovery_gauge(label, ready));
     }
+    gauges = gauges.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+            .justify_between()
+            .items_center()
+            .child(
+                text(format!("All 18 muscles · Systemic {systemic_pct}%"))
+                    .font(mono(11.0, 600.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text("Inspect ›")
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(SAFETY_ORANGE)),
+            ),
+    );
 
     // Planned exercises list (tappable to view Exercise Info & History, or Swap directly from Today)
     let mut plan_rows = col()
