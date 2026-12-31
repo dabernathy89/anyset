@@ -30,6 +30,31 @@ fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
     let cur_blk = (active.block_idx + 1).min(active.blocks.len().max(1));
     let total_blk = active.blocks.len().max(1);
 
+    let status_slot = if active.phase == WorkoutPhase::ActiveSet {
+        if let Some(since_ms) = active.rest_overrun_since_ms {
+            let over_sec = ((now_ms - since_ms) / 1000).max(0);
+            el().key("session_overrun_pill")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(TEXT_PRIMARY))
+                .child(
+                    text(format!("+{}", format_mmss(over_sec)))
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+        } else {
+            text(format!("~{est_rem_min}m"))
+                .font(mono(12.0, 600.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+        }
+    } else {
+        text(format!("~{est_rem_min}m"))
+            .font(mono(13.0, 600.0))
+            .color(Color::srgb(TEXT_PRIMARY))
+    };
+
     row()
         .key("session_bar")
         .w_full()
@@ -77,11 +102,7 @@ fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
                         .font(sans(13.0, 600.0))
                         .color(Color::srgb(TEXT_SECONDARY)),
                 )
-                .child(
-                    text(format!("~{est_rem_min}m"))
-                        .font(mono(12.0, 600.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
-                ),
+                .child(status_slot),
         )
         .child(
             el().key("end_session_btn")
