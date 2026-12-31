@@ -704,8 +704,7 @@ fn info_sheet(
         Some(p) => p.reacclimation_pct,
         None => working_est
             .as_ref()
-            .filter(|e| e.reacclimation_factor < 0.999)
-            .map(|e| ((1.0 - e.reacclimation_factor) * 100.0).round().max(1.0) as u8),
+            .and_then(|e| e.reacclimation_pct()),
     };
     let progression_cue = prescribed
         .and_then(|p| p.progression_cue.as_deref())

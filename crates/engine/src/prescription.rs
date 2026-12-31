@@ -20,7 +20,7 @@ pub struct PrescribedExercise {
     pub cap_adaptation: Option<CapAdaptation>,
     pub use_myo_reps: bool,
     pub suggested_band_boost_lb: Option<f32>,
-    /// Recency-weighted working e1RM (after any detraining re-acclimation factor).
+    /// Best recent e1RM (after any detraining re-acclimation factor).
     pub working_e1rm_lb: Option<f32>,
     /// All-time best e1RM across full strength history.
     pub all_time_pr_lb: Option<f32>,

@@ -1,7 +1,7 @@
 //! Today Launchpad — "Recommend, Never Force" (DESIGN.md §6.D).
 
 use anyset_domain::{ExecutionMode, MuscleGroup, SplitKind};
-use anyset_engine::{AdvisoryKind, BlockRole};
+use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
@@ -118,103 +118,14 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
 
-    // Conditional Issue #16 advisory banner (Deload Suggested / Re-acclimation / Deload Active)
-    let advisory_banner: Option<El> = if s.deload_mode_today {
-        Some(
-            row()
-                .key("today_deload_active_strip")
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(Color::srgb(BG_RECESS))
-                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
-                .justify_between()
-                .items_center()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("DELOAD ACTIVE")
-                                .font(mono(11.0, 700.0))
-                                .color(Color::srgb(SOLAR_YELLOW)),
-                        )
-                        .child(
-                            text("Sets trimmed ~50% · Target 4 RIR · 90% load")
-                                .font(sans(13.0, 400.0))
-                                .color(Color::srgb(TEXT_PRIMARY))
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    keycap("advisory_exit_deload_btn", "Exit Deload", false, 48.0)
-                        .px(10.0)
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.clear_deload_today(now_ms, tx);
-                        }),
-                ),
-        )
-    } else if let Some(sig) = s
+    // Shown when returning after 15+ days off, while loads are reduced for re-entry
+    let reacclimation_banner = s
         .plan
-        .deload_signal
-        .as_ref()
-        .filter(|sig| s.dismissed_advisory_kind != Some(sig.kind))
-    {
-        let actions = match sig.kind {
-            AdvisoryKind::DeloadSuggested => row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    keycap("advisory_apply_deload_btn", "Run Deload Today", false, 48.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(8.0)
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.apply_deload_today(now_ms, tx);
-                        }),
-                )
-                .child(
-                    keycap("advisory_dismiss_btn", "Dismiss", false, 48.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(8.0)
-                        .on_press(|st: &mut State, tx: &mut Tx| {
-                            st.dismiss_advisory(tx);
-                        }),
-                ),
-            AdvisoryKind::Reacclimation => row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    keycap(
-                        "advisory_keep_reentry_btn",
-                        "Keep Re-Entry",
-                        false,
-                        48.0,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .px(8.0)
-                    .on_press(|st: &mut State, tx: &mut Tx| {
-                        st.dismiss_advisory(tx);
-                    }),
-                )
-                .child(
-                    keycap("advisory_full_load_btn", "Use Full Load", false, 48.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(8.0)
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.use_full_load_reacclimation(now_ms, tx);
-                        }),
-                ),
-        };
-        Some(
+        .reacclimation_notice
+        .filter(|_| !s.reacclimation_dismissed)
+        .map(|notice| {
             col()
-                .key("today_advisory_banner")
+                .key("today_reacclimation_banner")
                 .w_full()
                 .px(12.0)
                 .py(10.0)
@@ -227,23 +138,45 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .w_full()
                         .gap(3.0)
                         .child(
-                            text(sig.headline.clone())
+                            text(format!("RE-ACCLIMATION · {} DAYS OFF", notice.days_inactive))
                                 .font(mono(11.0, 700.0))
                                 .color(Color::srgb(SOLAR_YELLOW))
                                 .wrap(),
                         )
                         .child(
-                            text(sig.reason.clone())
-                                .font(sans(13.0, 400.0))
-                                .color(Color::srgb(TEXT_PRIMARY))
-                                .wrap(),
+                            text(format!(
+                                "{} days since last session · Working loads scaled −{}% for re-entry",
+                                notice.days_inactive, notice.load_reduction_pct
+                            ))
+                            .font(sans(13.0, 400.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
                         ),
                 )
-                .child(actions),
-        )
-    } else {
-        None
-    };
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            keycap("reacclimation_keep_btn", "Keep Re-Entry", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(|st: &mut State, tx: &mut Tx| {
+                                    st.keep_reentry_loads(tx);
+                                }),
+                        )
+                        .child(
+                            keycap("reacclimation_full_load_btn", "Use Full Load", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.use_full_load_reacclimation(now_ms, tx);
+                                }),
+                        ),
+                )
+        });
 
     // Compact 4-row muscle recovery gauges
     let gauge_muscles = [
@@ -430,6 +363,31 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         plan_rows = plan_rows.child(card);
     }
 
+    if let Some(cap_note) = &s.plan.volume_cap_note {
+        plan_rows = plan_rows.child(
+            col()
+                .key("today_volume_cap_note")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("VOLUME CAP")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(cap_note.clone())
+                        .font(mono(11.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
+    }
+
     // Optional session blocks budgeted inside target duration (Warm-up, Plyo, Cardio, Stretch)
     let toggle_cap = |key: &'static str, title: &'static str, sub: String, active: bool| -> El {
         let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
@@ -559,7 +517,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .gap(10.0)
         .scroll(ScrollSpec::default())
         .child(hero_header);
-    if let Some(banner) = advisory_banner {
+    if let Some(banner) = reacclimation_banner {
         scroll_body = scroll_body.child(banner);
     }
     let scroll_body = scroll_body
@@ -591,7 +549,11 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let cta_label = if s.plan.blocks.is_empty() {
-        "ADD EQUIPMENT TO START".to_string()
+        if s.plan.volume_cap_note.is_some() {
+            "WEEKLY TARGETS MET".to_string()
+        } else {
+            "ADD EQUIPMENT TO START".to_string()
+        }
     } else {
         format!(
             "START {}  —  ~{} MIN",

@@ -749,7 +749,7 @@ impl LocalStore {
     }
 
     /// Returns all completed sets ordered chronologically across all history
-    /// (used for all-time e1RM, detraining re-acclimation, and stall detection,
+    /// (used for recent and all-time e1RM and detraining re-acclimation,
     /// while `compute_recovery` filters internally to its 7-day rolling window).
     pub fn list_all_completed_sets(&self) -> Result<Vec<WorkoutSet>, StorageError> {
         let mut stmt = self.conn.prepare(
