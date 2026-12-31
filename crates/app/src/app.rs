@@ -4370,6 +4370,18 @@ pub fn start() {
     rune::run(AppSpec::<State> {
         scenes: &[
             ("today", |_| {}),
+            ("today-recovery-mixed", |s| {
+                for (mg, readiness) in [
+                    (MuscleGroup::Chest, 0.32),
+                    (MuscleGroup::Lats, 0.58),
+                    (MuscleGroup::Quads, 0.96),
+                    (MuscleGroup::Hamstrings, 1.00),
+                ] {
+                    if let Some(st) = s.recovery.muscles.get_mut(&mg) {
+                        st.readiness = readiness;
+                    }
+                }
+            }),
             ("today-info", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
@@ -7836,5 +7848,43 @@ mod tests {
         assert!(rt.find("session_delete_btn").is_some());
         rt.state.confirm_delete_session(&session_id, base_ms + 66_000, &mut tx);
         assert!(rt.state.store.get_session_detail(&session_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn today_recovery_section_renders_heading_and_status_words() {
+        use crate::theme::recovery_status_word;
+
+        assert_eq!(recovery_status_word(1.0), "FRESH");
+        assert_eq!(recovery_status_word(0.72), "FRESH");
+        assert_eq!(recovery_status_word(0.71), "PARTLY");
+        assert_eq!(recovery_status_word(0.45), "PARTLY");
+        assert_eq!(recovery_status_word(0.44), "TIRED");
+        assert_eq!(recovery_status_word(0.10), "TIRED");
+
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        for dims in [(360.0, 780.0), (412.0, 915.0)] {
+            let mut rt = Runtime::new(
+                State::new_in_memory(base_ms),
+                view::view,
+                dims,
+                env,
+            );
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            let heading = rt
+                .find("today_recovery_heading")
+                .expect("recovery heading must render on Today");
+            let card = rt
+                .find("today_gauges")
+                .expect("recovery card must render on Today");
+            assert!(heading.0 > 0.0 && heading.0 < dims.0);
+            assert!(card.0 > 0.0 && card.0 < dims.0);
+            assert!(heading.1 < card.1, "heading must sit at the top of the recovery card");
+        }
     }
 }

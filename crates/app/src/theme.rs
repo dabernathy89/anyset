@@ -254,22 +254,36 @@ pub fn segmented_rail(current_1based: usize, total: usize, active_color: u32) ->
     rail
 }
 
+/// Plain-language recovery polarity word paired with the segmented pip gauge.
+pub fn recovery_status_word(readiness: f32) -> &'static str {
+    if readiness >= 0.72 {
+        "FRESH"
+    } else if readiness >= 0.45 {
+        "PARTLY"
+    } else {
+        "TIRED"
+    }
+}
+
 /// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
 pub fn recovery_gauge(label: &str, readiness: f32) -> El {
-    let filled = ((readiness.clamp(0.0, 1.0) * 10.0).round() as usize).clamp(0, 10);
-    let color = if readiness >= 0.72 {
+    let clamped = readiness.clamp(0.0, 1.0);
+    let filled = ((clamped * 10.0).round() as usize).clamp(0, 10);
+    let pct = (clamped * 100.0).round() as u32;
+    let status = recovery_status_word(clamped);
+    let color = if clamped >= 0.72 {
         STATE_READY
-    } else if readiness >= 0.45 {
+    } else if clamped >= 0.45 {
         SOLAR_YELLOW
     } else {
         STATE_FATIGUED
     };
 
-    let mut pips = row().gap(3.0).items_center();
+    let mut pips = row().gap(2.5).items_center();
     for i in 0..10 {
         pips = pips.child(
-            el().w(10.0)
-                .h(10.0)
+            el().w(8.0)
+                .h(9.0)
                 .radius(2.0)
                 .fill(Color::srgb(if i < filled { color } else { BG_RECESS }))
                 .border_sides(
@@ -283,6 +297,8 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
         .w_full()
         .justify_between()
         .items_center()
+        .gap(8.0)
+        .label(format!("{label}: {status} {pct}%"))
         .child(
             text(label.to_string())
                 .font(sans(13.0, 600.0))
@@ -294,9 +310,21 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
                 .items_center()
                 .child(pips)
                 .child(
-                    text(format!("{:>3}%", (readiness * 100.0).round() as u32))
-                        .font(mono(12.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
+                    row()
+                        .w(78.0)
+                        .justify_end()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(status)
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(color)),
+                        )
+                        .child(
+                            text(format!("{pct:>3}%"))
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
                 ),
         )
 }
