@@ -24,7 +24,7 @@ lifting-tool/
 │   ├── engine/                      # Pure Rust recovery, progression, weight-cap ladder, time-budget planner, swap ranker
 │   ├── storage/                     # Local SQLite (bundled rusqlite), atomic outbox queue, idempotent op projection
 │   ├── sync/                        # HTTP batched op-log sync client (`/sync`, `/snapshot`, `/health`)
-│   ├── vision_bridge/               # Worker `/vision/scan` client + Tier A/B precision-recall eval helpers
+│   ├── vision_bridge/               # Worker `/vision/scan` client + scan precision-recall eval helpers
 │   └── app/                         # Anomaly Rune UI (`anyset-app`), state store, Field Instrument theme, Android manifest, fonts
 ├── cloudflare/
 │   ├── wrangler.jsonc               # Worker + SQLite-backed `UserLiftingDO` + `ANYSET_MEDIA` R2 binding

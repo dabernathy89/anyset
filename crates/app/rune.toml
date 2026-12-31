@@ -2,3 +2,8 @@
 patch = ["src/view.rs", "src/ui/**/*.rs"]
 features = []
 bin = "anyset-app"
+
+[android]
+sources = ["android/src"]
+res = "android/res"
+proguard_rules = ["proguard-rules.pro"]

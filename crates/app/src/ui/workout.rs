@@ -945,12 +945,12 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
         .child(
             keycap("rest_minus_15", "−15 s", false, 56.0)
                 .grow(1.0)
-                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rest_sec(-15, tx)),
+                .on_press(move |st: &mut State, tx: &mut Tx| st.adjust_rest_sec(-15, now_ms, tx)),
         )
         .child(
             keycap("rest_plus_15", "+15 s", false, 56.0)
                 .grow(1.0)
-                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rest_sec(15, tx)),
+                .on_press(move |st: &mut State, tx: &mut Tx| st.adjust_rest_sec(15, now_ms, tx)),
         );
 
     let skip_btn = keycap("skip_rest_btn", "SKIP REST → NEXT SET", false, 64.0)
@@ -1068,7 +1068,7 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
                 42.0,
             )
             .w_full()
-            .on_press(|st: &mut State, tx: &mut Tx| st.toggle_hands_free_myo_reps(tx)),
+            .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_hands_free_myo_reps(now_ms, tx)),
         )
         .child(el().grow(1.0))
         .child(

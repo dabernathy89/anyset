@@ -1,6 +1,6 @@
 # Implementation Roadmap — Anyset
 
-> Phased build plan from zero to daily-driver Android replacement for MyoAdapt, built with **Anomaly's Rune**, **Cloudflare Durable Objects**, **Impeccable**, open-source exercise datasets, and **On-Device + Gemini Decision 2** equipment scanning.
+> Phased build plan from zero to daily-driver Android replacement for MyoAdapt, built with **Anomaly's Rune**, **Cloudflare Durable Objects**, **Impeccable**, open-source exercise datasets, and **Gemini Decision 2** gym equipment scanning.
 
 ---
 
@@ -21,7 +21,7 @@
    ```
    - Boot a minimal Rune Android APK (`arm64-v8a`) on a physical Android device or emulator.
    - Verify: `Space Grotesk` + `JetBrains Mono` bundled fonts render with `tabular-nums`, `Choreographer` hits 60/120Hz, and headless PNG snapshot tests run in CI (`cargo test --features headless`).
-   - **Exit Gate / Pivot Check:** Confirm Kotlin/JNI hooks for `ForegroundService` timer notifications, `VibrationEffect`, and `CameraX` can be invoked cleanly from Rune's Android host (`RuneActivity`).
+   - **Exit Gate / Pivot Check:** Confirm Kotlin/JNI hooks for `ForegroundService` timer notifications, `VibrationEffect`, and native photo picking can be invoked cleanly from Rune's Android host (`RuneActivity`).
 3. **Cloudflare Durable Objects + Gemini Decision 2 Spike:**
    - Initialize `cloudflare/` with `wrangler` and SQLite-backed `UserLiftingDO` (`new_sqlite_classes = ["UserLiftingDO"]`).
    - Run a real benchmark against `gemini-decision-2` (`client.decisions.create`) using 5–10 real photos from your own Home Gym and Commercial Gym with our ~48 canonical equipment `noul` questions + `dumbbell_max_tier` `choice` question.
@@ -38,7 +38,7 @@
    - Pull a pinned snapshot of **`RepDB/exercise-dataset`** (Free Tier: ~708 exercises, 512×512 start/peak WebP illustrations, stretch visuals, muscle heatmaps, and equipment icons) into `data/sources/` and include required attribution (*"Exercise data by RepDB (repdb.co)"*) in Settings/About and README.
    - Optionally cross-reference `movekit/exercise-database` for search aliases and movement-pattern tags.
    - Curate `data/overrides/enrichment.toml` keyed by RepDB slug with fractional muscle weights, canonical `equipment_id` requirements, typed `load_model` (`per_hand_pair`, `barbell_total`, `cable_stack`, `resistance_band`, etc.), and `cap_escalation_chain`.
-   - Compile into `catalog_v1.sqlite` + WebP asset pack with compile-time referential integrity tests. (Keep RepDB assets strictly out of ML training pipelines per license; use CC BY 4.0 Roboflow datasets for Tier A CV training.)
+   - Compile into `catalog_v1.sqlite` + WebP asset pack with compile-time referential integrity tests. (Keep RepDB assets strictly out of ML training pipelines per license.)
 2. **Programming & Weight-Cap Engine (`crates/engine`):**
    - Exponential muscle readiness decay + rolling 7-day effective sets (`RIR ≤ 4`, fractional secondary credit).
    - Split recommender + instant **"Recommend, Never Force"** split override (`Lower → Full Body / Upper / Push / Pull / Custom`) with fatigue guardrails.
@@ -95,22 +95,19 @@
 
 ---
 
-## Phase 4 — Experimental Gym Vision Pipeline (On-Device + Gemini Decision 2) (Weeks 8–9)
+## Phase 4 — Gym Equipment Vision Scanner (Gemini Decision 2) (Weeks 8–9)
 
-**Goal:** Ship the camera/video gym equipment onboarding flow and run head-to-head experiments between on-device detection and Gemini Decision 2.
+**Goal:** Ship the multi-photo gym equipment onboarding flow powered by **Gemini Decision 2** (`gemini-decision-2`) with calibrated confidence tiers and precision/recall evaluation.
 
 ### Concrete Deliverables
-1. **Android `CameraX` Capture & Keyframe Selector (`GymCameraBridge`):**
-   - Still photo & 10-second walkaround video capture.
-   - Laplacian sharpness filter + diversity sampling to pick 4–8 crisp keyframes.
-   - Clear on-screen disclosure (*"Selected frames are sent to Google Gemini to identify equipment"*) + *"Keep on this phone"* toggle; R2 frame storage strictly opt-in and off by default.
-2. **Tier B — Gemini Decision 2 Worker Endpoint (`POST /vision/scan`):**
-   - Single-pass batched `noul` (48 equipment items) + `choice` (`dumbbell_max_tier`, `gym_environment_class`) query via `gemini-decision-2`.
-   - Returns calibrated probabilities mapped to UI tiers (`p ≥ 0.85` Auto-Added, `0.35 ≤ p < 0.85` "Are these here?" with crop + Yes/No/Undo, `p ≥ 0.6` pre-filled weight cap tagged `guess from photo`).
-3. **Tier A — Experimental On-Device Detector:**
-   - Integrate quantized LiteRT / ONNX (`YOLOv11-n` / `YOLO-World`) in `ImageAnalysis` for live framing hints (*"Pan to the dumbbell labels"*) and offline fallback.
-4. **Evaluation Harness:**
-   - Compare Tier A vs. Tier B precision, recall, latency, and weight-cap accuracy against user-confirmed ground truth across Home, Commercial, and Hotel gyms.
+1. **Android Multi-Photo Picker & Upload Flow:**
+   - Native Android photo selection (up to 6 gym photos), magic-byte validation (`JPEG`/`PNG`/`WebP`), and background upload to `/vision/scan`.
+   - Clear on-screen disclosure (*"Selected photos are sent to Google Gemini to identify equipment"*) + opt-in eval storage toggle (off by default).
+2. **Gemini Decision 2 Worker Endpoint (`POST /vision/scan`):**
+   - Single-pass batched `noul` (canonical equipment items) + `choice` (`dumbbell_max_tier`, `gym_environment_class`) query via `gemini-decision-2`.
+   - Returns calibrated probabilities mapped to UI tiers (`p ≥ 0.85` Auto-Added, `0.35 ≤ p < 0.85` "Are these here?" with Yes/No confirmation, `p ≥ 0.6` pre-filled weight cap tagged `guess from photo`).
+3. **Evaluation Harness:**
+   - Measure `gemini-decision-2` precision, recall, latency, and weight-cap accuracy against user-confirmed ground truth across Home, Commercial, and Hotel gyms.
 
 ---
 

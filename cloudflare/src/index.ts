@@ -90,7 +90,7 @@ export function createWorkerHandler(deps?: { decisionsRunner?: DecisionsRunner }
 
         const scanResult = await runGymEquipmentScan(body.frames, runner);
 
-        // Opt-in storage of scan metadata for the Tier A vs Tier B experiment harness
+        // Opt-in storage of scan metadata for precision/recall evaluation
         if (body.store_for_eval && env.ANYSET_MEDIA) {
           const key = `eval/${userId}/${Date.now()}-${body.location_id ?? "unknown"}.json`;
           await env.ANYSET_MEDIA.put(key, JSON.stringify(scanResult), {

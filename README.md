@@ -1,6 +1,6 @@
 # Anyset
 
-Offline-first native Android strength, hypertrophy, and hybrid/Hyrox training app built with **Anomaly's Rune** (Rust + `wgpu`), **Cloudflare Durable Objects** (embedded SQLite sync), **OpenSet**-aligned workout execution modes, and a hybrid **On-Device + Gemini Decision 2** gym equipment scanner.
+Offline-first native Android strength, hypertrophy, and hybrid/Hyrox training app built with **Anomaly's Rune** (Rust + `wgpu`), **Cloudflare Durable Objects** (embedded SQLite sync), **OpenSet**-aligned workout execution modes, and a **Gemini Decision 2** gym equipment scanner.
 
 ## Core Principles
 

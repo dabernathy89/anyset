@@ -2,6 +2,7 @@
 //! Exercise Info Sheet (Warm Bone Faceplate + Cap Math + Last Time + RepDB Cues),
 //! Mid-Block Swap Sheet, RIR Help, and Location Picker.
 
+use anyset_android_bridge::RestAlertMode;
 use anyset_domain::ExecutionMode;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
 
@@ -41,7 +42,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::History => Some(history_sheet(s, insets)),
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
-        Overlay::Settings => Some(settings_sync_sheet(s, insets)),
+        Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
         Overlay::Info {
             exercise_id,
@@ -301,7 +302,17 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                 .font(mono(14.0, 700.0))
                                 .color(Color::srgb(TEXT_PRIMARY)),
                         )
-                        .child(close_overlay_btn()),
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(header_keycap("lookahead_settings_btn", "Alerts").on_press(
+                                    |st: &mut State, tx: &mut Tx| {
+                                        st.overlay = Overlay::Settings;
+                                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                                    },
+                                ))
+                                .child(close_overlay_btn()),
+                        ),
                 )
                 .child(queue)
                 .child(complete_early_btn),
@@ -857,7 +868,7 @@ fn add_equipment_sheet(s: &State, now_ms: i64, scale: f32, insets: SafeInsets) -
     modal_shell("add_equipment_sheet", "Add Equipment", insets, list)
 }
 
-fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
+fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     let pending = s.pending_outbox_count();
     let seq = s.last_synced_seq();
 
@@ -984,6 +995,64 @@ fn settings_sync_sheet(s: &State, insets: SafeInsets) -> El {
             primary_cta("settings_sync_now_btn", "SYNC OUTBOX NOW", false)
                 .on_press(|st: &mut State, tx: &mut Tx| st.trigger_sync(tx)),
         )
+        .child({
+            let mut alert_row = row().w_full().gap(6.0);
+            for mode in RestAlertMode::ALL {
+                let active = s.rest_alert_mode == mode;
+                alert_row = alert_row.child(
+                    keycap(
+                        format!("alert_mode_{}", mode.as_setting_str()),
+                        mode.label(),
+                        active,
+                        42.0,
+                    )
+                    .grow(1.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_rest_alert_mode(mode, now_ms, tx);
+                    }),
+                );
+            }
+
+            col()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .child(
+                    text("WORKOUT TIMER & DISPLAY")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    text("Rest Alerts (ducks workout music cleanly)")
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(alert_row)
+                .child(
+                    keycap(
+                        "keep_screen_on_toggle",
+                        if s.keep_screen_on {
+                            "Keep Screen On During Workout: ON"
+                        } else {
+                            "Keep Screen On During Workout: OFF"
+                        },
+                        s.keep_screen_on,
+                        44.0,
+                    )
+                    .w_full()
+                    .on_press(|st: &mut State, tx: &mut Tx| st.toggle_keep_screen_on(tx)),
+                )
+                .child(
+                    text("Active on Warm-up, Workout & Stretch; auto-clears on Today & Summary.")
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+        })
         .child(
             keycap("settings_export_openset_btn", "SHARE LATEST OPENSET v1 JSON", false, 48.0)
                 .w_full()
