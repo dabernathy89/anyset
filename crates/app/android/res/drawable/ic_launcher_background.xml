@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Field Instrument matte charcoal-olive canvas (#121514) -->
+    <path
+        android:fillColor="#FF121514"
+        android:pathData="M0,0 H108 V108 H0 Z" />
+    <!-- Elevated brushed instrument slab (#1B201E) with hairline border (#2F3733) -->
+    <path
+        android:fillColor="#FF1B201E"
+        android:strokeColor="#FF2F3733"
+        android:strokeWidth="1.1"
+        android:pathData="M30,16 H78 A14,14 0 0 1 92,30 V78 A14,14 0 0 1 78,92 H30 A14,14 0 0 1 16,78 V30 A14,14 0 0 1 30,16 Z" />
+    <!-- Corner instrument registration ticks -->
+    <path
+        android:strokeColor="#FF2F3733"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:pathData="M25,22.5 H31 M77,22.5 H83 M25,85.5 H31 M77,85.5 H83" />
+</vector>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Anyset favicon">
+  <!-- Optical 32x32 / 16x16 Field Instrument tile -->
+  <rect width="32" height="32" rx="7" fill="#121514" />
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="6.25" fill="none" stroke="#2F3733" stroke-width="1.5" />
+
+  <!-- Upper A chevron -->
+  <path d="M 13.0 4.8 L 19.0 4.8 L 21.8 16.2 L 17.5 16.2 L 16.0 10.1 L 14.5 16.2 L 10.2 16.2 Z" fill="#F0EDE6" />
+  <!-- Lower stance feet -->
+  <path d="M 8.8 22.8 L 13.1 22.8 L 11.8 27.2 L 7.5 27.2 Z" fill="#F0EDE6" />
+  <path d="M 18.9 22.8 L 23.2 22.8 L 24.5 27.2 L 20.2 27.2 Z" fill="#F0EDE6" />
+
+  <!-- Loaded Safety Orange Olympic barbell -->
+  <rect x="8.6" y="17.8" width="14.8" height="3.4" rx="0.8" fill="#FF5A1F" />
+  <rect x="5.3" y="14.5" width="2.8" height="10.0" rx="0.8" fill="#FF5A1F" />
+  <rect x="2.6" y="16.3" width="1.9" height="6.4" rx="0.6" fill="#FF5A1F" />
+  <rect x="23.9" y="14.5" width="2.8" height="10.0" rx="0.8" fill="#FF5A1F" />
+  <rect x="27.5" y="16.3" width="1.9" height="6.4" rx="0.6" fill="#FF5A1F" />
+</svg>
