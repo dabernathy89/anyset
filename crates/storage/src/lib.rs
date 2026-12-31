@@ -180,6 +180,14 @@ impl LocalStore {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS active_workout_checkpoint (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                session_id TEXT NOT NULL,
+                screen_tag TEXT NOT NULL,
+                checkpoint_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS exercise_preferences (
                 exercise_id TEXT PRIMARY KEY,
                 preference TEXT NOT NULL,
@@ -649,27 +657,42 @@ impl LocalStore {
              FROM workout_sessions
              ORDER BY started_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let rec: String = row.get(5)?;
-            let chosen: String = row.get(6)?;
-            Ok(WorkoutSession {
-                id: row.get(0)?,
-                location_id: row.get(1)?,
-                started_at: row.get(2)?,
-                ended_at: row.get(3)?,
-                target_duration_min: row.get(4)?,
-                recommended_split: serde_json::from_str(&format!("\"{rec}\""))
-                    .unwrap_or(SplitKind::FullBody),
-                chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
-                    .unwrap_or(SplitKind::FullBody),
-                include_warmup: row.get::<_, i64>(7)? != 0,
-                include_plyo: row.get::<_, i64>(8)? != 0,
-                include_cardio: row.get::<_, i64>(9)? != 0,
-                include_stretch: row.get::<_, i64>(10)? != 0,
-                status: row.get(11)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_workout_session_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn save_active_checkpoint(
+        &mut self,
+        session_id: &str,
+        screen_tag: &str,
+        checkpoint_json: &str,
+        updated_at: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO active_workout_checkpoint (id, session_id, screen_tag, checkpoint_json, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![session_id, screen_tag, checkpoint_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_active_checkpoint(&self) -> Result<Option<(String, String, String, i64)>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT session_id, screen_tag, checkpoint_json, updated_at
+                 FROM active_workout_checkpoint
+                 WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn clear_active_checkpoint(&mut self) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM active_workout_checkpoint WHERE id = 1", [])?;
+        Ok(())
     }
 
     pub fn list_exercise_blocks(
@@ -755,11 +778,17 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Sets from discarded (`abandoned`) sessions are excluded, so they don't affect recovery or loads.
     pub fn list_sets_since(&self, since_epoch_sec: i64) -> Result<Vec<WorkoutSet>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
              FROM workout_sets
              WHERE completed_at >= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM exercise_blocks eb
+                   JOIN workout_sessions s ON s.id = eb.session_id
+                   WHERE eb.id = workout_sets.block_id AND s.status = 'abandoned'
+               )
              ORDER BY completed_at ASC",
         )?;
         let rows = stmt.query_map(params![since_epoch_sec], map_workout_set_row)?;
@@ -769,11 +798,17 @@ impl LocalStore {
     /// Returns all completed sets ordered chronologically across all history
     /// (used for recent and all-time e1RM and detraining re-acclimation,
     /// while `compute_recovery` filters internally to its 7-day rolling window).
+    /// Sets from discarded (`abandoned`) sessions are excluded.
     pub fn list_all_completed_sets(&self) -> Result<Vec<WorkoutSet>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at
              FROM workout_sets
              WHERE completed_at IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM exercise_blocks eb
+                   JOIN workout_sessions s ON s.id = eb.session_id
+                   WHERE eb.id = workout_sets.block_id AND s.status = 'abandoned'
+               )
              ORDER BY completed_at ASC, set_index ASC",
         )?;
         let rows = stmt.query_map([], map_workout_set_row)?;
@@ -919,6 +954,7 @@ impl LocalStore {
              WHERE ws.exercise_id = ?1
                AND ws.completed_at IS NOT NULL
                AND ws.set_kind != 'warmup'
+               AND (s.status IS NULL OR s.status != 'abandoned')
              ORDER BY ws.completed_at DESC, ws.set_index DESC
              LIMIT ?2",
         )?;
@@ -1045,6 +1081,27 @@ impl LocalStore {
 fn enum_to_snake<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
     let v = serde_json::to_value(val)?;
     Ok(v.as_str().unwrap_or_default().to_string())
+}
+
+fn map_workout_session_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSession, rusqlite::Error> {
+    let rec: String = row.get(5)?;
+    let chosen: String = row.get(6)?;
+    Ok(WorkoutSession {
+        id: row.get(0)?,
+        location_id: row.get(1)?,
+        started_at: row.get(2)?,
+        ended_at: row.get(3)?,
+        target_duration_min: row.get(4)?,
+        recommended_split: serde_json::from_str(&format!("\"{rec}\""))
+            .unwrap_or(SplitKind::FullBody),
+        chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
+            .unwrap_or(SplitKind::FullBody),
+        include_warmup: row.get::<_, i64>(7)? != 0,
+        include_plyo: row.get::<_, i64>(8)? != 0,
+        include_cardio: row.get::<_, i64>(9)? != 0,
+        include_stretch: row.get::<_, i64>(10)? != 0,
+        status: row.get(11)?,
+    })
 }
 
 fn map_workout_set_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSet, rusqlite::Error> {
@@ -1765,6 +1822,66 @@ mod tests {
         let all_completed = store.list_all_completed_sets().unwrap();
         let ids: Vec<&str> = all_completed.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["s-wu", "s-old", "s-swap", "s-seed"]);
+    }
+
+    #[test]
+    fn save_load_and_clear_active_checkpoint_round_trips() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+        assert_eq!(store.load_active_checkpoint().unwrap(), None);
+
+        store
+            .save_active_checkpoint("sess-1", "workout", r#"{"step":1}"#, 1000)
+            .unwrap();
+        assert_eq!(
+            store.load_active_checkpoint().unwrap(),
+            Some(("sess-1".into(), "workout".into(), r#"{"step":1}"#.into(), 1000))
+        );
+
+        // Overwrite keeps a single row (id = 1)
+        store
+            .save_active_checkpoint("sess-2", "stretch", r#"{"step":2}"#, 2000)
+            .unwrap();
+        assert_eq!(
+            store.load_active_checkpoint().unwrap(),
+            Some(("sess-2".into(), "stretch".into(), r#"{"step":2}"#.into(), 2000))
+        );
+
+        store.clear_active_checkpoint().unwrap();
+        assert_eq!(store.load_active_checkpoint().unwrap(), None);
+    }
+
+    #[test]
+    fn sets_from_abandoned_sessions_are_left_out_of_history() {
+        let store = LocalStore::open_in_memory("pixel-9").unwrap();
+        for (sid, status) in [("done", "completed"), ("dropped", "abandoned"), ("live", "active")] {
+            store
+                .conn
+                .execute_batch(&format!(
+                    "INSERT INTO workout_sessions (id, location_id, started_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                     VALUES ('{sid}', 'loc-home', 1000, 45, 'push', 'push', 0, 0, 0, 0, '{status}');
+                     INSERT INTO exercise_blocks (id, session_id, block_order, execution_mode, planned_exercise_id, rest_between_sets_sec)
+                     VALUES ('blk-{sid}', '{sid}', 0, 'sequential', 'db-bench-press', 90);
+                     INSERT INTO workout_sets (id, block_id, exercise_id, set_index, set_kind, actual_weight_lb, actual_reps, completed_at)
+                     VALUES ('set-{sid}', 'blk-{sid}', 'db-bench-press', 0, 'working', 100, 10, 1500);"
+                ))
+                .unwrap();
+        }
+        let mut recent: Vec<String> =
+            store.list_sets_since(0).unwrap().into_iter().map(|s| s.id).collect();
+        recent.sort();
+        assert_eq!(recent, ["set-done", "set-live"]);
+        let mut all: Vec<String> =
+            store.list_all_completed_sets().unwrap().into_iter().map(|s| s.id).collect();
+        all.sort();
+        assert_eq!(all, ["set-done", "set-live"]);
+        let mut history: Vec<String> = store
+            .list_exercise_history("db-bench-press", 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.set.id)
+            .collect();
+        history.sort();
+        assert_eq!(history, ["set-done", "set-live"]);
     }
 
     #[test]

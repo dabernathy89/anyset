@@ -19,6 +19,7 @@ dependencies = [
  "anyset-sync",
  "anyset-vision-bridge",
  "rune",
+ "serde",
  "serde_json",
  "uuid",
 ]

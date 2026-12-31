@@ -64,6 +64,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
         Overlay::WorkoutAlerts => Some(workout_alerts_sheet(s, now_ms, insets)),
         Overlay::ConfirmEndWorkout => Some(confirm_end_workout_sheet(s, now_ms, insets)),
+        Overlay::ConfirmDiscardWorkout => Some(confirm_discard_workout_sheet(s, now_ms, insets)),
         Overlay::Info {
             exercise_id,
             block_idx,
@@ -82,7 +83,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::Swap {
             block_idx,
             slot_idx,
-        } => Some(swap_sheet(s, *block_idx, *slot_idx, scale, insets)),
+        } => Some(swap_sheet(s, *block_idx, *slot_idx, now_ms, scale, insets)),
     }
 }
 
@@ -1141,7 +1142,14 @@ fn info_sheet(
     modal_shell_with_close_label("info_sheet", "Exercise Info", close_label, insets, body)
 }
 
-fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: SafeInsets) -> El {
+fn swap_sheet(
+    s: &State,
+    block_idx: usize,
+    slot_idx: usize,
+    now_ms: i64,
+    scale: f32,
+    insets: SafeInsets,
+) -> El {
     let candidates = s.swap_candidates(block_idx, slot_idx);
     let prefer_mode = s.swap_prefer_mode;
 
@@ -1325,7 +1333,7 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                                 keycap(format!("swap_pick_{idx}"), "Use", false, 48.0)
                                     .px(12.0)
                                     .on_press(move |st: &mut State, tx: &mut Tx| {
-                                        st.apply_swap(block_idx, slot_idx, &ex_id, tx);
+                                        st.apply_swap(block_idx, slot_idx, &ex_id, now_ms, tx);
                                     }),
                             ),
                     ),
@@ -1425,6 +1433,80 @@ fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         );
 
     bottom_sheet("confirm_end_workout_sheet", title, insets, body)
+}
+
+fn confirm_discard_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    let Some(active) = &s.active else {
+        return el();
+    };
+    let logged_sets = active.all_session_sets.len();
+    let sets_word = if logged_sets == 1 { "set" } else { "sets" };
+    let elapsed_sec = ((active.end_ms_if_closed_at(now_ms) - active.started_at_ms) / 1000).max(0);
+    let elapsed_str = crate::app::format_mmss(elapsed_sec);
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(format!(
+                "This ends your {} session. Its {logged_sets} logged {sets_word} won't count toward your progress or recovery. This can't be undone.",
+                split_label(active.split_kind)
+            ))
+            .font(sans(14.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("{logged_sets} {sets_word} logged"))
+                        .font(mono(13.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(elapsed_str)
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            keycap("cancel_discard_workout_btn", "KEEP WORKOUT", false, 54.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::None;
+                    tx.haptic(rune::Haptic::Selection);
+                }),
+        )
+        .child(
+            el().key("confirm_discard_workout_btn")
+                .role("button")
+                .label("Discard workout")
+                .focusable(true)
+                .w_full()
+                .h(54.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| st.discard_active_workout(now_ms, tx))
+                .child(
+                    text("DISCARD WORKOUT")
+                        .font(mono(15.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
+                ),
+        );
+
+    bottom_sheet("confirm_discard_workout_sheet", "Discard workout?", insets, body)
 }
 
 fn rir_help_sheet(insets: SafeInsets) -> El {
@@ -3312,6 +3394,13 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
             }),
         )
         .child(
+            if s.is_session_in_progress(session_id) {
+                text("In progress. Finish or discard it from Today before deleting it.")
+                    .key("session_in_progress_note")
+                    .font(mono(12.0, 500.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap()
+            } else {
             el().key("session_delete_btn")
                 .role("button")
                 .label("Delete session")
@@ -3330,7 +3419,8 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
                     text("DELETE SESSION")
                         .font(mono(14.0, 700.0))
                         .color(Color::srgb(STATE_FATIGUED)),
-                ),
+                )
+            },
         );
 
     let body = col()
