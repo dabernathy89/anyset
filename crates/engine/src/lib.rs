@@ -8,8 +8,8 @@ pub mod recovery;
 
 pub use planner::{
     BlockRole, HARD_SESSION_MUSCLE_CAP, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate,
-    count_excluded_swaps, effective_session_muscle_cap, exercise_available, per_session_muscle_cap,
-    plan_workout, prescribe_for_history, rank_similar_swaps, recommend_split,
+    effective_session_muscle_cap, exercise_available, per_session_muscle_cap, plan_workout,
+    prescribe_for_history, rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
@@ -1074,12 +1074,25 @@ mod tests {
         assert!(!picked.contains(&"bench-press"));
         assert!(picked.contains(&"incline-db-press"));
 
-        // Swaps hard-exclude Excluded items and count them; Favorite ranks ahead of non-chain items
+        // Swaps keep Excluded items reachable at the very bottom (after all non-excluded swaps)
         let cur = cat.get("dumbbell-floor-press").unwrap();
         let swaps = rank_similar_swaps(&cat, cur, false, &eq, &[], &prefs, now, false, 10);
-        assert!(swaps.iter().all(|c| c.exercise_id != "db-bench-press"));
-        assert!(swaps.iter().all(|c| c.exercise_id != "bench-press"));
-        assert!(count_excluded_swaps(&cat, cur, &eq, &prefs) >= 2);
+        let first_excl = swaps
+            .iter()
+            .position(|c| prefs.get(&c.exercise_id) == Some(&ExercisePreference::Excluded))
+            .expect("excluded lifts stay available at the bottom of swaps");
+        assert!(
+            first_excl > 0,
+            "non-excluded swaps must rank ahead of excluded swaps"
+        );
+        assert!(
+            swaps[first_excl..]
+                .iter()
+                .all(|c| prefs.get(&c.exercise_id) == Some(&ExercisePreference::Excluded)),
+            "all excluded swaps must sit strictly at the bottom of the list"
+        );
+        assert!(swaps[first_excl..].iter().any(|c| c.exercise_id == "db-bench-press"));
+        assert!(swaps[first_excl..].iter().any(|c| c.exercise_id == "bench-press"));
 
         // Favorite non-chain alternative ranks ahead of neutral non-chain alternatives
         let mut fav_only = HashMap::new();

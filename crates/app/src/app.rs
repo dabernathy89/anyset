@@ -19,8 +19,8 @@ use anyset_domain::{
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
-    WarmupRampSet, compute_recovery, count_excluded_swaps, display_to_total_load, plan_workout,
-    prescribe_for_history, rank_similar_swaps,
+    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_for_history,
+    rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -2810,17 +2810,21 @@ impl State {
         // If the pattern only had 1 available exercise at this location, include same-primary-muscle backups
         if cands.is_empty() {
             let primary: Vec<MuscleGroup> = spec.primary_muscles().collect();
+            let mut regular = Vec::new();
+            let mut excluded = Vec::new();
             for alt in self.catalog.all() {
                 if alt.id == spec.id || alt.category != spec.category {
-                    continue;
-                }
-                if self.exercise_preferences.get(&alt.id) == Some(&ExercisePreference::Excluded) {
                     continue;
                 }
                 if !anyset_engine::exercise_available(alt, &self.location_equipment) {
                     continue;
                 }
                 if alt.primary_muscles().any(|m| primary.contains(&m)) {
+                    let is_excl =
+                        self.exercise_preferences.get(&alt.id) == Some(&ExercisePreference::Excluded);
+                    if !is_excl && regular.len() >= 5 {
+                        continue;
+                    }
                     let presc = prescribe_for_history(
                         &self.catalog,
                         alt,
@@ -2829,45 +2833,24 @@ impl State {
                         self.now_ms / 1000,
                         self.bypass_reacclimation,
                     );
-                    cands.push(SwapCandidate {
+                    let item = SwapCandidate {
                         exercise_id: alt.id.clone(),
                         name: alt.name.clone(),
                         avoids_cap: is_capped && presc.cap_adaptation.is_none(),
                         prescribed: presc,
                         primary_overlap: 1.0,
-                    });
-                    if cands.len() >= 5 {
-                        break;
+                    };
+                    if is_excl {
+                        excluded.push(item);
+                    } else {
+                        regular.push(item);
                     }
                 }
             }
+            regular.extend(excluded);
+            cands = regular;
         }
         cands
-    }
-
-    pub fn excluded_swap_count(&self, block_idx: usize, slot_idx: usize) -> usize {
-        let ex_id = if let Some(active) = &self.active {
-            active
-                .blocks
-                .get(block_idx)
-                .and_then(|b| b.slots.get(slot_idx))
-                .map(|s| s.exercise_id.as_str())
-        } else {
-            self.plan
-                .blocks
-                .get(block_idx)
-                .and_then(|b| b.exercises.get(slot_idx))
-                .map(|s| s.exercise_id.as_str())
-        };
-        let Some(spec) = ex_id.and_then(|id| self.catalog.get(id)) else {
-            return 0;
-        };
-        count_excluded_swaps(
-            &self.catalog,
-            spec,
-            &self.location_equipment,
-            &self.exercise_preferences,
-        )
     }
 
     pub fn apply_swap(&mut self, block_idx: usize, slot_idx: usize, new_exercise_id: &str, tx: &mut Tx) {
@@ -5541,15 +5524,22 @@ mod tests {
             "excluding opening lift must immediately replace it in Today plan"
         );
 
-        // Close Info, open Swap on the replacement slot -> excluded lift must be hidden and counted in footer
+        // Close Info, open Swap on the replacement slot -> excluded lift sits at the bottom with EXCLUDED badge
         tap(&mut rt, "overlay_close_btn", 0.35);
         tap(&mut rt, "today_swap_0_0", 0.4);
         assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
         let cands = rt.state.swap_candidates(0, 0);
-        assert!(cands.iter().all(|c| c.exercise_id != original_first));
-        if rt.state.excluded_swap_count(0, 0) > 0 {
-            assert!(rt.find("swap_excluded_footer").is_some());
-        }
+        let excl_pos = cands
+            .iter()
+            .position(|c| c.exercise_id == original_first)
+            .expect("excluded lift should remain available at the bottom of Swap");
+        assert_eq!(
+            excl_pos,
+            cands.len() - 1,
+            "sole excluded lift must sit at the very bottom of Swap"
+        );
+        assert!(rt.find(&format!("swap_excluded_badge_{excl_pos}")).is_some());
+        assert!(rt.find("swap_excluded_footer").is_none());
 
         // Toggle Prefer From Now On, pick first candidate -> persists Favorite in SQLite
         tap(&mut rt, "swap_mode_prefer", 0.5);

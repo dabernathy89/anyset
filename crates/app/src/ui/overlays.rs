@@ -608,7 +608,7 @@ fn info_sheet(
 
     if cur_pref == Some(ExercisePreference::Excluded) {
         body = body.child(
-            text("Excluded from Today's plans and Swap suggestions (tap again to restore).")
+            text("Excluded from automatic plans; shown at the bottom of Swap (tap again to restore).")
                 .key("pref_excluded_note")
                 .font(sans(12.0, 500.0))
                 .color(Color::srgb(STATE_FATIGUED))
@@ -1068,7 +1068,6 @@ fn info_sheet(
 
 fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: SafeInsets) -> El {
     let candidates = s.swap_candidates(block_idx, slot_idx);
-    let excluded_hidden = s.excluded_swap_count(block_idx, slot_idx);
     let prefer_mode = s.swap_prefer_mode;
 
     let mode_toggle = row()
@@ -1116,14 +1115,10 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
 
     if candidates.is_empty() {
         list = list.child(
-            text(if excluded_hidden > 0 {
-                "All alternatives for this pattern are excluded. Clear exclusions in Exercise Info to restore options."
-            } else {
-                "No other same-pattern exercises available with your current location equipment."
-            })
-            .font(sans(14.0, 500.0))
-            .color(Color::srgb(TEXT_PRIMARY))
-            .wrap(),
+            text("No other same-pattern exercises available with your current location equipment.")
+                .font(sans(14.0, 500.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .wrap(),
         );
     } else {
         for (idx, cand) in candidates.into_iter().enumerate() {
@@ -1163,12 +1158,22 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                         .color(Color::srgb(STATE_READY)),
                 );
             }
+            let is_excluded = pref == Some(ExercisePreference::Excluded);
             if pref == Some(ExercisePreference::Disliked) {
                 has_badge = true;
                 badges = badges.child(
                     text("DISLIKED")
                         .font(mono(10.0, 700.0))
                         .color(Color::srgb(TEXT_SECONDARY)),
+                );
+            }
+            if is_excluded {
+                has_badge = true;
+                badges = badges.child(
+                    text("EXCLUDED")
+                        .key(format!("swap_excluded_badge_{idx}"))
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
                 );
             }
 
@@ -1179,7 +1184,11 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
                 .child(
                     text(cand.name)
                         .font(sans(14.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY))
+                        .color(Color::srgb(if is_excluded {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_PRIMARY
+                        }))
                         .wrap(),
                 )
                 .child(
@@ -1250,21 +1259,6 @@ fn swap_sheet(s: &State, block_idx: usize, slot_idx: usize, scale: f32, insets: 
     }
 
     content = content.child(list);
-
-    if excluded_hidden > 0 {
-        let noun = if excluded_hidden == 1 {
-            "exercise"
-        } else {
-            "exercises"
-        };
-        content = content.child(
-            text(format!("{excluded_hidden} excluded {noun} hidden"))
-                .key("swap_excluded_footer")
-                .font(mono(11.0, 600.0))
-                .color(Color::srgb(TEXT_SECONDARY))
-                .wrap(),
-        );
-    }
 
     modal_shell("swap_sheet", "Swap Exercise", insets, content)
 }

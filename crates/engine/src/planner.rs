@@ -1521,8 +1521,9 @@ pub fn prescribe_for_history(
 }
 
 /// Ranks biomechanically similar exercises available at the current location for 1-tap swapping.
-/// Always allows `ManualOnly` and `Advanced` RepDB entries so users can manually choose any lift,
-/// while hard-filtering `Excluded` exercises and prioritizing `Favorite` and `Mainstream` options.
+/// Always allows `ManualOnly`, `Advanced`, and `Excluded` RepDB entries so users are never caged:
+/// `Favorite` and `Mainstream` options rank near the top, while `Excluded` exercises are placed
+/// at the bottom of the list (after the top `limit` non-excluded options) so they remain reachable.
 #[allow(clippy::too_many_arguments)]
 pub fn rank_similar_swaps(
     catalog: &ExerciseCatalog,
@@ -1536,13 +1537,11 @@ pub fn rank_similar_swaps(
     limit: usize,
 ) -> Vec<SwapCandidate> {
     let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
-    let mut out = Vec::new();
+    let mut regular = Vec::new();
+    let mut excluded = Vec::new();
 
     for cand in catalog.by_pattern(current.pattern) {
         if cand.id == current.id || cand.category != current.category {
-            continue;
-        }
-        if exercise_preferences.get(&cand.id) == Some(&ExercisePreference::Excluded) {
             continue;
         }
         if !exercise_available(cand, location_equipment) {
@@ -1566,16 +1565,21 @@ pub fn rank_similar_swaps(
             bypass_reacclimation,
         );
         let avoids_cap = current_is_capped && prescribed.cap_adaptation.is_none();
-        out.push(SwapCandidate {
+        let item = SwapCandidate {
             exercise_id: cand.id.clone(),
             name: cand.name.clone(),
             prescribed,
             avoids_cap,
             primary_overlap: overlap,
-        });
+        };
+        if exercise_preferences.get(&cand.id) == Some(&ExercisePreference::Excluded) {
+            excluded.push(item);
+        } else {
+            regular.push(item);
+        }
     }
 
-    out.sort_by(|a, b| {
+    let cmp = |a: &SwapCandidate, b: &SwapCandidate| {
         let a_chain = current.cap_escalation_chain.contains(&a.exercise_id);
         let b_chain = current.cap_escalation_chain.contains(&b.exercise_id);
         let a_pref = exercise_preferences.get(&a.exercise_id).copied();
@@ -1598,39 +1602,11 @@ pub fn rank_similar_swaps(
             .then_with(|| b.primary_overlap.total_cmp(&a.primary_overlap))
             .then_with(|| b_not_disliked.cmp(&a_not_disliked))
             .then_with(|| a.name.cmp(&b.name))
-    });
-    out.truncate(limit);
-    out
-}
+    };
 
-/// Counts same-pattern available exercises currently hidden from Swap by `Excluded` preference.
-pub fn count_excluded_swaps(
-    catalog: &ExerciseCatalog,
-    current: &ExerciseSpec,
-    location_equipment: &[LocationEquipment],
-    exercise_preferences: &HashMap<String, ExercisePreference>,
-) -> usize {
-    let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
-    catalog
-        .by_pattern(current.pattern)
-        .into_iter()
-        .filter(|cand| {
-            if cand.id == current.id || cand.category != current.category {
-                return false;
-            }
-            if exercise_preferences.get(&cand.id) != Some(&ExercisePreference::Excluded) {
-                return false;
-            }
-            if !exercise_available(cand, location_equipment) {
-                return false;
-            }
-            let cand_primary: HashSet<MuscleGroup> = cand.primary_muscles().collect();
-            let overlap = if cur_primary.is_empty() {
-                0.0
-            } else {
-                (cur_primary.intersection(&cand_primary).count() as f32) / (cur_primary.len() as f32)
-            };
-            overlap >= 0.5
-        })
-        .count()
+    regular.sort_by(&cmp);
+    regular.truncate(limit);
+    excluded.sort_by(&cmp);
+    regular.extend(excluded);
+    regular
 }
