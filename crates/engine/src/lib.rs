@@ -15,8 +15,10 @@ pub use prescription::{
     prescribe_exercise, total_to_display_setting,
 };
 pub use recovery::{
-    MuscleStatus, RecoverySnapshot, best_exercise_e1rm_lb, compute_recovery, estimate_e1rm_epley,
-    projected_reps_at_load, target_load_from_e1rm,
+    AdvisoryKind, DeloadSignal, MuscleStatus, RecoverySnapshot, WorkingE1rmEstimate,
+    best_exercise_e1rm_lb, compute_recovery, detect_deload_or_reacclimation, estimate_e1rm_epley,
+    projected_reps_at_load, reacclimation_factor_for_days, target_load_from_e1rm,
+    working_exercise_e1rm,
 };
 
 #[cfg(test)]
@@ -248,6 +250,9 @@ mod tests {
                 include_cardio: false,
                 include_stretch: true,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
             },
         );
         assert_eq!(plan.chosen_split, SplitKind::Upper);
@@ -261,6 +266,7 @@ mod tests {
             true,
             &home_gym_equipment(),
             &history,
+            now,
             5,
         );
         assert!(!swaps.is_empty());
@@ -489,6 +495,9 @@ mod tests {
                 include_cardio: true,
                 include_stretch: false,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
             },
         );
 
@@ -526,6 +535,9 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
             },
         );
         assert_eq!(cond_plan.chosen_split, SplitKind::Conditioning);
@@ -569,6 +581,9 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
             },
         );
         assert_eq!(upper_plan.blocks[0].role, BlockRole::PlyoPrimer);
@@ -589,6 +604,9 @@ mod tests {
                 include_cardio: false,
                 include_stretch: false,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
             },
         );
         assert!(
@@ -717,5 +735,160 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    fn mk_completed_set(
+        id: &str,
+        ex_id: &str,
+        weight_lb: f32,
+        reps: u16,
+        rir: f32,
+        completed_at: i64,
+    ) -> WorkoutSet {
+        WorkoutSet {
+            id: id.into(),
+            block_id: format!("blk-{id}"),
+            exercise_id: ex_id.into(),
+            set_index: 0,
+            set_kind: SetKind::Working,
+            target_weight_lb: Some(weight_lb),
+            target_reps_min: Some(6),
+            target_reps_max: Some(10),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(weight_lb),
+            actual_reps: Some(reps),
+            actual_rir: Some(rir),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: Some(120),
+            completed_at: Some(completed_at),
+        }
+    }
+
+    #[test]
+    fn recency_weighted_e1rm_favors_recent_exposures_while_preserving_all_time_pr() {
+        let now = 1_750_000_000i64;
+        // Old peak 60 days ago: 157.14 * (1 + 12/30) = 220 lb e1RM
+        let old_peak = mk_completed_set("old", "db-bench-press", 157.14285, 10, 2.0, now - 60 * 86_400);
+        // Recent session 3 days ago: 132.14 * (1 + 12/30) = 185 lb e1RM
+        let recent = mk_completed_set("new", "db-bench-press", 132.14285, 10, 2.0, now - 3 * 86_400);
+        let history = vec![old_peak, recent];
+
+        let est = working_exercise_e1rm("db-bench-press", &history, now, 12, 2.0)
+            .expect("estimate exists");
+        assert!((est.all_time_pr_lb - 220.0).abs() < 0.5, "got {}", est.all_time_pr_lb);
+        assert!(
+            est.working_e1rm_lb > 185.0 && est.working_e1rm_lb < 196.0,
+            "working e1RM should track close to recent 185 lb, got {}",
+            est.working_e1rm_lb
+        );
+        assert_eq!(est.reacclimation_factor, 1.0);
+        assert_eq!(best_exercise_e1rm_lb("db-bench-press", &history).unwrap().round(), 220.0);
+    }
+
+    proptest! {
+        #[test]
+        fn detraining_reacclimation_factor_is_bounded_and_monotonic(
+            days_a in 0.0f32..120.0f32,
+            days_b in 0.0f32..120.0f32,
+        ) {
+            let (lo, hi) = if days_a <= days_b { (days_a, days_b) } else { (days_b, days_a) };
+            let f_lo = reacclimation_factor_for_days(lo);
+            let f_hi = reacclimation_factor_for_days(hi);
+            if lo <= 14.0 {
+                prop_assert_eq!(f_lo, 1.0);
+            }
+            prop_assert!(f_lo >= 0.85 && f_lo <= 1.0);
+            prop_assert!(f_hi >= 0.85 && f_hi <= 1.0);
+            prop_assert!(f_hi <= f_lo + 1e-6);
+        }
+    }
+
+    #[test]
+    fn stall_detector_triggers_deload_on_multi_session_regression_and_deload_mode_trims_sets() {
+        let cat = load_real_catalog();
+        let now = 1_750_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let history = vec![
+            mk_completed_set("b1", "db-bench-press", 140.0, 10, 2.0, now - 21 * 86_400),
+            mk_completed_set("b2", "db-bench-press", 130.0, 10, 2.0, now - 10 * 86_400),
+            mk_completed_set("b3", "db-bench-press", 120.0, 10, 1.0, now - 2 * 86_400),
+            mk_completed_set("r1", "one-arm-dumbbell-row", 70.0, 10, 2.0, now - 21 * 86_400),
+            mk_completed_set("r2", "one-arm-dumbbell-row", 65.0, 10, 2.0, now - 10 * 86_400),
+            mk_completed_set("r3", "one-arm-dumbbell-row", 55.0, 10, 1.0, now - 2 * 86_400),
+        ];
+        let rec = compute_recovery(&cat, &targets, &history, now);
+        let sig = detect_deload_or_reacclimation(&cat, &rec, &history, now)
+            .expect("should detect multi-lift regression");
+        assert_eq!(sig.kind, AdvisoryKind::DeloadSuggested);
+        assert_eq!(sig.affected_exercises.len(), 2);
+
+        let eq = home_gym_equipment();
+        let normal = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &history,
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let deload = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &history,
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                deload_mode: true,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        let normal_sets: u16 = normal.blocks.iter().map(|b| b.sets as u16).sum();
+        let deload_sets: u16 = deload.blocks.iter().map(|b| b.sets as u16).sum();
+        assert!(deload_sets < normal_sets, "deload {deload_sets} should be < normal {normal_sets}");
+        assert!(deload.blocks.iter().all(|b| b.exercises.iter().all(|e| e.target_rir == 4.0)));
+    }
+
+    #[test]
+    fn double_progression_cue_triggers_when_hitting_rep_max_at_target_rir() {
+        let now = 1_750_000_000i64;
+        let hit_top = vec![mk_completed_set("top", "db-bench-press", 110.0, 12, 2.0, now - 3 * 86_400)];
+        let est = working_exercise_e1rm("db-bench-press", &hit_top, now, 12, 2.0).unwrap();
+        assert!(est.progression_cue.is_some());
+
+        let short_reps = vec![mk_completed_set("low", "db-bench-press", 110.0, 9, 2.0, now - 3 * 86_400)];
+        let est2 = working_exercise_e1rm("db-bench-press", &short_reps, now, 12, 2.0).unwrap();
+        assert!(est2.progression_cue.is_none());
+
+        let grind = vec![mk_completed_set("gr", "db-bench-press", 110.0, 12, 0.0, now - 3 * 86_400)];
+        let est3 = working_exercise_e1rm("db-bench-press", &grind, now, 12, 2.0).unwrap();
+        assert!(est3.progression_cue.is_none());
     }
 }

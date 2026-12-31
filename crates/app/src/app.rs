@@ -18,9 +18,9 @@ use anyset_domain::{
     WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
-    BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
-    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
-    rank_similar_swaps,
+    AdvisoryKind, BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
+    SwapCandidate, WarmupRampSet, compute_recovery, display_to_total_load, plan_workout,
+    prescribe_exercise, rank_similar_swaps, working_exercise_e1rm,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -230,6 +230,9 @@ pub struct State {
     pub include_plyo: bool,
     pub include_cardio: bool,
     pub include_stretch: bool,
+    pub deload_mode_today: bool,
+    pub dismissed_advisory_kind: Option<AdvisoryKind>,
+    pub bypass_reacclimation: bool,
     pub plan: PlannedWorkout,
     // Active workout (when in Warmup / Workout / Stretch / Summary)
     pub active: Option<ActiveWorkout>,
@@ -409,9 +412,7 @@ impl State {
             .list_location_equipment(&active_location_id)
             .unwrap_or_default();
         let muscle_targets = store.list_muscle_targets().unwrap_or_default();
-        let history = store
-            .list_sets_since(now_sec - 14 * 86_400)
-            .unwrap_or_default();
+        let history = store.list_all_completed_sets().unwrap_or_default();
 
         let bool_setting = |store: &LocalStore, key: &str, default: bool| -> bool {
             store
@@ -440,6 +441,9 @@ impl State {
                 include_cardio,
                 include_stretch,
                 allow_supersets: true,
+                deload_mode: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now_sec,
             },
         );
 
@@ -465,6 +469,9 @@ impl State {
             include_plyo,
             include_cardio,
             include_stretch,
+            deload_mode_today: false,
+            dismissed_advisory_kind: None,
+            bypass_reacclimation: false,
             plan,
             active: None,
             new_band_lb: 25,
@@ -1075,10 +1082,7 @@ impl State {
             .store
             .list_location_equipment(&self.active_location_id)
             .unwrap_or_default();
-        self.history = self
-            .store
-            .list_sets_since(now_sec - 14 * 86_400)
-            .unwrap_or_default();
+        self.history = self.store.list_all_completed_sets().unwrap_or_default();
         self.recovery = compute_recovery(&self.catalog, &self.muscle_targets, &self.history, now_sec);
         self.plan = plan_workout(
             &self.catalog,
@@ -1093,8 +1097,39 @@ impl State {
                 include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
                 allow_supersets: true,
+                deload_mode: self.deload_mode_today,
+                bypass_reacclimation: self.bypass_reacclimation,
+                now_epoch_sec: now_sec,
             },
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #16 Advisory Controls (Deload & Detraining Re-Acclimation)
+    // -------------------------------------------------------------------------
+
+    pub fn apply_deload_today(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.deload_mode_today = true;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn clear_deload_today(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.deload_mode_today = false;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn dismiss_advisory(&mut self, tx: &mut Tx) {
+        self.dismissed_advisory_kind = self.plan.deload_signal.as_ref().map(|d| d.kind);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn use_full_load_reacclimation(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.bypass_reacclimation = true;
+        self.dismissed_advisory_kind = Some(AdvisoryKind::Reacclimation);
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
     }
 
     // -------------------------------------------------------------------------
@@ -2051,6 +2086,10 @@ impl State {
                     cap_adaptation: None,
                     use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
                     suggested_band_boost_lb: None,
+                    working_e1rm_lb: None,
+                    all_time_pr_lb: None,
+                    reacclimation_pct: None,
+                    progression_cue: None,
                 }],
                 total_rounds: rounds,
                 current_round: 1,
@@ -2685,6 +2724,7 @@ impl State {
             is_capped,
             &self.location_equipment,
             &self.history,
+            self.now_ms / 1000,
             6,
         );
 
@@ -2727,15 +2767,47 @@ impl State {
             return;
         };
         let default_e1rm = if spec.is_compound { 135.0 } else { 55.0 };
-        let e1rm = anyset_engine::best_exercise_e1rm_lb(new_exercise_id, &self.history)
-            .unwrap_or(default_e1rm);
-        let prescribed = prescribe_exercise(
+        let target_rir = if self.deload_mode_today { 4.0 } else { 2.0 };
+        let est = working_exercise_e1rm(
+            new_exercise_id,
+            &self.history,
+            self.now_ms / 1000,
+            spec.default_rep_max,
+            2.0,
+        );
+        let (base_e1rm, working_e1rm_lb, all_time_pr_lb, reacclimation_pct, progression_cue) =
+            match est {
+                Some(e) => {
+                    let eff = if self.bypass_reacclimation && e.reacclimation_factor < 1.0 {
+                        e.working_e1rm_lb / e.reacclimation_factor
+                    } else {
+                        e.working_e1rm_lb
+                    };
+                    let pct = if !self.bypass_reacclimation && e.reacclimation_factor < 0.999 {
+                        Some(((1.0 - e.reacclimation_factor) * 100.0).round().max(1.0) as u8)
+                    } else {
+                        None
+                    };
+                    (eff, Some(eff), Some(e.all_time_pr_lb), pct, e.progression_cue)
+                }
+                None => (default_e1rm, None, None, None, None),
+            };
+        let scaled_e1rm = if self.deload_mode_today {
+            base_e1rm * 0.90
+        } else {
+            base_e1rm
+        };
+        let mut prescribed = prescribe_exercise(
             &self.catalog,
             spec,
             &self.location_equipment,
-            e1rm,
-            2.0,
+            scaled_e1rm,
+            target_rir,
         );
+        prescribed.working_e1rm_lb = working_e1rm_lb;
+        prescribed.all_time_pr_lb = all_time_pr_lb;
+        prescribed.reacclimation_pct = reacclimation_pct;
+        prescribed.progression_cue = progression_cue;
 
         if let Some(active) = &mut self.active {
             if let Some(blk) = active.blocks.get_mut(block_idx) {
@@ -3054,6 +3126,39 @@ pub fn execution_mode_badge(mode: ExecutionMode) -> &'static str {
     }
 }
 
+fn seed_scene_sets(store: &mut LocalStore, samples: &[(&str, &str, f32, u16, f32, i64)]) {
+    for (i, (id, ex, w, reps, rir, ts)) in samples.iter().enumerate() {
+        let _ = store.upsert_workout_set(
+            &WorkoutSet {
+                id: (*id).into(),
+                block_id: format!("scene-blk-{id}"),
+                exercise_id: (*ex).into(),
+                set_index: i as u16,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(*w),
+                target_reps_min: Some(6),
+                target_reps_max: Some(10),
+                target_rir: Some(*rir),
+                actual_weight_lb: Some(*w),
+                actual_reps: Some(*reps),
+                actual_rir: Some(*rir),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: Some(120),
+                completed_at: Some(*ts),
+            },
+            *ts,
+        );
+    }
+}
+
 pub fn start() {
     #[cfg(target_os = "android")]
     anyset_android_bridge::init_android_runtime(
@@ -3081,6 +3186,50 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("today-deload", |s| {
+                let now_sec = s.now_ms / 1000;
+                let _ = s.store.clear_workout_history();
+                let samples = [
+                    ("dl-b1", "db-bench-press", 140.0, 10, 2.0, now_sec - 21 * 86_400),
+                    ("dl-b2", "db-bench-press", 130.0, 10, 2.0, now_sec - 10 * 86_400),
+                    ("dl-b3", "db-bench-press", 120.0, 10, 1.0, now_sec - 2 * 86_400),
+                    ("dl-r1", "one-arm-dumbbell-row", 70.0, 10, 2.0, now_sec - 21 * 86_400),
+                    ("dl-r2", "one-arm-dumbbell-row", 65.0, 10, 2.0, now_sec - 10 * 86_400),
+                    ("dl-r3", "one-arm-dumbbell-row", 55.0, 10, 1.0, now_sec - 2 * 86_400),
+                ];
+                seed_scene_sets(&mut s.store, &samples);
+                s.recompute_plan(s.now_ms);
+            }),
+            ("today-reacclimation", |s| {
+                let now_sec = s.now_ms / 1000;
+                let _ = s.store.clear_workout_history();
+                let samples = [
+                    ("ra-sq1", "squat", 275.0, 6, 2.0, now_sec - 18 * 86_400),
+                    ("ra-bp1", "db-bench-press", 130.0, 10, 2.0, now_sec - 18 * 86_400),
+                ];
+                seed_scene_sets(&mut s.store, &samples);
+                s.active_location_id = crate::seed::GYM_LOC_ID.into();
+                s.split_override = Some(SplitKind::Lower);
+                s.recompute_plan(s.now_ms);
+                let mut tx = Tx::default();
+                if !s.plan.blocks.is_empty() {
+                    s.apply_swap(0, 0, "squat", &mut tx);
+                }
+            }),
+            ("info-reacclimation", |s| {
+                let now_sec = s.now_ms / 1000;
+                let _ = s.store.clear_workout_history();
+                let samples = [
+                    ("inf-old", "db-bench-press", 130.0, 10, 2.0, now_sec - 60 * 86_400),
+                    ("inf-mid", "db-bench-press", 110.0, 10, 2.0, now_sec - 21 * 86_400),
+                ];
+                seed_scene_sets(&mut s.store, &samples);
+                s.active_location_id = crate::seed::GYM_LOC_ID.into();
+                s.split_override = Some(SplitKind::Push);
+                s.recompute_plan(s.now_ms);
+                let mut tx = Tx::default();
+                s.open_exercise_info("db-bench-press", None, None, InfoReturn::None, &mut tx);
             }),
         ],
         fonts: BUNDLED_FONTS,
@@ -5141,5 +5290,153 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn squat_275x6_prescribes_similar_load_at_13_and_15_days_off_never_default() {
+        use crate::seed::GYM_LOC_ID;
+
+        let t0_sec: i64 = 1_750_000_000;
+        let t0_ms = t0_sec * 1000;
+        let mut state = State::new_in_memory(t0_ms);
+        state.store.clear_workout_history().unwrap();
+        seed_scene_sets(
+            &mut state.store,
+            &[("sq-275", "squat", 275.0, 6, 2.0, t0_sec)],
+        );
+        state.active_location_id = GYM_LOC_ID.into();
+        state.split_override = Some(SplitKind::Lower);
+
+        let prescribe_squat = |st: &mut State| {
+            let mut tx = Tx::default();
+            st.apply_swap(0, 0, "squat", &mut tx);
+            st.plan.blocks[0].exercises[0].clone()
+        };
+
+        // At 13 days off: zero detraining decay, full history preserved via list_all_completed_sets
+        state.recompute_plan((t0_sec + 13 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set at 13 days"
+        );
+        let sq_13 = prescribe_squat(&mut state);
+        assert!(
+            sq_13.working_e1rm_lb.unwrap() > 340.0,
+            "expected ~348 lb e1RM at 13d, got {:?}",
+            sq_13.working_e1rm_lb
+        );
+        assert_eq!(sq_13.reacclimation_pct, None);
+        assert!(
+            sq_13.display_setting_lb >= 245.0,
+            "expected squat working load near 260-275 lb at 13d, got {}",
+            sq_13.display_setting_lb
+        );
+        assert!(state.plan.deload_signal.is_none());
+
+        // At 15 days off: previously DROPPED to 135 lb default because of 14-day truncation bug!
+        // Now history is loaded in full, load stays similar with modest ~1% re-acclimation.
+        state.recompute_plan((t0_sec + 15 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set past 14 days (15d off)"
+        );
+        let sq_15 = prescribe_squat(&mut state);
+        assert!(
+            sq_15.working_e1rm_lb.unwrap() > 335.0,
+            "expected ~346 lb e1RM at 15d, got {:?}",
+            sq_15.working_e1rm_lb
+        );
+        assert!(
+            sq_15.display_setting_lb >= sq_13.display_setting_lb * 0.96
+                && sq_15.display_setting_lb <= sq_13.display_setting_lb,
+            "expected 15d load {} to be similar to 13d load {} (modest decay, never default!)",
+            sq_15.display_setting_lb,
+            sq_13.display_setting_lb
+        );
+        assert_eq!(
+            state.plan.deload_signal.as_ref().map(|d| d.kind),
+            Some(AdvisoryKind::Reacclimation)
+        );
+
+        // At 28 days off: modest ~7-8% reduction, still way above generic 135 lb default.
+        state.recompute_plan((t0_sec + 28 * 86_400) * 1000);
+        assert!(
+            state.history.iter().any(|s| s.exercise_id == "squat"),
+            "state.history must retain squat set at 28 days off"
+        );
+        let sq_28 = prescribe_squat(&mut state);
+        assert!(
+            sq_28.display_setting_lb > 225.0 && sq_28.display_setting_lb < sq_13.display_setting_lb,
+            "expected modest reduction at 28d (>225 lb), got {} vs 13d {}",
+            sq_28.display_setting_lb,
+            sq_13.display_setting_lb
+        );
+
+        // Also verify weekly recovery volume window stays strictly 7 days (zero fatigue at 15d & 28d).
+        assert_eq!(state.recovery.muscles[&MuscleGroup::Quads].weekly_effective_sets, 0.0);
+
+        // User tapping "Use Full Load" clears re-acclimation scaling while keeping history.
+        let mut tx = Tx::default();
+        state.use_full_load_reacclimation((t0_sec + 28 * 86_400) * 1000, &mut tx);
+        let sq_bypass = prescribe_squat(&mut state);
+        assert_eq!(sq_bypass.reacclimation_pct, None);
+        assert!(
+            sq_bypass.display_setting_lb >= sq_28.display_setting_lb,
+            "bypassing re-acclimation should restore full working load"
+        );
+    }
+
+    #[test]
+    fn today_advisory_banner_apply_deload_and_dismiss_flow() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let now_sec = base_ms / 1000;
+        let mut state = State::new_in_memory(base_ms);
+        state.store.clear_workout_history().unwrap();
+        seed_scene_sets(
+            &mut state.store,
+            &[
+                ("dl-b1", "db-bench-press", 140.0, 10, 2.0, now_sec - 21 * 86_400),
+                ("dl-b2", "db-bench-press", 130.0, 10, 2.0, now_sec - 10 * 86_400),
+                ("dl-b3", "db-bench-press", 120.0, 10, 1.0, now_sec - 2 * 86_400),
+                ("dl-r1", "one-arm-dumbbell-row", 70.0, 10, 2.0, now_sec - 21 * 86_400),
+                ("dl-r2", "one-arm-dumbbell-row", 65.0, 10, 2.0, now_sec - 10 * 86_400),
+                ("dl-r3", "one-arm-dumbbell-row", 55.0, 10, 1.0, now_sec - 2 * 86_400),
+            ],
+        );
+        state.recompute_plan(base_ms);
+        let initial_sets: u16 = state.plan.blocks.iter().map(|b| b.sets as u16).sum();
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Banner renders when DeloadSuggested triggers
+        assert!(rt.find("today_advisory_banner").is_some());
+        assert!(rt.find("advisory_apply_deload_btn").is_some());
+        assert!(rt.find("advisory_dismiss_btn").is_some());
+
+        // Apply deload trims sets and shifts target RIR to 4.0
+        tap(&mut rt, "advisory_apply_deload_btn", 0.1);
+        assert!(rt.state.deload_mode_today);
+        assert!(rt.find("today_deload_active_strip").is_some());
+        let deload_sets: u16 = rt.state.plan.blocks.iter().map(|b| b.sets as u16).sum();
+        assert!(deload_sets < initial_sets);
+        assert!(rt
+            .state
+            .plan
+            .blocks
+            .iter()
+            .all(|b| b.exercises.iter().all(|e| e.target_rir == 4.0)));
+
+        // Exiting deload and dismissing banner hides it cleanly
+        tap(&mut rt, "advisory_exit_deload_btn", 0.2);
+        assert!(!rt.state.deload_mode_today);
+        assert!(rt.find("today_advisory_banner").is_some());
+        tap(&mut rt, "advisory_dismiss_btn", 0.3);
+        assert!(rt.find("today_advisory_banner").is_none());
     }
 }

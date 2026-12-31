@@ -8,7 +8,9 @@ use anyset_domain::{
 use serde::{Deserialize, Serialize};
 
 use crate::prescription::{PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, prescribe_exercise};
-use crate::recovery::{RecoverySnapshot, best_exercise_e1rm_lb};
+use crate::recovery::{
+    DeloadSignal, RecoverySnapshot, detect_deload_or_reacclimation, working_exercise_e1rm,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +45,8 @@ pub struct PlannedWorkout {
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub blocks: Vec<PlannedBlock>,
     pub stretch_exercise_ids: Vec<String>,
+    /// Optional non-forced advisory (stall deload suggestion or detraining re-acclimation).
+    pub deload_signal: Option<DeloadSignal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +69,9 @@ pub struct PlanRequest<'a> {
     pub include_cardio: bool,
     pub include_stretch: bool,
     pub allow_supersets: bool,
+    pub deload_mode: bool,
+    pub bypass_reacclimation: bool,
+    pub now_epoch_sec: i64,
 }
 
 pub fn exercise_available(ex: &ExerciseSpec, location_equipment: &[LocationEquipment]) -> bool {
@@ -312,7 +319,15 @@ fn plan_plyo_primer(
         let rest_sec = ex.default_rest_sec.clamp(45, 75);
         let cost = estimate_block_min_for_mode(ExecutionMode::Sequential, default_sets, 1, rest_sec);
         if used_min + cost <= plyo_budget + 1.0 || out.is_empty() {
-            let mut presc = prescribe_for_history(catalog, ex, req.location_equipment, req.history);
+            let mut presc = prescribe_for_history(
+                catalog,
+                ex,
+                req.location_equipment,
+                req.history,
+                req.now_epoch_sec,
+                req.deload_mode,
+                req.bypass_reacclimation,
+            );
             // Keep plyo primer sets crisp and explosive rather than high-rep fatigue work
             presc.reps_min = ex.default_rep_min.clamp(4, 10);
             presc.reps_max = ex.default_rep_max.clamp(presc.reps_min, 12);
@@ -422,7 +437,15 @@ fn plan_cardio_finisher(
         };
         let cost = estimate_block_min_for_mode(mode, sets, 1, rest_sec);
         if used_min + cost <= cardio_budget + 1.5 || out.is_empty() {
-            let mut presc = prescribe_for_history(catalog, ex, req.location_equipment, req.history);
+            let mut presc = prescribe_for_history(
+                catalog,
+                ex,
+                req.location_equipment,
+                req.history,
+                req.now_epoch_sec,
+                req.deload_mode,
+                req.bypass_reacclimation,
+            );
             presc.use_myo_reps = false;
             used_min += cost;
             used_eq.insert(ex.primary_equipment.as_str());
@@ -641,7 +664,15 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             continue;
         }
         let ex_a = chosen[idx];
-        let presc_a = prescribe_for_history(catalog, ex_a, req.location_equipment, req.history);
+        let presc_a = prescribe_for_history(
+            catalog,
+            ex_a,
+            req.location_equipment,
+            req.history,
+            req.now_epoch_sec,
+            req.deload_mode,
+            req.bypass_reacclimation,
+        );
         let sets_a = base_sets_for(ex_a);
 
         // Pair antagonist superset for slots after the primary opener when allowed
@@ -657,7 +688,15 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             paired[idx] = true;
             paired[j] = true;
             let ex_b = chosen[j];
-            let presc_b = prescribe_for_history(catalog, ex_b, req.location_equipment, req.history);
+            let presc_b = prescribe_for_history(
+                catalog,
+                ex_b,
+                req.location_equipment,
+                req.history,
+                req.now_epoch_sec,
+                req.deload_mode,
+                req.bypass_reacclimation,
+            );
             let label = ((b'A' + (superset_idx as u8)) as char).to_string();
             superset_idx += 1;
             main_blocks.push(PlannedBlock {
@@ -691,7 +730,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     // Fine-tune main block set counts so the planned workout actually hits the selected time budget:
     // - If under budget (e.g. 60m/75m or sparse gym), add sets up to 5 on compounds/blocks.
     // - If over budget (e.g. tight 20m or when Plyo + Cardio are active), trim sets down to 2 starting from trailing accessories.
-    if !main_blocks.is_empty() {
+    if !main_blocks.is_empty() && !req.deload_mode {
         let mut safety = 0usize;
         while total_work_min(&main_blocks) + 2.5 < work_budget && safety < 24 {
             safety += 1;
@@ -736,6 +775,13 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             if !trimmed {
                 break;
             }
+        }
+    }
+
+    // Deload mode trims planned working sets per main block by ~40–50% (`(sets / 2).max(2)`).
+    if req.deload_mode {
+        for b in &mut main_blocks {
+            b.sets = (b.sets / 2).max(2);
         }
     }
 
@@ -786,6 +832,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
 
     let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
+    let deload_signal =
+        detect_deload_or_reacclimation(catalog, req.recovery, req.history, req.now_epoch_sec);
 
     PlannedWorkout {
         recommended_split,
@@ -800,6 +848,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         warmup_ramp,
         blocks,
         stretch_exercise_ids,
+        deload_signal,
     }
 }
 
@@ -815,16 +864,57 @@ fn adjusted_sets_for_fatigue(ex: &ExerciseSpec, recovery: &RecoverySnapshot) -> 
     }
 }
 
-fn prescribe_for_history(
+pub(crate) fn prescribe_for_history(
     catalog: &ExerciseCatalog,
     ex: &ExerciseSpec,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    now_epoch_sec: i64,
+    deload_mode: bool,
+    bypass_reacclimation: bool,
 ) -> PrescribedExercise {
     // Fallback default e1RM when an exercise has no history yet
     let default_e1rm = if ex.is_compound { 135.0 } else { 55.0 };
-    let e1rm = best_exercise_e1rm_lb(&ex.id, history).unwrap_or(default_e1rm);
-    prescribe_exercise(catalog, ex, location_equipment, e1rm, 2.0)
+    let target_rir = if deload_mode { 4.0 } else { 2.0 };
+    let est = working_exercise_e1rm(&ex.id, history, now_epoch_sec, ex.default_rep_max, 2.0);
+
+    let (base_e1rm, working_e1rm_lb, all_time_pr_lb, reacclimation_pct, progression_cue) =
+        match est {
+            Some(e) => {
+                let effective_working = if bypass_reacclimation && e.reacclimation_factor < 1.0 {
+                    e.working_e1rm_lb / e.reacclimation_factor
+                } else {
+                    e.working_e1rm_lb
+                };
+                let reaccl_pct = if !bypass_reacclimation && e.reacclimation_factor < 0.999 {
+                    Some(((1.0 - e.reacclimation_factor) * 100.0).round().max(1.0) as u8)
+                } else {
+                    None
+                };
+                (
+                    effective_working,
+                    Some(effective_working),
+                    Some(e.all_time_pr_lb),
+                    reaccl_pct,
+                    e.progression_cue,
+                )
+            }
+            None => (default_e1rm, None, None, None, None),
+        };
+
+    // Deload mode applies a gentle 0.90x load scale before snapping to equipment increments
+    let scaled_e1rm = if deload_mode {
+        base_e1rm * 0.90
+    } else {
+        base_e1rm
+    };
+
+    let mut prescribed = prescribe_exercise(catalog, ex, location_equipment, scaled_e1rm, target_rir);
+    prescribed.working_e1rm_lb = working_e1rm_lb;
+    prescribed.all_time_pr_lb = all_time_pr_lb;
+    prescribed.reacclimation_pct = reacclimation_pct;
+    prescribed.progression_cue = progression_cue;
+    prescribed
 }
 
 /// Ranks biomechanically similar exercises available at the current location for 1-tap swapping.
@@ -834,6 +924,7 @@ pub fn rank_similar_swaps(
     current_is_capped: bool,
     location_equipment: &[LocationEquipment],
     history: &[WorkoutSet],
+    now_epoch_sec: i64,
     limit: usize,
 ) -> Vec<SwapCandidate> {
     let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
@@ -855,7 +946,15 @@ pub fn rank_similar_swaps(
         if overlap < 0.5 {
             continue;
         }
-        let prescribed = prescribe_for_history(catalog, cand, location_equipment, history);
+        let prescribed = prescribe_for_history(
+            catalog,
+            cand,
+            location_equipment,
+            history,
+            now_epoch_sec,
+            false,
+            false,
+        );
         let avoids_cap = current_is_capped && prescribed.cap_adaptation.is_none();
         out.push(SwapCandidate {
             exercise_id: cand.id.clone(),

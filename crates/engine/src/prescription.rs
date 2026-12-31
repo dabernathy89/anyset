@@ -20,6 +20,14 @@ pub struct PrescribedExercise {
     pub cap_adaptation: Option<CapAdaptation>,
     pub use_myo_reps: bool,
     pub suggested_band_boost_lb: Option<f32>,
+    /// Recency-weighted working e1RM (after any detraining re-acclimation factor).
+    pub working_e1rm_lb: Option<f32>,
+    /// All-time best e1RM across full strength history.
+    pub all_time_pr_lb: Option<f32>,
+    /// Percentage reduction applied for detraining re-acclimation (e.g. `5` = `-5%`).
+    pub reacclimation_pct: Option<u8>,
+    /// Human-readable double-progression cue when applicable.
+    pub progression_cue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +92,10 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     };
 
@@ -107,6 +119,10 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -125,6 +141,10 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -192,6 +212,10 @@ pub fn prescribe_exercise(
         }),
         use_myo_reps,
         suggested_band_boost_lb,
+        working_e1rm_lb: None,
+        all_time_pr_lb: None,
+        reacclimation_pct: None,
+        progression_cue: None,
     }
 }
 
