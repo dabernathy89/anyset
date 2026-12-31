@@ -193,9 +193,12 @@ pub fn per_session_muscle_cap(muscle: MuscleGroup, recovery: &RecoverySnapshot) 
     cap.min(HARD_SESSION_MUSCLE_CAP)
 }
 
-/// Remaining fractional hard sets allowed for `muscle` in this session, respecting BOTH
-/// the per-session cap (`6.0..=8.0`, hard ceiling `10.0`) and the remaining weekly target
-/// (`weekly_target_sets - weekly_effective_sets`).
+/// Remaining fractional hard sets allowed for `muscle` in this session when it is trained
+/// directly (as a primary mover), respecting BOTH the per-session cap (`6.0..=8.0`, hard ceiling
+/// `10.0`) and the remaining weekly target (`weekly_target_sets - weekly_effective_sets`).
+///
+/// Secondary (synergist) work is bounded by `per_session_muscle_cap` alone: a helper muscle that
+/// already met its weekly target must not veto the exercise's primary muscle.
 pub fn effective_session_muscle_cap(muscle: MuscleGroup, recovery: &RecoverySnapshot) -> f32 {
     let session_cap = per_session_muscle_cap(muscle, recovery);
     match recovery.muscles.get(&muscle) {
@@ -225,32 +228,51 @@ impl CapBlockReason {
     }
 }
 
+/// Contributions below this never block an exercise, so trace weights can't veto it.
+const MEANINGFUL_CONTRIBUTION: f32 = 0.45;
+/// Matches `ExerciseSpec::primary_muscles`.
+const PRIMARY_CONTRIBUTION: f32 = 0.99;
+
+/// Session cap for one muscle plus which limit produced it. The weekly target only applies when
+/// the muscle is a primary mover; secondaries are held to the per-session cap alone.
+fn muscle_cap_for_role(
+    muscle: MuscleGroup,
+    is_primary: bool,
+    recovery: &RecoverySnapshot,
+) -> (f32, CapBlockReason) {
+    let session_cap = per_session_muscle_cap(muscle, recovery);
+    if !is_primary {
+        return (session_cap, CapBlockReason::SessionCap);
+    }
+    let cap = effective_session_muscle_cap(muscle, recovery);
+    let weekly_remaining = recovery
+        .muscles
+        .get(&muscle)
+        .filter(|st| st.weekly_target_sets > 0.0)
+        .map(|st| (st.weekly_target_sets - st.weekly_effective_sets).max(0.0));
+    let reason = match weekly_remaining {
+        Some(wr) if (wr - session_cap).abs() <= 1e-3 => CapBlockReason::Both,
+        Some(wr) if wr < session_cap => CapBlockReason::WeeklyCap,
+        _ => CapBlockReason::SessionCap,
+    };
+    (cap, reason)
+}
+
 fn max_fitting_sets_under_cap(
     ex: &ExerciseSpec,
     desired_sets: u8,
     session_muscle_sets: &HashMap<MuscleGroup, f32>,
     recovery: &RecoverySnapshot,
-    cap_multiplier: f32,
 ) -> (u8, CapBlockReason) {
     let mut max_sets = desired_sets;
     let mut reason = CapBlockReason::None;
     for c in &ex.muscles {
-        // Only enforce strict cap on meaningful contributions (>= 0.45) so trace weights don't block.
-        if c.weight < 0.45 {
+        if c.weight < MEANINGFUL_CONTRIBUTION {
             continue;
         }
         let cur = session_muscle_sets.get(&c.muscle).copied().unwrap_or(0.0);
-        let session_cap =
-            (per_session_muscle_cap(c.muscle, recovery) * cap_multiplier).min(HARD_SESSION_MUSCLE_CAP);
-        let weekly_remaining = recovery
-            .muscles
-            .get(&c.muscle)
-            .filter(|st| st.weekly_target_sets > 0.0)
-            .map(|st| (st.weekly_target_sets - st.weekly_effective_sets).max(0.0));
-        let cap = match weekly_remaining {
-            Some(wr) => session_cap.min(wr),
-            None => session_cap,
-        };
+        let (cap, limited_by) =
+            muscle_cap_for_role(c.muscle, c.weight >= PRIMARY_CONTRIBUTION, recovery);
         let remaining = (cap + 1e-3) - cur;
         let fit = if remaining <= 0.0 {
             0
@@ -258,15 +280,7 @@ fn max_fitting_sets_under_cap(
             (remaining / c.weight).floor().max(0.0) as u8
         };
         if fit < desired_sets {
-            let limiting_weekly = weekly_remaining.is_some_and(|wr| wr <= session_cap + 1e-3);
-            let limiting_session = weekly_remaining.is_none_or(|wr| session_cap <= wr + 1e-3);
-            if limiting_weekly && limiting_session {
-                reason.merge(CapBlockReason::Both);
-            } else if limiting_weekly {
-                reason.merge(CapBlockReason::WeeklyCap);
-            } else {
-                reason.merge(CapBlockReason::SessionCap);
-            }
+            reason.merge(limited_by);
         }
         max_sets = max_sets.min(fit);
     }
@@ -813,7 +827,6 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     desired_sets,
                     &session_muscle_sets,
                     req.recovery,
-                    1.0,
                 );
                 if allowed < 2 {
                     cap_reason.merge(reason);
@@ -929,7 +942,6 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     desired_sets,
                     &session_muscle_sets,
                     req.recovery,
-                    1.0,
                 );
                 if allowed < 2 {
                     continue;
@@ -1045,42 +1057,29 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                         continue;
                     }
                     if enforce_volume_cap && !is_conditioning_mode(b.execution_mode) {
-                        let mut needed: HashMap<MuscleGroup, f32> = HashMap::new();
+                        // (added fractional sets, trained as a primary by any paired exercise)
+                        let mut needed: HashMap<MuscleGroup, (f32, bool)> = HashMap::new();
                         for p in &b.exercises {
                             if let Some(spec) = catalog.get(&p.exercise_id) {
                                 for c in &spec.muscles {
-                                    if c.weight >= 0.45 {
-                                        *needed.entry(c.muscle).or_insert(0.0) += c.weight;
+                                    if c.weight >= MEANINGFUL_CONTRIBUTION {
+                                        let entry = needed.entry(c.muscle).or_insert((0.0, false));
+                                        entry.0 += c.weight;
+                                        entry.1 |= c.weight >= PRIMARY_CONTRIBUTION;
                                     }
                                 }
                             }
                         }
                         let mut limiting = CapBlockReason::None;
-                        let exceeds = needed.iter().any(|(&m, &add)| {
+                        for (&m, &(add, is_primary)) in &needed {
                             let cur = session_muscle_sets.get(&m).copied().unwrap_or(0.0);
-                            let session_cap = per_session_muscle_cap(m, req.recovery);
-                            let weekly_remaining = req
-                                .recovery
-                                .muscles
-                                .get(&m)
-                                .filter(|st| st.weekly_target_sets > 0.0)
-                                .map(|st| (st.weekly_target_sets - st.weekly_effective_sets).max(0.0));
-                            let cap = match weekly_remaining {
-                                Some(wr) => session_cap.min(wr),
-                                None => session_cap,
-                            };
+                            let (cap, limited_by) =
+                                muscle_cap_for_role(m, is_primary, req.recovery);
                             if cur + add > cap + 1e-3 {
-                                if weekly_remaining.is_some_and(|wr| wr <= session_cap + 1e-3) {
-                                    limiting.merge(CapBlockReason::WeeklyCap);
-                                }
-                                if weekly_remaining.is_none_or(|wr| session_cap <= wr + 1e-3) {
-                                    limiting.merge(CapBlockReason::SessionCap);
-                                }
-                                true
-                            } else {
-                                false
+                                limiting.merge(limited_by);
                             }
-                        });
+                        }
+                        let exceeds = limiting != CapBlockReason::None;
                         if exceeds {
                             cap_reason.merge(limiting);
                             continue;
@@ -1179,7 +1178,6 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 desired_sets,
                 &session_muscle_sets,
                 req.recovery,
-                1.0,
             );
             if allowed < 2 {
                 continue;

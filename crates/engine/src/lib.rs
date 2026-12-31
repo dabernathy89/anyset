@@ -970,6 +970,122 @@ mod tests {
         assert!(cond.volume_cap_note.is_none());
     }
 
+    /// Planned sets per muscle counting only exercises that train it as a primary mover.
+    fn planned_primary_sets(
+        cat: &ExerciseCatalog,
+        plan: &PlannedWorkout,
+    ) -> std::collections::HashMap<MuscleGroup, f32> {
+        let mut totals = std::collections::HashMap::new();
+        for b in plan.blocks.iter().filter(|b| b.role == BlockRole::Main) {
+            for p in &b.exercises {
+                for m in cat.get(&p.exercise_id).unwrap().primary_muscles() {
+                    *totals.entry(m).or_insert(0.0) += b.sets as f32;
+                }
+            }
+        }
+        totals
+    }
+
+    #[test]
+    fn helper_muscle_at_weekly_target_does_not_block_undertrained_primary() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+
+        for done in [
+            vec![MuscleGroup::Triceps],
+            vec![MuscleGroup::FrontDelts],
+            vec![MuscleGroup::Triceps, MuscleGroup::FrontDelts],
+        ] {
+            let mut rec = compute_recovery(&cat, &targets, &[], now);
+            for m in &done {
+                let st = rec.muscles.get_mut(m).unwrap();
+                st.weekly_effective_sets = st.weekly_target_sets;
+                st.due_score = 0.0;
+            }
+            for duration in [45u16, 60, 75] {
+                let plan = plan_workout(
+                    &cat,
+                    &PlanRequest {
+                        location_equipment: &commercial_gym_equipment(),
+                        history: &[],
+                        recovery: &rec,
+                        target_duration_min: duration,
+                        split_override: Some(SplitKind::Push),
+                        include_warmup: true,
+                        include_plyo: false,
+                        include_cardio: false,
+                        include_stretch: false,
+                        allow_supersets: true,
+                    },
+                );
+                let direct = planned_primary_sets(&cat, &plan);
+                let chest = direct.get(&MuscleGroup::Chest).copied().unwrap_or(0.0);
+                assert!(chest >= 3.0, "{duration}m Push with {done:?} met: only {chest} chest sets");
+                for m in &done {
+                    assert!(!direct.contains_key(m), "{duration}m Push trained {m:?} directly");
+                    assert!(
+                        plan.planned_muscle_sets.get(m).copied().unwrap_or(0.0)
+                            <= per_session_muscle_cap(*m, &rec) + 1e-3
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn myo_rep_round_counts_as_one_set_not_one_per_mini_burst() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let row = |idx: u16, set_kind: SetKind, reps: u16| WorkoutSet {
+            id: format!("s{idx}"),
+            block_id: "b1".into(),
+            exercise_id: "db-bench-press".into(),
+            set_index: idx,
+            set_kind,
+            target_weight_lb: Some(110.0),
+            target_reps_min: Some(15),
+            target_reps_max: Some(20),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(110.0),
+            actual_reps: Some(reps),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: None,
+            completed_at: Some(now - 3600),
+        };
+        // Three rounds as the app logs them: an opening set, then three mini-bursts each.
+        let myo: Vec<WorkoutSet> = (0..12)
+            .map(|i| {
+                if i % 4 == 0 {
+                    row(i, SetKind::Working, 16)
+                } else {
+                    row(i, SetKind::MyoMini, 4)
+                }
+            })
+            .collect();
+        let straight: Vec<WorkoutSet> = (0..3).map(|i| row(i, SetKind::Working, 16)).collect();
+
+        let myo_rec = compute_recovery(&cat, &targets, &myo, now);
+        assert_eq!(myo_rec.muscles[&MuscleGroup::Chest].weekly_effective_sets, 3.0);
+        assert_eq!(myo_rec, compute_recovery(&cat, &targets, &straight, now));
+    }
+
     #[test]
     fn weekly_target_cutoff_stops_completed_muscles_and_fills_undertrained_or_ends_early() {
         let cat = load_real_catalog();
@@ -992,7 +1108,7 @@ mod tests {
             }
         }
 
-        // Request a 75m Push day: must NOT add Chest/FrontDelts/Triceps sets; fills with undertrained muscles instead.
+        // Request a 75m Push day: must NOT train Chest/FrontDelts/Triceps directly; fills with undertrained muscles instead.
         let plan = plan_workout(
             &cat,
             &PlanRequest {
@@ -1013,20 +1129,22 @@ mod tests {
             MuscleGroup::FrontDelts,
             MuscleGroup::Triceps,
         ] {
-            let planned = plan.planned_muscle_sets.get(&m).copied().unwrap_or(0.0);
+            let planned = planned_primary_sets(&cat, &plan).get(&m).copied().unwrap_or(0.0);
             assert!(
                 planned <= 1e-3,
-                "expected 0 sets for {m:?} after weekly target met, got {planned:.2}"
+                "expected 0 direct sets for {m:?} after weekly target met, got {planned:.2}"
             );
         }
         // Undertrained muscles (e.g. SideDelts or Pass 3 Abs/Calves/Legs) filled the session instead
         assert!(!plan.blocks.is_empty());
-        for (&m, &sets) in &plan.planned_muscle_sets {
-            let st = &rec.muscles[&m];
+        for &sets in plan.planned_muscle_sets.values() {
             assert!(sets <= HARD_SESSION_MUSCLE_CAP + 1e-3);
+        }
+        for (&m, &sets) in &planned_primary_sets(&cat, &plan) {
+            let st = &rec.muscles[&m];
             assert!(
                 st.weekly_effective_sets + sets <= st.weekly_target_sets + 1e-3,
-                "muscle {m:?}: weekly {} + planned {sets:.2} > target {}",
+                "muscle {m:?}: weekly {} + planned direct {sets:.2} > target {}",
                 st.weekly_effective_sets,
                 st.weekly_target_sets
             );
@@ -1115,12 +1233,15 @@ mod tests {
 
             for (&muscle, &sets) in &plan.planned_muscle_sets {
                 let session_cap = per_session_muscle_cap(muscle, &rec);
-                let eff_cap = effective_session_muscle_cap(muscle, &rec);
                 prop_assert!(sets <= HARD_SESSION_MUSCLE_CAP + 1e-3);
                 prop_assert!(
                     sets <= session_cap + 1e-3,
                     "split={split:?} dur={duration}m commercial={use_commercial} ss={allow_supersets} prior={prior_fraction:.2} muscle={muscle:?}: {sets:.2} > session_cap {session_cap:.2}"
                 );
+            }
+            // The weekly target limits direct (primary) work only.
+            for (&muscle, &sets) in &planned_primary_sets(&cat, &plan) {
+                let eff_cap = effective_session_muscle_cap(muscle, &rec);
                 prop_assert!(
                     sets <= eff_cap + 1e-3,
                     "split={split:?} dur={duration}m commercial={use_commercial} ss={allow_supersets} prior={prior_fraction:.2} muscle={muscle:?}: {sets:.2} > eff_cap {eff_cap:.2}"
