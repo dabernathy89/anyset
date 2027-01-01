@@ -5466,25 +5466,11 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
                         .focusable(true)
                         .w(28.0)
                         .h(28.0)
-                        .radius(6.0)
-                        .fill(Color::srgb(if info_open {
-                            BG_KEYCAP_PRESSED
-                        } else {
-                            BG_KEYCAP
-                        }))
-                        .border_sides(
-                            [1.0, 1.0, 1.0, 1.0],
-                            Color::srgb(if info_open {
-                                SAFETY_ORANGE
-                            } else {
-                                BORDER_HAIRLINE
-                            }),
-                        )
                         .center()
                         .on_press(|st: &mut State, tx: &mut Tx| {
                             st.toggle_pre_set_warmup_style_info(tx);
                         })
-                        .child(icon(&ICON_INFO, 15.0).color(Color::srgb(if info_open {
+                        .child(icon(&ICON_INFO, 16.0).color(Color::srgb(if info_open {
                             SAFETY_ORANGE
                         } else {
                             TEXT_SECONDARY
