@@ -600,6 +600,7 @@ pub struct State {
     pub include_advanced_lifts: bool,
     pub show_high_rep_tempo_cues: bool,
     pub swap_prefer_mode: bool,
+    pub show_pre_set_warmup_style_info: bool,
 }
 
 /// High enough that an exercise's all-time best is never cut off, as it was at 200 sets.
@@ -1021,6 +1022,7 @@ impl State {
             include_advanced_lifts,
             show_high_rep_tempo_cues,
             swap_prefer_mode: false,
+            show_pre_set_warmup_style_info: false,
         };
         state.sync_keep_screen_on();
         // A recovered rest that is still counting down needs its notification and alert back.
@@ -1990,6 +1992,11 @@ impl State {
 
     pub fn set_swap_prefer_mode(&mut self, prefer: bool, tx: &mut Tx) {
         self.swap_prefer_mode = prefer;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_pre_set_warmup_style_info(&mut self, tx: &mut Tx) {
+        self.show_pre_set_warmup_style_info = !self.show_pre_set_warmup_style_info;
         tx.haptic(Haptic::Selection);
     }
 
@@ -14099,6 +14106,15 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+
+        // Info icon next to "Pre-Set Warm-up Style" toggles the inline explanation card.
+        assert!(rt.find("pre_set_warmup_style_info_card").is_none());
+        tap(&mut rt, "pref_pre_set_warmup_style_info", 0.25);
+        assert!(rt.state.show_pre_set_warmup_style_info);
+        assert!(rt.find("pre_set_warmup_style_info_card").is_some());
+        tap(&mut rt, "pref_pre_set_warmup_style_info", 0.28);
+        assert!(!rt.state.show_pre_set_warmup_style_info);
+        assert!(rt.find("pre_set_warmup_style_info_card").is_none());
 
         tap(&mut rt, "pref_pre_set_warmup_pattern", 0.3);
         assert_eq!(
