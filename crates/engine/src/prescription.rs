@@ -29,6 +29,9 @@ pub struct PrescribedExercise {
     pub reacclimation_pct: Option<u8>,
     /// Human-readable double-progression cue when applicable.
     pub progression_cue: Option<String>,
+    /// Pre-set warm-up sets assigned to this lift when per-lift warm-ups are enabled.
+    #[serde(default)]
+    pub warmup_sets: Vec<WarmupRampSet>,
 }
 
 /// Minimum target rep floor (`reps_min`) that qualifies a set as high-rep for automatic tempo cues.
@@ -242,6 +245,7 @@ pub fn prescribe_exercise(
             all_time_pr_lb: None,
             reacclimation_pct: None,
             progression_cue: None,
+            warmup_sets: Vec::new(),
         };
     };
 
@@ -270,6 +274,7 @@ pub fn prescribe_exercise(
             all_time_pr_lb: None,
             reacclimation_pct: None,
             progression_cue: None,
+            warmup_sets: Vec::new(),
         };
     }
 
@@ -293,6 +298,7 @@ pub fn prescribe_exercise(
             all_time_pr_lb: None,
             reacclimation_pct: None,
             progression_cue: None,
+            warmup_sets: Vec::new(),
         };
     }
 
@@ -367,7 +373,29 @@ pub fn prescribe_exercise(
         all_time_pr_lb: None,
         reacclimation_pct: None,
         progression_cue: None,
+        warmup_sets: Vec::new(),
     }
+}
+
+/// Calculates a single quick feeler warm-up set (~65% × 5) for an isolation lift or a lift
+/// whose primary muscles are already warm from earlier blocks in the current workout.
+pub fn calculate_feeler_warmup(
+    working_display_lb: f32,
+    constraint: &EquipmentConstraint,
+) -> Vec<WarmupRampSet> {
+    if working_display_lb <= 0.0 {
+        return Vec::new();
+    }
+    if let Some(w65) = constraint.snap_setting_lb(working_display_lb * 0.65) {
+        if w65 > 0.0 && w65 < working_display_lb {
+            return vec![WarmupRampSet {
+                display_setting_lb: w65,
+                reps: 5,
+                rest_sec: 30,
+            }];
+        }
+    }
+    Vec::new()
 }
 
 /// Calculates warm-up ramp sets for the first compound lift, rounded cleanly to the location's

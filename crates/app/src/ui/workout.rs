@@ -41,7 +41,8 @@ fn session_bar(_s: &State, active: &ActiveWorkout, now_ms: i64) -> El {
                 b.total_rounds
             } as f32;
             let sec_per_set = 45.0 * (b.slots.len() as f32) + (b.rest_between_sets_sec as f32);
-            ((rem_sets * sec_per_set) / 60.0).ceil() as i64
+            let warmup_sec = (b.remaining_warmup_sets() as f32) * 55.0;
+            ((rem_sets * sec_per_set + warmup_sec) / 60.0).ceil() as i64
         })
         .sum::<i64>()
         .max(1);
@@ -160,7 +161,30 @@ fn up_next_dock(s: &State, active: &ActiveWorkout) -> El {
                 "Finish session"
             });
 
-        if blk.execution_mode == ExecutionMode::Superset {
+        if active.phase == WorkoutPhase::WarmupSet {
+            let slot = blk.slots.get(blk.active_slot);
+            let spec = slot.and_then(|sl| s.catalog.get(&sl.exercise_id));
+            let unit = short_unit_label(spec);
+            let working_summary = if let Some(sl) = slot {
+                if sl.display_setting_lb > 0.0 {
+                    format!(
+                        "NEXT  Set 1 of {} · {} {unit} × {}-{}",
+                        blk.total_rounds,
+                        format_lb(sl.display_setting_lb),
+                        sl.reps_min,
+                        sl.reps_max
+                    )
+                } else {
+                    format!("NEXT  Set 1 of {} · {}-{} reps", blk.total_rounds, sl.reps_min, sl.reps_max)
+                }
+            } else {
+                format!("NEXT  Set 1 of {}", blk.total_rounds)
+            };
+            (
+                working_summary,
+                format!("Then: {next_block_name} · tap for queue"),
+            )
+        } else if blk.execution_mode == ExecutionMode::Superset {
             let other_slot = (blk.active_slot + 1) % blk.slots.len().max(1);
             let other_name = blk
                 .slots
@@ -590,6 +614,7 @@ pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let body = match active.phase {
+        WorkoutPhase::WarmupSet => warmup_set_body(s, active, blk, now_ms),
         WorkoutPhase::ActiveSet => {
             if is_conditioning_mode(blk.execution_mode) {
                 conditioning_station_body(s, active, blk, now_ms)
@@ -613,6 +638,202 @@ pub fn workout_screen(s: &State, cx: &mut Cx<State>) -> El {
         .fill(Color::srgb(BG_CANVAS))
         .child(session_bar(s, active, now_ms))
         .child(body)
+}
+
+fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
+    let slot_idx = blk.active_slot;
+    let Some(slot) = blk.slots.get(slot_idx) else {
+        return el();
+    };
+    let Some((warmup_idx, total_warmups, ramp)) = blk.current_warmup_set() else {
+        return active_set_body(s, active, blk, now_ms);
+    };
+    let spec = s.catalog.get(&slot.exercise_id);
+    let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
+    let unit = load_unit_label(spec);
+    let unit_short = short_unit_label(spec);
+    let b_idx = active.block_idx;
+    let is_superset = blk.execution_mode == ExecutionMode::Superset;
+
+    let header_actions = row()
+        .gap(6.0)
+        .child(
+            icon_keycap("info_btn", &ICON_INFO, "Exercise info", 44.0, 20.0).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.open_active_exercise_info(tx);
+                },
+            ),
+        )
+        .child(
+            icon_keycap("swap_btn", &ICON_SWAP, "Swap exercise", 44.0, 20.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::Swap {
+                        block_idx: b_idx,
+                        slot_idx,
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
+        )
+        .child(
+            header_keycap("skip_block_warmup_btn", "Skip").on_press(
+                move |st: &mut State, tx: &mut Tx| st.skip_block_warmup(now_ms, tx),
+            ),
+        );
+
+    let header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("WARM-UP SET")
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
+                )
+                .child(
+                    text(ex_name)
+                        .font(sans(22.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .wrap(),
+                ),
+        )
+        .child(header_actions);
+
+    let superset_strip = if is_superset {
+        let lbl = blk.group_label.as_deref().unwrap_or("A");
+        let mut strip = col()
+            .w_full()
+            .pl(10.0)
+            .py(4.0)
+            .gap(4.0)
+            .border_sides([0.0, 0.0, 0.0, 3.0], Color::srgb(SUPERSET_VIOLET));
+        for (idx, sl) in blk.slots.iter().enumerate() {
+            let name = s
+                .catalog
+                .get(&sl.exercise_id)
+                .map(|e| e.name.as_str())
+                .unwrap_or(&sl.exercise_id);
+            let is_cur = idx == blk.active_slot;
+            strip = strip.child(
+                text(format!(
+                    "{lbl}{}  {}{}",
+                    idx + 1,
+                    name,
+                    if is_cur { "  ◀ WARM-UP" } else { "" }
+                ))
+                .font(mono(12.0, if is_cur { 700.0 } else { 400.0 }))
+                .color(Color::srgb(if is_cur {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                })),
+            );
+        }
+        strip
+    } else {
+        el().h(0.0)
+    };
+
+    let rest_note = if ramp.rest_sec > 0 {
+        format!(" · Rest ~{}s after", ramp.rest_sec)
+    } else {
+        String::new()
+    };
+    let working_context = format!(
+        "Working sets: {}×{}-{} @ {} {unit_short}{rest_note}",
+        blk.total_rounds,
+        slot.reps_min,
+        slot.reps_max,
+        format_lb(slot.display_setting_lb)
+    );
+
+    let locked = now_ms < active.cta_lock_until_ms;
+    let cta_label = if warmup_idx + 1 < total_warmups {
+        format!(
+            "LOG WARM-UP {}  —  {} × {}",
+            warmup_idx + 1,
+            format_lb(ramp.display_setting_lb),
+            ramp.reps
+        )
+    } else {
+        "START WORKING SETS".to_string()
+    };
+
+    col()
+        .key("block_warmup_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(header)
+        .child(superset_strip)
+        .child(
+            text(format!("WARM-UP {} OF {}", warmup_idx + 1, total_warmups))
+                .font(sans(18.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(segmented_rail(
+            warmup_idx + 1,
+            total_warmups,
+            SAFETY_ORANGE,
+        ))
+        .child(
+            recessed_well().px(16.0).py(20.0).child(
+                row()
+                    .w_full()
+                    .gap(16.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(4.0)
+                            .child(
+                                text(format_lb(ramp.display_setting_lb))
+                                    .font(mono(52.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text(unit)
+                                    .font(mono(13.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .pl(14.0)
+                            .gap(4.0)
+                            .border_sides([0.0, 0.0, 0.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                            .child(
+                                text(format!("{}", ramp.reps))
+                                    .font(mono(52.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY)),
+                            )
+                            .child(
+                                text("REPS · SMOOTH")
+                                    .font(mono(13.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            text(working_context)
+                .font(mono(12.0, 500.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        )
+        .child(el().grow(1.0))
+        .child(
+            primary_cta("log_block_warmup_btn", cta_label, locked)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.log_block_warmup_set(now_ms, tx)),
+        )
+        .child(up_next_dock(s, active))
 }
 
 fn conditioning_station_body(

@@ -15,13 +15,14 @@ use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
     BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseCategory, ExercisePreference,
     ExerciseSpec, ExecutionMode, LoadDisplayMode, Location, LocationEquipment, MovementPattern,
-    MuscleGroup, MuscleTarget, SetKind, SplitKind, WorkoutSession, WorkoutSet,
+    MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind, SplitKind, WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
-    SwapCandidate, WarmupMobilityDrill, WarmupRampSet, automatic_tempo_for_exercise,
-    compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
-    prescribe_for_history, rank_similar_swaps,
+    SwapCandidate, WarmupMobilityDrill, WarmupRampSet, assign_pre_set_warmups,
+    automatic_tempo_for_exercise, compute_recovery, compute_slot_pre_set_warmups,
+    display_to_total_load, plan_workout, prescribe_exercise, prescribe_for_history,
+    rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -152,6 +153,7 @@ impl ActiveScreenKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkoutPhase {
+    WarmupSet,
     ActiveSet,
     LongRest,
     ShortPause,
@@ -304,8 +306,44 @@ pub struct ActiveBlock {
     pub current_round: u8,
     pub active_slot: usize,
     pub rest_between_sets_sec: u16,
+    /// Per-slot warm-up set progress (only applies on Round 1 before working sets).
+    #[serde(default)]
+    pub slot_warmup_idx: Vec<usize>,
     pub logged_sets: Vec<LoggedRow>,
     pub completed: bool,
+}
+
+impl ActiveBlock {
+    /// Returns `(warmup_idx, total_warmups, &WarmupRampSet)` when the current slot still has
+    /// pre-set warm-up sets remaining before its opening working set.
+    pub fn current_warmup_set(&self) -> Option<(usize, usize, &WarmupRampSet)> {
+        if self.current_round != 1 {
+            return None;
+        }
+        let slot = self.slots.get(self.active_slot)?;
+        let idx = self
+            .slot_warmup_idx
+            .get(self.active_slot)
+            .copied()
+            .unwrap_or(0);
+        slot.warmup_sets
+            .get(idx)
+            .map(|w| (idx, slot.warmup_sets.len(), w))
+    }
+
+    pub fn remaining_warmup_sets(&self) -> usize {
+        if self.completed || self.current_round != 1 {
+            return 0;
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(idx, sl)| {
+                let done = self.slot_warmup_idx.get(idx).copied().unwrap_or(0);
+                sl.warmup_sets.len().saturating_sub(done)
+            })
+            .sum()
+    }
 }
 
 /// An unfinished workout left alone this long is treated as abandoned-until-resumed: its running
@@ -326,6 +364,10 @@ pub struct ActiveWorkout {
     pub warmup_drill_idx: usize,
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub warmup_idx: usize,
+    #[serde(default)]
+    pub include_pre_set_warmups: bool,
+    #[serde(default)]
+    pub pre_set_warmup_mode: PreSetWarmupMode,
     pub blocks: Vec<ActiveBlock>,
     pub block_idx: usize,
     pub stretch_ids: Vec<String>,
@@ -413,6 +455,14 @@ pub struct State {
     pub target_duration_min: u16,
     pub split_override: Option<SplitKind>,
     pub include_warmup: bool,
+    /// Global default for per-lift / per-pattern pre-set warm-ups (persisted in Settings).
+    pub default_pre_set_warmups: bool,
+    /// Global default mode for pre-set warm-ups (persisted in Settings).
+    pub default_pre_set_warmup_mode: PreSetWarmupMode,
+    /// Per-workout toggle for pre-set warm-ups (initialized from `default_pre_set_warmups`).
+    pub include_pre_set_warmups: bool,
+    /// Per-workout mode for pre-set warm-ups (initialized from `default_pre_set_warmup_mode`).
+    pub pre_set_warmup_mode: PreSetWarmupMode,
     pub include_plyo: bool,
     pub include_cardio: bool,
     pub include_stretch: bool,
@@ -740,6 +790,15 @@ impl State {
                 .unwrap_or(default)
         };
         let include_warmup = bool_setting(&store, "include_warmup", true);
+        let default_pre_set_warmups = bool_setting(&store, "pre_set_warmups_enabled", false);
+        let default_pre_set_warmup_mode = store
+            .get_setting("pre_set_warmup_mode")
+            .ok()
+            .flatten()
+            .map(|raw| PreSetWarmupMode::from_setting_str(&raw))
+            .unwrap_or_default();
+        let include_pre_set_warmups = default_pre_set_warmups;
+        let pre_set_warmup_mode = default_pre_set_warmup_mode;
         let include_plyo = bool_setting(&store, "include_plyo", false);
         let include_cardio = bool_setting(&store, "include_cardio", false);
         let include_stretch = bool_setting(&store, "include_stretch", false);
@@ -780,6 +839,8 @@ impl State {
                 target_duration_min,
                 split_override: None,
                 include_warmup,
+                include_pre_set_warmups,
+                pre_set_warmup_mode,
                 include_plyo,
                 include_cardio,
                 include_stretch,
@@ -813,6 +874,10 @@ impl State {
             target_duration_min,
             split_override: None,
             include_warmup,
+            default_pre_set_warmups,
+            default_pre_set_warmup_mode,
+            include_pre_set_warmups,
+            pre_set_warmup_mode,
             include_plyo,
             include_cardio,
             include_stretch,
@@ -938,7 +1003,7 @@ impl State {
         let kind = match active.phase {
             WorkoutPhase::LongRest => TimerKind::LongRest,
             WorkoutPhase::ShortPause => TimerKind::ShortPause,
-            WorkoutPhase::ActiveSet => return None,
+            WorkoutPhase::ActiveSet | WorkoutPhase::WarmupSet => return None,
         };
         let end_ms = active.rest_started_at_ms + (active.rest_duration_sec as i64) * 1000;
         let remaining_ms = (end_ms - now_ms).max(0) as u64;
@@ -1081,7 +1146,7 @@ impl State {
                             None
                         }
                     }
-                    WorkoutPhase::ActiveSet => None,
+                    WorkoutPhase::ActiveSet | WorkoutPhase::WarmupSet => None,
                 }
             } else {
                 None
@@ -1646,6 +1711,8 @@ impl State {
                 target_duration_min: self.target_duration_min,
                 split_override: self.split_override,
                 include_warmup: self.include_warmup,
+                include_pre_set_warmups: self.include_pre_set_warmups,
+                pre_set_warmup_mode: self.pre_set_warmup_mode,
                 include_plyo: self.include_plyo,
                 include_cardio: self.include_cardio,
                 include_stretch: self.include_stretch,
@@ -1672,6 +1739,32 @@ impl State {
             (((block.sets as f32) * (45.0 + block.rest_between_sets_sec as f32)) / 60.0).ceil() as u16;
         self.plan.estimated_duration_min = self.plan.estimated_duration_min.saturating_add(added_min);
         self.plan.blocks.push(block);
+        self.refresh_plan_pre_set_warmups();
+    }
+
+    fn refresh_plan_pre_set_warmups(&mut self) {
+        let prev_min = self.plan.pre_set_warmup_min;
+        let next_min = if self.include_pre_set_warmups {
+            assign_pre_set_warmups(
+                &self.catalog,
+                &self.location_equipment,
+                &mut self.plan.blocks,
+                self.pre_set_warmup_mode,
+            )
+        } else {
+            for blk in &mut self.plan.blocks {
+                for ex in &mut blk.exercises {
+                    ex.warmup_sets.clear();
+                }
+            }
+            0
+        };
+        self.plan.pre_set_warmup_min = next_min;
+        self.plan.estimated_duration_min = self
+            .plan
+            .estimated_duration_min
+            .saturating_sub(prev_min)
+            .saturating_add(next_min);
     }
 
     pub fn set_exercise_preference(
@@ -1936,6 +2029,55 @@ impl State {
         let _ = self
             .store
             .set_setting("include_warmup", if self.include_warmup { "1" } else { "0" });
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Global default toggle in Settings: persists the preference and syncs Today's current plan.
+    pub fn toggle_default_pre_set_warmups(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.default_pre_set_warmups = !self.default_pre_set_warmups;
+        self.include_pre_set_warmups = self.default_pre_set_warmups;
+        let _ = self.store.set_setting(
+            "pre_set_warmups_enabled",
+            if self.default_pre_set_warmups { "1" } else { "0" },
+        );
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Global default mode in Settings: persists the preference and syncs Today's current plan.
+    pub fn set_default_pre_set_warmup_mode(
+        &mut self,
+        mode: PreSetWarmupMode,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        self.default_pre_set_warmup_mode = mode;
+        self.pre_set_warmup_mode = mode;
+        let _ = self
+            .store
+            .set_setting("pre_set_warmup_mode", mode.as_setting_str());
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Per-workout toggle on Today: overrides pre-set warm-ups for this workout only without
+    /// changing the global default in Settings.
+    pub fn toggle_pre_set_warmups(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.include_pre_set_warmups = !self.include_pre_set_warmups;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Per-workout mode picker on Today: overrides the pre-set warm-up mode for this workout only
+    /// without changing the global default in Settings.
+    pub fn set_workout_pre_set_warmup_mode(
+        &mut self,
+        mode: PreSetWarmupMode,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        self.pre_set_warmup_mode = mode;
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -3573,6 +3715,7 @@ impl State {
                 current_round: 1,
                 active_slot: 0,
                 rest_between_sets_sec: pb.rest_between_sets_sec,
+                slot_warmup_idx: vec![0; pb.exercises.len()],
                 logged_sets: Vec::new(),
                 completed: false,
             });
@@ -3597,6 +3740,8 @@ impl State {
             warmup_drill_idx: 0,
             warmup_ramp: self.plan.warmup_ramp.clone(),
             warmup_idx: 0,
+            include_pre_set_warmups: self.include_pre_set_warmups,
+            pre_set_warmup_mode: self.pre_set_warmup_mode,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
@@ -3627,6 +3772,7 @@ impl State {
             openset_preview: None,
             ended_at_ms: None,
         };
+        Self::enter_current_slot_phase(&mut active);
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
         self.active = Some(active);
@@ -3900,11 +4046,13 @@ impl State {
                     all_time_pr_lb: None,
                     reacclimation_pct: None,
                     progression_cue: None,
+                    warmup_sets: Vec::new(),
                 }],
                 total_rounds: rounds,
                 current_round: 1,
                 active_slot: 0,
                 rest_between_sets_sec: eb.rest_between_sets_sec,
+                slot_warmup_idx: vec![0],
                 logged_sets: Vec::new(),
                 completed: false,
             });
@@ -3923,6 +4071,8 @@ impl State {
             warmup_drill_idx: 0,
             warmup_ramp: Vec::new(),
             warmup_idx: 0,
+            include_pre_set_warmups: false,
+            pre_set_warmup_mode: self.pre_set_warmup_mode,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
@@ -4051,6 +4201,104 @@ impl State {
         self.sync_keep_screen_on();
         self.persist_active_checkpoint(now_ms);
         tx.haptic(Haptic::Selection);
+    }
+
+    fn enter_current_slot_phase(active: &mut ActiveWorkout) {
+        let has_slot_warmup = active
+            .blocks
+            .get(active.block_idx)
+            .is_some_and(|b| b.current_warmup_set().is_some());
+        active.phase = if has_slot_warmup {
+            WorkoutPhase::WarmupSet
+        } else {
+            WorkoutPhase::ActiveSet
+        };
+    }
+
+    pub fn log_block_warmup_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let transition = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if now_ms < active.cta_lock_until_ms {
+                return;
+            }
+            let Some(blk) = active.blocks.get_mut(active.block_idx) else {
+                return;
+            };
+            let slot_idx = blk.active_slot;
+            let total_warmups = blk
+                .slots
+                .get(slot_idx)
+                .map(|s| s.warmup_sets.len())
+                .unwrap_or(0);
+            if blk.slot_warmup_idx.len() < blk.slots.len() {
+                blk.slot_warmup_idx.resize(blk.slots.len(), 0);
+            }
+            if let Some(cur) = blk.slot_warmup_idx.get_mut(slot_idx) {
+                *cur = (*cur + 1).min(total_warmups);
+            }
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            active.last_active_screen = ActiveScreenKind::Workout;
+            let done_for_slot = blk.current_warmup_set().is_none();
+            if done_for_slot {
+                active.phase = WorkoutPhase::ActiveSet;
+                active.station_started_at_ms = now_ms;
+            }
+            done_for_slot
+        };
+        if transition {
+            if let Some(active) = &mut self.active {
+                Self::sync_inputs_for_current_slot(
+                    &self.catalog,
+                    &self.location_equipment,
+                    active,
+                );
+            }
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        } else {
+            tx.haptic(Haptic::Selection);
+        }
+        self.persist_active_checkpoint(now_ms);
+    }
+
+    pub fn skip_block_warmup(&mut self, now_ms: i64, tx: &mut Tx) {
+        let skipped = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            let Some(blk) = active.blocks.get_mut(active.block_idx) else {
+                return;
+            };
+            let slot_idx = blk.active_slot;
+            let total_warmups = blk
+                .slots
+                .get(slot_idx)
+                .map(|s| s.warmup_sets.len())
+                .unwrap_or(0);
+            if blk.slot_warmup_idx.len() < blk.slots.len() {
+                blk.slot_warmup_idx.resize(blk.slots.len(), 0);
+            }
+            if let Some(cur) = blk.slot_warmup_idx.get_mut(slot_idx) {
+                *cur = total_warmups;
+            }
+            active.phase = WorkoutPhase::ActiveSet;
+            active.last_active_screen = ActiveScreenKind::Workout;
+            active.station_started_at_ms = now_ms;
+            active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+            true
+        };
+        if skipped {
+            if let Some(active) = &mut self.active {
+                Self::sync_inputs_for_current_slot(
+                    &self.catalog,
+                    &self.location_equipment,
+                    active,
+                );
+            }
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
     }
 
     fn constraint_for_exercise(&self, exercise_id: &str) -> Option<&EquipmentConstraint> {
@@ -4316,8 +4564,8 @@ impl State {
                 WorkoutPhase::LongRest | WorkoutPhase::ShortPause
             );
             blk.active_slot += 1;
-            active.phase = WorkoutPhase::ActiveSet;
             active.last_active_screen = ActiveScreenKind::Workout;
+            Self::enter_current_slot_phase(active);
             Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
             if was_timed {
                 self.cancel_phase_timer();
@@ -4763,12 +5011,12 @@ impl State {
 
             if let Some(idx) = next_idx {
                 active.block_idx = idx;
-                active.phase = WorkoutPhase::ActiveSet;
                 active.last_active_screen = ActiveScreenKind::Workout;
                 active.short_pause_burst = 0;
                 active.rest_overrun_since_ms = None;
                 active.station_started_at_ms = now_ms;
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                Self::enter_current_slot_phase(active);
                 Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
                 0u8
             } else if !active.stretch_ids.is_empty() {
@@ -5059,6 +5307,8 @@ impl State {
         self.clear_active_checkpoint();
         self.active = None;
         self.active_recovered = false;
+        self.include_pre_set_warmups = self.default_pre_set_warmups;
+        self.pre_set_warmup_mode = self.default_pre_set_warmup_mode;
         self.overlay = Overlay::None;
         self.screen = Screen::Today;
         self.sync_keep_screen_on();
@@ -5106,6 +5356,8 @@ impl State {
         self.clear_active_checkpoint();
         self.active = None;
         self.active_recovered = false;
+        self.include_pre_set_warmups = self.default_pre_set_warmups;
+        self.pre_set_warmup_mode = self.default_pre_set_warmup_mode;
         self.overlay = Overlay::None;
         self.screen = Screen::Today;
         self.sync_keep_screen_on();
@@ -5238,7 +5490,43 @@ impl State {
         }
 
         if let Some(active) = &mut self.active {
+            let prior_ids: Vec<String> = active
+                .blocks
+                .iter()
+                .take(block_idx)
+                .filter(|b| b.role == BlockRole::Main)
+                .flat_map(|b| b.slots.iter().map(|s| s.exercise_id.clone()))
+                .collect();
+            let prior_refs: Vec<&str> = prior_ids.iter().map(String::as_str).collect();
             if let Some(blk) = active.blocks.get_mut(block_idx) {
+                let slot_has_logged_sets = blk
+                    .slots
+                    .get(slot_idx)
+                    .is_some_and(|old| {
+                        blk.logged_sets
+                            .iter()
+                            .any(|r| r.exercise_id == old.exercise_id)
+                    });
+                if active.include_pre_set_warmups
+                    && blk.role == BlockRole::Main
+                    && blk.current_round == 1
+                    && !slot_has_logged_sets
+                    && !is_conditioning_mode(blk.execution_mode)
+                {
+                    prescribed.warmup_sets = compute_slot_pre_set_warmups(
+                        &self.catalog,
+                        &self.location_equipment,
+                        &prior_refs,
+                        &prescribed,
+                        active.pre_set_warmup_mode,
+                    );
+                    if blk.slot_warmup_idx.len() < blk.slots.len() {
+                        blk.slot_warmup_idx.resize(blk.slots.len(), 0);
+                    }
+                    if let Some(w_idx) = blk.slot_warmup_idx.get_mut(slot_idx) {
+                        *w_idx = 0;
+                    }
+                }
                 if let Some(slot) = blk.slots.get_mut(slot_idx) {
                     *slot = prescribed.clone();
                 }
@@ -5252,6 +5540,12 @@ impl State {
                 }
             }
             if active.block_idx == block_idx {
+                if matches!(
+                    active.phase,
+                    WorkoutPhase::ActiveSet | WorkoutPhase::WarmupSet
+                ) {
+                    Self::enter_current_slot_phase(active);
+                }
                 Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
             }
         } else if let Some(pb) = self.plan.blocks.get_mut(block_idx) {
@@ -5270,6 +5564,7 @@ impl State {
             {
                 *id = new_exercise_id.to_string();
             }
+            self.refresh_plan_pre_set_warmups();
         }
 
         if let Some((session_id, block_id, cap_adaptation, blk_order)) = persist_block_info {
@@ -5555,12 +5850,34 @@ impl State {
                 let PlannedBlock {
                     execution_mode,
                     role,
-                    exercises,
+                    mut exercises,
                     sets,
                     rest_between_sets_sec: rest_sec,
                     ..
                 } = block;
                 if let Some(active) = &mut self.active {
+                    if active.include_pre_set_warmups
+                        && role == BlockRole::Main
+                        && !is_conditioning_mode(execution_mode)
+                    {
+                        let prior_ids: Vec<String> = active
+                            .blocks
+                            .iter()
+                            .filter(|b| b.role == BlockRole::Main)
+                            .flat_map(|b| b.slots.iter().map(|s| s.exercise_id.clone()))
+                            .collect();
+                        let prior_refs: Vec<&str> =
+                            prior_ids.iter().map(String::as_str).collect();
+                        for ex in &mut exercises {
+                            ex.warmup_sets = compute_slot_pre_set_warmups(
+                                &self.catalog,
+                                &self.location_equipment,
+                                &prior_refs,
+                                ex,
+                                active.pre_set_warmup_mode,
+                            );
+                        }
+                    }
                     let block_id = format!("blk-{}", Uuid::now_v7());
                     let block_order = active.blocks.len() as u16;
                     let now_sec = now_ms / 1000;
@@ -5590,6 +5907,7 @@ impl State {
                     };
                     let _ = self.store.upsert_exercise_block(&eb, now_sec);
 
+                    let slot_len = exercises.len();
                     active.blocks.push(ActiveBlock {
                         block_id,
                         execution_mode,
@@ -5600,6 +5918,7 @@ impl State {
                         current_round: 1,
                         active_slot: 0,
                         rest_between_sets_sec: rest_sec,
+                        slot_warmup_idx: vec![0; slot_len],
                         logged_sets: Vec::new(),
                         completed: false,
                     });
@@ -6265,8 +6584,19 @@ fn reconcile_active_workout_from_store(
     } else if active.block_idx >= active.blocks.len() {
         active.block_idx = active.blocks.len() - 1;
     }
-    if active.warmup_ramp.is_empty() && active.last_active_screen == ActiveScreenKind::Warmup {
+    if active.warmup_drills.is_empty()
+        && active.warmup_ramp.is_empty()
+        && active.last_active_screen == ActiveScreenKind::Warmup
+    {
         active.last_active_screen = ActiveScreenKind::Workout;
+    }
+    if active.phase == WorkoutPhase::WarmupSet
+        && active
+            .blocks
+            .get(active.block_idx)
+            .is_none_or(|b| b.current_warmup_set().is_none())
+    {
+        active.phase = WorkoutPhase::ActiveSet;
     }
     if active.stretch_ids.is_empty() && active.last_active_screen == ActiveScreenKind::Stretch {
         active.last_active_screen = ActiveScreenKind::Workout;
@@ -6330,6 +6660,7 @@ fn build_fallback_active_workout(
                 all_time_pr_lb: None,
                 reacclimation_pct: None,
                 progression_cue: None,
+                warmup_sets: Vec::new(),
             }
         };
 
@@ -6344,6 +6675,7 @@ fn build_fallback_active_workout(
             current_round,
             active_slot: 0,
             rest_between_sets_sec: eb.rest_between_sets_sec,
+            slot_warmup_idx: vec![0],
             logged_sets,
             completed,
         });
@@ -6369,6 +6701,8 @@ fn build_fallback_active_workout(
         warmup_drill_idx: 0,
         warmup_ramp: Vec::new(),
         warmup_idx: 0,
+        include_pre_set_warmups: false,
+        pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
         blocks,
         block_idx,
         stretch_ids: Vec::new(),
@@ -6719,6 +7053,8 @@ pub fn start() {
                             target_duration_min: 90,
                             split_override: Some(SplitKind::ArmsDelts),
                             include_warmup: s.include_warmup,
+                            include_pre_set_warmups: s.include_pre_set_warmups,
+                            pre_set_warmup_mode: s.pre_set_warmup_mode,
                             include_plyo: s.include_plyo,
                             include_cardio: s.include_cardio,
                             include_stretch: false,
@@ -6855,6 +7191,43 @@ pub fn start() {
                 s.include_stretch = true;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("today-pre-set-smart", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.allow_supersets = false;
+                s.set_split(SplitKind::Upper, now, &mut tx);
+                s.include_warmup = true;
+                s.include_pre_set_warmups = true;
+                s.pre_set_warmup_mode = PreSetWarmupMode::SmartPerLift;
+                s.recompute_plan(now);
+            }),
+            ("today-pre-set-pattern", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.allow_supersets = false;
+                s.set_split(SplitKind::Upper, now, &mut tx);
+                s.include_warmup = true;
+                s.include_pre_set_warmups = true;
+                s.pre_set_warmup_mode = PreSetWarmupMode::PerMovementPattern;
+                s.recompute_plan(now);
+            }),
+            ("workout-pre-set-warmup", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.allow_supersets = false;
+                s.set_split(SplitKind::Upper, now, &mut tx);
+                s.include_warmup = false;
+                s.include_pre_set_warmups = true;
+                s.pre_set_warmup_mode = PreSetWarmupMode::SmartPerLift;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+            }),
+            ("settings-pre-set-warmups", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.toggle_default_pre_set_warmups(now, &mut tx);
+                s.overlay = Overlay::Settings;
             }),
             ("stretch-unilateral", |s| {
                 let mut tx = Tx::default();
@@ -7452,6 +7825,8 @@ mod tests {
                     target_duration_min: 90,
                     split_override: Some(SplitKind::ArmsDelts),
                     include_warmup: state.include_warmup,
+                    include_pre_set_warmups: state.include_pre_set_warmups,
+                    pre_set_warmup_mode: state.pre_set_warmup_mode,
                     include_plyo: state.include_plyo,
                     include_cardio: state.include_cardio,
                     include_stretch: false,
@@ -7619,7 +7994,7 @@ mod tests {
 
         // Open Sync & Export -> Import OpenSet v1 -> Load Sample Conditioning + Strength -> Start
         tap(&mut rt, "sync_settings_btn", 0.1);
-        rt.wheel(200.0, 400.0, -800.0);
+        rt.wheel(200.0, 400.0, -1050.0);
         rt.frame(0.15);
         tap(&mut rt, "settings_import_openset_btn", 0.2);
         assert_eq!(rt.state.overlay, Overlay::ImportOpenSet);
@@ -8293,7 +8668,7 @@ mod tests {
         // Open Sync & Export / Settings sheet and scroll down to Timer & Display controls
         tap(&mut rt, "sync_settings_btn", 0.1);
         assert_eq!(rt.state.overlay, Overlay::Settings);
-        rt.wheel(200.0, 400.0, -500.0);
+        rt.wheel(200.0, 400.0, -700.0);
         rt.frame(0.15);
 
         // Switch Rest Alerts -> Vibe Only, then Silent -> persisted in SQLite sync_state
@@ -12049,5 +12424,189 @@ mod tests {
         tap(&mut rt, "overlay_close_btn", 1.5);
         tap(&mut rt, "resume_workout_btn", 1.6);
         assert!(rt.find("active_tempo_cue").is_some());
+    }
+
+    #[test]
+    fn settings_global_pre_set_warmups_and_mode_persist_across_restart() {
+        let db_path =
+            std::env::temp_dir().join(format!("anyset-preset-warmups-{}.sqlite", Uuid::now_v7()));
+        let base_ms = 1_798_500_000_000i64;
+        let state = State::from_store_with_label(
+            load_catalog(),
+            LocalStore::open(&db_path, "test-client").unwrap(),
+            base_ms,
+            "test-db".into(),
+        );
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(!rt.state.default_pre_set_warmups);
+        assert!(!rt.state.include_pre_set_warmups);
+        assert_eq!(
+            rt.state.default_pre_set_warmup_mode,
+            PreSetWarmupMode::SmartPerLift
+        );
+
+        // Open Settings and enable global Pre-Set Warm-ups + switch mode to PerMovementPattern.
+        tap(&mut rt, "sync_settings_btn", 0.1);
+        rt.wheel(180.0, 500.0, -420.0);
+        rt.frame(0.15);
+        tap(&mut rt, "pref_pre_set_warmups_toggle", 0.2);
+        assert!(rt.state.default_pre_set_warmups);
+        assert!(rt.state.include_pre_set_warmups);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("pre_set_warmups_enabled")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        tap(&mut rt, "pref_pre_set_warmup_pattern", 0.3);
+        assert_eq!(
+            rt.state.default_pre_set_warmup_mode,
+            PreSetWarmupMode::PerMovementPattern
+        );
+        assert_eq!(
+            rt.state.pre_set_warmup_mode,
+            PreSetWarmupMode::PerMovementPattern
+        );
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("pre_set_warmup_mode")
+                .unwrap()
+                .as_deref(),
+            Some("per_movement_pattern")
+        );
+
+        // Reloading from SQLite restores both global settings cleanly.
+        let reloaded = State::from_store_with_label(
+            load_catalog(),
+            LocalStore::open(&db_path, "test-client").unwrap(),
+            base_ms + 5_000,
+            "test-db".into(),
+        );
+        assert!(reloaded.default_pre_set_warmups);
+        assert!(reloaded.include_pre_set_warmups);
+        assert_eq!(
+            reloaded.default_pre_set_warmup_mode,
+            PreSetWarmupMode::PerMovementPattern
+        );
+        assert_eq!(
+            reloaded.pre_set_warmup_mode,
+            PreSetWarmupMode::PerMovementPattern
+        );
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn today_per_workout_pre_set_warmups_and_active_workout_flow() {
+        let base_ms = 1_798_500_000_000i64;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Scroll Today down to session toggles and turn OFF single pre-workout warm-up,
+        // then turn ON per-workout Pre-Set Warm-ups (without altering the global default).
+        rt.wheel(180.0, 450.0, -450.0);
+        rt.frame(0.05);
+        tap(&mut rt, "toggle_warmup", 0.1);
+        assert!(!rt.state.include_warmup);
+        assert!(rt.find("today_pre_set_warmup_modes").is_none());
+
+        tap(&mut rt, "toggle_pre_set_warmups", 0.2);
+        assert!(rt.state.include_pre_set_warmups);
+        assert!(
+            !rt.state.default_pre_set_warmups,
+            "per-workout toggle must not overwrite global default"
+        );
+        assert!(rt.find("today_pre_set_warmup_modes").is_some());
+
+        // Switch per-workout mode to Per Pattern and back to Smart Per-Lift without changing global default.
+        tap(&mut rt, "today_preset_warmup_pattern", 0.3);
+        assert_eq!(
+            rt.state.pre_set_warmup_mode,
+            PreSetWarmupMode::PerMovementPattern
+        );
+        assert_eq!(
+            rt.state.default_pre_set_warmup_mode,
+            PreSetWarmupMode::SmartPerLift
+        );
+        tap(&mut rt, "today_preset_warmup_smart", 0.4);
+        assert_eq!(rt.state.pre_set_warmup_mode, PreSetWarmupMode::SmartPerLift);
+
+        // Start Upper split with supersets off so Block 0 and Block 1 are distinct sequential lifts.
+        rt.state.allow_supersets = false;
+        rt.state.split_override = Some(SplitKind::Upper);
+        rt.state.recompute_plan(base_ms);
+        assert!(rt.state.plan.blocks.len() >= 2);
+        let b0_warmups = rt.state.plan.blocks[0].exercises[0].warmup_sets.len();
+        assert!(b0_warmups >= 1, "Block 0 should have pre-set warm-ups");
+
+        tap(&mut rt, "start_workout_btn", 0.5);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().phase,
+            WorkoutPhase::WarmupSet
+        );
+        assert!(rt.find("block_warmup_body").is_some());
+        assert!(rt.find("log_block_warmup_btn").is_some());
+        assert!(rt.find("skip_block_warmup_btn").is_some());
+
+        // Log every warm-up set on Block 0 -> transitions cleanly into Working Set 1.
+        let mut t = 1.5;
+        for _ in 0..b0_warmups {
+            tap(&mut rt, "log_block_warmup_btn", t);
+            t += 0.8;
+        }
+        {
+            let active = rt.state.active.as_ref().unwrap();
+            assert_eq!(active.phase, WorkoutPhase::ActiveSet);
+            assert!(
+                active.all_session_sets.is_empty(),
+                "warm-up sets must not count as working sets"
+            );
+        }
+
+        // Complete Block 0 early -> advances to Block 1 and enters its WarmupSet phase.
+        let mut tx = Tx::default();
+        rt.state
+            .complete_current_block_early(base_ms + ((t * 1000.0) as i64), &mut tx);
+        rt.frame(t + 0.1);
+        assert_eq!(rt.state.active.as_ref().unwrap().block_idx, 1);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().phase,
+            WorkoutPhase::WarmupSet
+        );
+
+        // Skip Block 1's warm-ups in 1 tap -> enters ActiveSet immediately.
+        tap(&mut rt, "skip_block_warmup_btn", t + 0.9);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().phase,
+            WorkoutPhase::ActiveSet
+        );
+
+        // Discarding the workout resets per-workout pre-set warm-up override back to global default.
+        let mut tx = Tx::default();
+        rt.state
+            .discard_active_workout(base_ms + (((t + 2.0) * 1000.0) as i64), &mut tx);
+        assert!(!rt.state.include_pre_set_warmups);
+        assert_eq!(rt.state.pre_set_warmup_mode, PreSetWarmupMode::SmartPerLift);
     }
 }

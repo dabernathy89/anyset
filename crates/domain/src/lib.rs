@@ -707,6 +707,34 @@ impl SetKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreSetWarmupMode {
+    /// Full warm-up sets (2–3 sets) for cold compounds, 1 feeler set for isolations or
+    /// exercises whose primary muscles are already warm in this workout.
+    #[default]
+    SmartPerLift,
+    /// Full warm-up sets only before the first warm-up-eligible compound of each new
+    /// movement pattern in this workout.
+    PerMovementPattern,
+}
+
+impl PreSetWarmupMode {
+    pub fn as_setting_str(self) -> &'static str {
+        match self {
+            Self::SmartPerLift => "smart_per_lift",
+            Self::PerMovementPattern => "per_movement_pattern",
+        }
+    }
+
+    pub fn from_setting_str(raw: &str) -> Self {
+        match raw.trim() {
+            "per_movement_pattern" => Self::PerMovementPattern,
+            _ => Self::SmartPerLift,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkoutSession {
     pub id: String,

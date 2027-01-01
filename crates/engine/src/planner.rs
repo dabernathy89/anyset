@@ -3,11 +3,15 @@ use std::collections::{HashMap, HashSet};
 use anyset_catalog::{ExerciseCatalog, is_excluded_auto_pick_slug_or_name};
 use anyset_domain::{
     AutoPickTier, ExerciseCategory, ExercisePreference, ExerciseSpec, ExecutionMode,
-    LocationEquipment, MovementPattern, MuscleGroup, SetKind, SplitKind, WorkoutSet,
+    LocationEquipment, MovementPattern, MuscleGroup, PreSetWarmupMode, SetKind, SplitKind,
+    WorkoutSet,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::prescription::{PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, prescribe_exercise};
+use crate::prescription::{
+    PrescribedExercise, WarmupRampSet, calculate_feeler_warmup, calculate_warmup_ramp,
+    prescribe_exercise,
+};
 use crate::recovery::{
     ReacclimationNotice, RecoverySnapshot, detect_reacclimation, working_exercise_e1rm,
 };
@@ -46,6 +50,7 @@ pub struct PlannedWorkout {
     pub target_duration_min: u16,
     pub estimated_duration_min: u16,
     pub warmup_min: u16,
+    pub pre_set_warmup_min: u16,
     pub plyo_min: u16,
     pub cardio_min: u16,
     pub stretch_min: u16,
@@ -80,6 +85,8 @@ pub struct PlanRequest<'a> {
     pub target_duration_min: u16,
     pub split_override: Option<SplitKind>,
     pub include_warmup: bool,
+    pub include_pre_set_warmups: bool,
+    pub pre_set_warmup_mode: PreSetWarmupMode,
     pub include_plyo: bool,
     pub include_cardio: bool,
     pub include_stretch: bool,
@@ -821,7 +828,19 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     let recommended_split = recommend_split(req.recovery);
     let chosen_split = req.split_override.unwrap_or(recommended_split);
 
-    let warmup_min_f = if req.include_warmup { 6.0 } else { 0.0 };
+    let warmup_min_f = if req.include_warmup {
+        if req.include_pre_set_warmups { 3.0 } else { 6.0 }
+    } else {
+        0.0
+    };
+    let pre_set_reserve_f = if req.include_pre_set_warmups {
+        match req.pre_set_warmup_mode {
+            PreSetWarmupMode::SmartPerLift => 4.0,
+            PreSetWarmupMode::PerMovementPattern => 3.0,
+        }
+    } else {
+        0.0
+    };
     let stretch_min_f = if req.include_stretch { 5.0 } else { 0.0 };
 
     let total_work_min = |blks: &[PlannedBlock]| -> f32 {
@@ -867,9 +886,13 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
 
     let plyo_est = total_work_min(&plyo_blocks);
     let cardio_est = total_work_min(&cardio_blocks);
-    let work_budget =
-        (req.target_duration_min as f32 - warmup_min_f - stretch_min_f - plyo_est - cardio_est)
-            .max(8.0);
+    let work_budget = (req.target_duration_min as f32
+        - warmup_min_f
+        - pre_set_reserve_f
+        - stretch_min_f
+        - plyo_est
+        - cardio_est)
+        .max(8.0);
     let effective_main_min = (req.target_duration_min as f32 - plyo_est - cardio_est)
         .round()
         .max(15.0) as u16;
@@ -1529,8 +1552,21 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     blocks.extend(main_blocks);
     blocks.extend(cardio_blocks);
 
-    // Warm-up ramp for first main working exercise
-    let warmup_ramp = if req.include_warmup {
+    // Per-lift / per-pattern pre-set warm-ups (when enabled separately from the pre-workout warm-up).
+    let pre_set_warmup_min = if req.include_pre_set_warmups {
+        assign_pre_set_warmups(
+            catalog,
+            req.location_equipment,
+            &mut blocks,
+            req.pre_set_warmup_mode,
+        )
+    } else {
+        0
+    };
+
+    // Session-opening warm-up ramp for the first main lift (skipped when per-lift warm-ups are ON
+    // so Block 1 is never warmed up twice; mobility drills still run when `include_warmup` is ON).
+    let warmup_ramp = if req.include_warmup && !req.include_pre_set_warmups {
         blocks
             .iter()
             .find(|b| b.role == BlockRole::Main)
@@ -1608,7 +1644,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     }
 
     let work_est = total_work_min(&blocks);
-    let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
+    let estimated_duration_min =
+        (work_est + warmup_min_f + (pre_set_warmup_min as f32) + stretch_min_f).ceil() as u16;
     let reacclimation_notice = if req.bypass_reacclimation {
         None
     } else {
@@ -1665,6 +1702,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         target_duration_min: req.target_duration_min,
         estimated_duration_min,
         warmup_min: warmup_min_f.round() as u16,
+        pre_set_warmup_min,
         plyo_min: plyo_est.round() as u16,
         cardio_min: cardio_est.round() as u16,
         stretch_min: stretch_min_f.round() as u16,
@@ -1756,6 +1794,165 @@ fn select_warmup_mobility_drills(
             }
         })
         .collect()
+}
+
+fn is_strength_warmup_mode(mode: ExecutionMode) -> bool {
+    matches!(
+        mode,
+        ExecutionMode::Sequential | ExecutionMode::Superset | ExecutionMode::Cluster
+    )
+}
+
+/// Estimates total minutes required for all assigned pre-set warm-up sets across `blocks`.
+pub fn estimate_pre_set_warmup_min(blocks: &[PlannedBlock]) -> u16 {
+    let total_sec: u32 = blocks
+        .iter()
+        .flat_map(|b| b.exercises.iter())
+        .flat_map(|p| p.warmup_sets.iter())
+        .map(|w| 35u32 + (w.rest_sec as u32))
+        .sum();
+    if total_sec == 0 {
+        0
+    } else {
+        ((total_sec as f32) / 60.0).ceil() as u16
+    }
+}
+
+/// Computes pre-set warm-up sets for a single exercise given the exercises already performed
+/// earlier in the current workout.
+pub fn compute_slot_pre_set_warmups(
+    catalog: &ExerciseCatalog,
+    location_equipment: &[LocationEquipment],
+    prior_exercise_ids: &[&str],
+    prescribed: &PrescribedExercise,
+    mode: PreSetWarmupMode,
+) -> Vec<WarmupRampSet> {
+    if prescribed.display_setting_lb <= 0.0 {
+        return Vec::new();
+    }
+    let Some(ex) = catalog.get(&prescribed.exercise_id) else {
+        return Vec::new();
+    };
+    let Some(le) = location_equipment
+        .iter()
+        .find(|e| e.available && e.equipment_id == ex.primary_equipment)
+    else {
+        return Vec::new();
+    };
+
+    let mut warmed_muscles: HashMap<MuscleGroup, f32> = HashMap::new();
+    let mut warmed_patterns: HashSet<MovementPattern> = HashSet::new();
+    for id in prior_exercise_ids {
+        if let Some(prev) = catalog.get(id) {
+            for mc in &prev.muscles {
+                *warmed_muscles.entry(mc.muscle).or_insert(0.0) += mc.weight;
+            }
+            if prev.is_compound || prev.warmup_eligible {
+                warmed_patterns.insert(prev.pattern);
+            }
+        }
+    }
+
+    let is_compound_like = ex.is_compound || ex.warmup_eligible;
+    match mode {
+        PreSetWarmupMode::SmartPerLift => {
+            let is_cold = ex
+                .primary_muscles()
+                .any(|m| warmed_muscles.get(&m).copied().unwrap_or(0.0) < 0.4);
+            if is_cold && is_compound_like {
+                calculate_warmup_ramp(prescribed.display_setting_lb, prescribed.reps_min, &le.constraint)
+            } else {
+                calculate_feeler_warmup(prescribed.display_setting_lb, &le.constraint)
+            }
+        }
+        PreSetWarmupMode::PerMovementPattern => {
+            if is_compound_like && !warmed_patterns.contains(&ex.pattern) {
+                calculate_warmup_ramp(prescribed.display_setting_lb, prescribed.reps_min, &le.constraint)
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Assigns per-lift pre-set warm-up sets across `blocks` in execution order according to `mode`,
+/// returning the estimated minutes required for those warm-up sets.
+pub fn assign_pre_set_warmups(
+    catalog: &ExerciseCatalog,
+    location_equipment: &[LocationEquipment],
+    blocks: &mut [PlannedBlock],
+    mode: PreSetWarmupMode,
+) -> u16 {
+    let mut warmed_muscles: HashMap<MuscleGroup, f32> = HashMap::new();
+    let mut warmed_patterns: HashSet<MovementPattern> = HashSet::new();
+
+    for blk in blocks.iter_mut() {
+        for p in &mut blk.exercises {
+            p.warmup_sets.clear();
+        }
+        if blk.role != BlockRole::Main || !is_strength_warmup_mode(blk.execution_mode) {
+            continue;
+        }
+
+        for p in &mut blk.exercises {
+            if p.display_setting_lb <= 0.0 {
+                continue;
+            }
+            let Some(ex) = catalog.get(&p.exercise_id) else {
+                continue;
+            };
+            let Some(le) = location_equipment
+                .iter()
+                .find(|e| e.available && e.equipment_id == ex.primary_equipment)
+            else {
+                continue;
+            };
+
+            let is_compound_like = ex.is_compound || ex.warmup_eligible;
+            match mode {
+                PreSetWarmupMode::SmartPerLift => {
+                    let is_cold = ex
+                        .primary_muscles()
+                        .any(|m| warmed_muscles.get(&m).copied().unwrap_or(0.0) < 0.4);
+                    if is_cold && is_compound_like {
+                        p.warmup_sets = calculate_warmup_ramp(
+                            p.display_setting_lb,
+                            p.reps_min,
+                            &le.constraint,
+                        );
+                    } else {
+                        p.warmup_sets =
+                            calculate_feeler_warmup(p.display_setting_lb, &le.constraint);
+                    }
+                }
+                PreSetWarmupMode::PerMovementPattern => {
+                    if is_compound_like && !warmed_patterns.contains(&ex.pattern) {
+                        p.warmup_sets = calculate_warmup_ramp(
+                            p.display_setting_lb,
+                            p.reps_min,
+                            &le.constraint,
+                        );
+                        warmed_patterns.insert(ex.pattern);
+                    }
+                }
+            }
+        }
+
+        // Update within-session warmth after evaluating all slots in the block (so antagonist
+        // superset partners both evaluate against pre-block warmth).
+        for p in &blk.exercises {
+            if let Some(ex) = catalog.get(&p.exercise_id) {
+                for mc in &ex.muscles {
+                    *warmed_muscles.entry(mc.muscle).or_insert(0.0) += mc.weight;
+                }
+                if ex.is_compound || ex.warmup_eligible {
+                    warmed_patterns.insert(ex.pattern);
+                }
+            }
+        }
+    }
+
+    estimate_pre_set_warmup_min(blocks)
 }
 
 fn adjusted_sets_for_fatigue(ex: &ExerciseSpec, recovery: &RecoverySnapshot) -> u8 {

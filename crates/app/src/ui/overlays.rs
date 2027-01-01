@@ -5,7 +5,7 @@
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{
     EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, MuscleGroup,
-    MuscleTarget, SetKind,
+    MuscleTarget, PreSetWarmupMode, SetKind,
 };
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
@@ -5297,6 +5297,31 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
         );
     }
 
+    let mut pre_set_mode_row = row().w_full().gap(6.0);
+    for (mode, key, title, sub) in [
+        (
+            PreSetWarmupMode::SmartPerLift,
+            "pref_pre_set_warmup_smart",
+            "Smart Per-Lift",
+            "Full cold · 1 warm",
+        ),
+        (
+            PreSetWarmupMode::PerMovementPattern,
+            "pref_pre_set_warmup_pattern",
+            "Per Pattern",
+            "1st lift / pattern",
+        ),
+    ] {
+        let active = s.default_pre_set_warmup_mode == mode;
+        pre_set_mode_row = pre_set_mode_row.child(
+            rest_scale_keycap(key, title, sub, active).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.set_default_pre_set_warmup_mode(mode, now_ms, tx);
+                },
+            ),
+        );
+    }
+
     col()
         .key("training_preferences_section")
         .w_full()
@@ -5365,6 +5390,26 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
             s.show_high_rep_tempo_cues,
             move |st: &mut State, tx: &mut Tx| st.toggle_show_high_rep_tempo_cues(now_ms, tx),
         ))
+        .child(pref_toggle_row(
+            "pref_pre_set_warmups_toggle",
+            "Pre-Set Warm-ups",
+            "Warm-up sets before lifts (separate from pre-workout warm-up)",
+            s.default_pre_set_warmups,
+            move |st: &mut State, tx: &mut Tx| st.toggle_default_pre_set_warmups(now_ms, tx),
+        ))
+        .child(
+            col()
+                .w_full()
+                .pt(8.0)
+                .gap(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("Pre-Set Warm-up Style")
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(pre_set_mode_row),
+        )
         .child(pref_toggle_row(
             "pref_advanced_lifts_toggle",
             "Advanced Lifts in Auto-Picks",
