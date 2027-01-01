@@ -694,6 +694,12 @@ fn conditioning_station_body(
             text(hero_timer_str)
                 .font(mono(78.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY)),
+        )
+        .child(
+            text(format!("TARGET EFFORT · RPE {}", format_lb(active.input_rpe)))
+                .key("cond_target_rpe")
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
         );
 
     if amrap_cap_editable {
@@ -764,36 +770,6 @@ fn conditioning_station_body(
     let step_lb = active.weight_step_lb;
     let load_unit = short_unit_label(spec);
 
-    let rpe_row = row()
-        .key("cond_rpe_row")
-        .w_full()
-        .h(58.0)
-        .gap(8.0)
-        .child(
-            keycap("rpe_dec", "−0.5", false, 58.0)
-                .w(74.0)
-                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(-0.5, tx)),
-        )
-        .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(58.0)
-                .radius(6.0)
-                .fill(Color::srgb(BG_RECESS))
-                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
-                .center()
-                .child(
-                    text(format!("RPE {:.1}", active.input_rpe))
-                        .font(mono(19.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
-                ),
-        )
-        .child(
-            keycap("rpe_inc", "+0.5", false, 58.0)
-                .w(74.0)
-                .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(0.5, tx)),
-        );
-
     let dist_row = row()
         .key("cond_dist_row")
         .w_full()
@@ -826,37 +802,6 @@ fn conditioning_station_body(
 
     let mut controls_col = col().w_full().gap(8.0);
     if is_loaded {
-        let compact_rpe_strip = row()
-            .key("cond_rpe_strip")
-            .w_full()
-            .h(48.0)
-            .gap(8.0)
-            .items_center()
-            .child(
-                keycap("rpe_dec", "−0.5", false, 48.0)
-                    .w(74.0)
-                    .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(-0.5, tx)),
-            )
-            .child(
-                el().grow(1.0)
-                    .min_w(0.0)
-                    .h(48.0)
-                    .radius(6.0)
-                    .fill(Color::srgb(BG_RECESS))
-                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
-                    .center()
-                    .child(
-                        text(format!("RPE {:.1}", active.input_rpe))
-                            .font(mono(17.0, 700.0))
-                            .color(Color::srgb(TEXT_PRIMARY)),
-                    ),
-            )
-            .child(
-                keycap("rpe_inc", "+0.5", false, 48.0)
-                    .w(74.0)
-                    .on_press(|st: &mut State, tx: &mut Tx| st.adjust_rpe(0.5, tx)),
-            );
-
         let weight_row = row()
             .key("cond_weight_row")
             .w_full()
@@ -922,10 +867,7 @@ fn conditioning_station_body(
                 )
         };
 
-        controls_col = controls_col
-            .child(compact_rpe_strip)
-            .child(weight_row)
-            .child(secondary_row);
+        controls_col = controls_col.child(weight_row).child(secondary_row);
     } else if is_erg {
         let axis_switcher = row()
             .key("erg_axis_switcher")
@@ -1053,9 +995,9 @@ fn conditioning_station_body(
                     .color(Color::srgb(STATE_READY)),
             );
         }
-        controls_col = controls_col.child(active_metric_row).child(rpe_row);
-    } else {
-        controls_col = controls_col.child(dist_row).child(rpe_row);
+        controls_col = controls_col.child(active_metric_row);
+    } else if active.input_distance_m > 0.0 {
+        controls_col = controls_col.child(dist_row);
     }
 
     let locked = now_ms < active.cta_lock_until_ms;
@@ -1488,7 +1430,42 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                 ),
         );
 
+    let is_cond = is_conditioning_mode(blk.execution_mode);
+
     // Actionable Setup Card
+    let setup_headline = if is_cond {
+        let mut parts = vec![ex_name.to_string()];
+        if active.input_weight_lb > 0.0 {
+            parts.push(format!(
+                "{} {}",
+                format_lb(active.input_weight_lb),
+                short_unit_label(spec)
+            ));
+        }
+        if active.input_distance_m > 0.0 {
+            parts.push(format!("{} m", format_lb(active.input_distance_m)));
+        }
+        parts.join(" · ")
+    } else {
+        format!(
+            "{ex_name} · {} {}",
+            format_lb(active.input_weight_lb),
+            short_unit_label(spec)
+        )
+    };
+    let setup_subline = if is_cond {
+        format!("Target effort · RPE {}", format_lb(active.input_rpe))
+    } else {
+        match slot {
+            Some(sl) => format!(
+                "Target {}-{} reps · {} RIR",
+                sl.reps_min,
+                sl.reps_max,
+                format_lb(sl.target_rir)
+            ),
+            None => String::new(),
+        }
+    };
     let setup_card = col()
         .w_full()
         .px(14.0)
@@ -1503,29 +1480,18 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
         .child(
-            text(format!(
-                "{ex_name} · {} {}",
-                format_lb(active.input_weight_lb),
-                short_unit_label(spec)
-            ))
-            .font(sans(16.0, 700.0))
-            .color(Color::srgb(TEXT_PRIMARY)),
+            text(setup_headline)
+                .font(sans(16.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
         )
         .child(
-            text(match slot {
-                Some(sl) => format!(
-                    "Target {}-{} reps · {} RIR",
-                    sl.reps_min,
-                    sl.reps_max,
-                    format_lb(sl.target_rir)
-                ),
-                None => String::new(),
-            })
-            .font(sans(13.0, 400.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
+            text(setup_subline)
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
         );
 
-    // Last logged set summary with a single Edit icon button opening the shared Edit Set sheet
+    // Last logged set/effort summary (with Edit icon button for strength sets)
+    let mut last_logged_rpe: Option<f32> = None;
     let last_set_bar = match (
         active.last_logged_set_id.as_ref(),
         active.last_logged_block_idx,
@@ -1536,14 +1502,42 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                 .get(last_b_idx)
                 .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
             {
+                last_logged_rpe = last_row.rpe;
                 let edit_set_id = last_row.set_id.clone();
-                let w_str = format_lb(last_row.display_weight_lb);
-                let rir_str = format_lb(last_row.rir);
-                let summary_str = format!(
-                    "Set {} · {w_str} × {} · {rir_str} RIR",
-                    last_row.set_number, last_row.reps
-                );
-                row()
+                let is_cond_row = last_row.rpe.is_some();
+                let summary_str = if is_cond_row {
+                    let prefix = match active.blocks[last_b_idx].execution_mode {
+                        ExecutionMode::Interval => "Int",
+                        ExecutionMode::Emom => "Min",
+                        ExecutionMode::Amrap => "Rnd",
+                        _ => "Lap",
+                    };
+                    let mut parts = vec![format!("{prefix} {}", last_row.set_number)];
+                    if last_row.display_weight_lb > 0.0 {
+                        parts.push(format!("{} lb", format_lb(last_row.display_weight_lb)));
+                    }
+                    if let Some(d) = last_row.distance_m {
+                        parts.push(format!("{}m", format_lb(d)));
+                    }
+                    if let Some(w) = last_row.watts {
+                        parts.push(format!("{}W", format_lb(w)));
+                    }
+                    if let Some(c) = last_row.calories {
+                        parts.push(format!("{}cal", format_lb(c)));
+                    }
+                    if let Some(r) = last_row.rpe {
+                        parts.push(format!("RPE {}", format_lb(r)));
+                    }
+                    parts.join(" · ")
+                } else {
+                    let w_str = format_lb(last_row.display_weight_lb);
+                    let rir_str = format_lb(last_row.rir);
+                    format!(
+                        "Set {} · {w_str} × {} · {rir_str} RIR",
+                        last_row.set_number, last_row.reps
+                    )
+                };
+                let mut bar = row()
                     .key("rest_last_set_bar")
                     .w_full()
                     .min_h(58.0)
@@ -1561,7 +1555,7 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text("LAST SET")
+                                text(if is_cond_row { "LAST EFFORT" } else { "LAST SET" })
                                     .font(mono(10.0, 700.0))
                                     .color(Color::srgb(TEXT_SECONDARY)),
                             )
@@ -1571,8 +1565,9 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                                     .color(Color::srgb(TEXT_PRIMARY))
                                     .wrap(),
                             ),
-                    )
-                    .child(
+                    );
+                if !is_cond_row {
+                    bar = bar.child(
                         icon_keycap(
                             "rest_edit_last_set_btn",
                             &ICON_EDIT,
@@ -1583,7 +1578,9 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             st.open_edit_logged_set(last_b_idx, edit_set_id.clone(), tx);
                         }),
-                    )
+                    );
+                }
+                bar
             } else {
                 el().h(0.0)
             }
@@ -1591,24 +1588,50 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
         _ => el().h(0.0),
     };
 
-    // Quick RIR correction row for the set just logged
-    let mut rir_row = row().w_full().gap(6.0);
-    for rir_val in [0.0f32, 1.0, 2.0, 3.0] {
-        let selected = (active.input_rir - rir_val).abs() < 0.1;
-        rir_row = rir_row.child(
-            keycap(
-                format!("rir_set_{}", rir_val as u8),
-                format!("{} RIR", rir_val as u8),
-                selected,
-                48.0,
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .px(4.0)
-            .on_press(move |st: &mut State, tx: &mut Tx| {
-                st.adjust_last_logged_rir(rir_val, now_ms, tx);
-            }),
-        );
+    // Quick post-effort correction row: RPE (6–10) for conditioning, RIR (0–3) for strength
+    let effort_label = if is_cond {
+        "ADJUST LAST EFFORT (RPE)"
+    } else {
+        "ADJUST LAST SET RIR"
+    };
+    let mut effort_row = row().w_full().gap(6.0);
+    if is_cond {
+        let cur_rpe = last_logged_rpe.unwrap_or(active.input_rpe);
+        for rpe_val in [6.0f32, 7.0, 8.0, 9.0, 10.0] {
+            let selected = (cur_rpe - rpe_val).abs() < 0.3;
+            effort_row = effort_row.child(
+                keycap(
+                    format!("rpe_set_{}", rpe_val as u8),
+                    format!("{}", rpe_val as u8),
+                    selected,
+                    48.0,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .px(4.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.adjust_last_logged_rpe(rpe_val, now_ms, tx);
+                }),
+            );
+        }
+    } else {
+        for rir_val in [0.0f32, 1.0, 2.0, 3.0] {
+            let selected = (active.input_rir - rir_val).abs() < 0.1;
+            effort_row = effort_row.child(
+                keycap(
+                    format!("rir_set_{}", rir_val as u8),
+                    format!("{} RIR", rir_val as u8),
+                    selected,
+                    48.0,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .px(4.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.adjust_last_logged_rir(rir_val, now_ms, tx);
+                }),
+            );
+        }
     }
 
     let adjust_row = row()
@@ -1626,9 +1649,18 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                 .on_press(move |st: &mut State, tx: &mut Tx| st.adjust_rest_sec(15, now_ms, tx)),
         );
 
-    let skip_btn = keycap("skip_rest_btn", "SKIP REST → NEXT SET", false, 64.0)
-        .w_full()
-        .on_press(move |st: &mut State, tx: &mut Tx| st.skip_rest(now_ms, tx));
+    let skip_btn = keycap(
+        "skip_rest_btn",
+        if blk.execution_mode == ExecutionMode::Interval {
+            "SKIP REST → NEXT INTERVAL"
+        } else {
+            "SKIP REST → NEXT SET"
+        },
+        false,
+        64.0,
+    )
+    .w_full()
+    .on_press(move |st: &mut State, tx: &mut Tx| st.skip_rest(now_ms, tx));
 
     col()
         .key("long_rest_body")
@@ -1640,11 +1672,11 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
         .child(setup_card)
         .child(last_set_bar)
         .child(
-            text("ADJUST LAST SET RIR")
+            text(effort_label)
                 .font(mono(11.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
-        .child(rir_row)
+        .child(effort_row)
         .child(el().grow(1.0))
         .child(adjust_row)
         .child(skip_btn)

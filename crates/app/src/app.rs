@@ -3761,16 +3761,6 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_rpe(&mut self, delta: f32, tx: &mut Tx) {
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        active.input_rpe = ((active.input_rpe + delta) * 2.0).round() / 2.0;
-        active.input_rpe = active.input_rpe.clamp(5.0, 10.0);
-        self.persist_active_checkpoint(self.now_ms);
-        tx.haptic(Haptic::Selection);
-    }
-
     pub fn toggle_hands_free_myo_reps(&mut self, now_ms: i64, tx: &mut Tx) {
         let (in_short_pause, new_val) = {
             let Some(active) = &mut self.active else {
@@ -4561,6 +4551,30 @@ impl State {
             if let Some(blk) = active.blocks.get_mut(b_idx) {
                 if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
                     row.rir = new_rir;
+                }
+            }
+        }
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_last_logged_rpe(&mut self, new_rpe: f32, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let clamped = new_rpe.clamp(5.0, 10.0);
+        let Some(set_id) = active.last_logged_set_id.clone() else {
+            return;
+        };
+        let now_sec = now_ms / 1000;
+        if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
+            ws.actual_rpe = Some(clamped);
+            let _ = self.store.upsert_workout_set(ws, now_sec);
+        }
+        if let Some(b_idx) = active.last_logged_block_idx {
+            if let Some(blk) = active.blocks.get_mut(b_idx) {
+                if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
+                    row.rpe = Some(clamped);
                 }
             }
         }
@@ -7748,9 +7762,11 @@ mod tests {
         );
         assert!(rt.find("conditioning_station_body").is_some());
 
-        // Adjust distance 50m -> 60m and RPE 8.5 -> 9.0, advance wall-clock 92s, log station
+        // Prescribed target RPE is shown on the active station (no pre-effort RPE stepper);
+        // adjust distance 50m -> 60m, advance wall-clock 92s, log station -> logs prescribed RPE 8.5
+        assert!(rt.find("cond_target_rpe").is_some());
+        assert!(rt.find("rpe_inc").is_none());
         tap(&mut rt, "dist_inc", 0.5);
-        tap(&mut rt, "rpe_inc", 0.6);
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 92_000) as u64));
         rt.frame(0.7);
         tap(&mut rt, "log_set_btn", 0.8);
@@ -7760,7 +7776,7 @@ mod tests {
         assert_eq!(logged.actual_distance_m, Some(60.0));
         assert!(logged.actual_duration_sec.unwrap() >= 90.0);
         assert!(logged.actual_pace_sec_per_km.is_some());
-        assert_eq!(logged.actual_rpe, Some(9.0));
+        assert_eq!(logged.actual_rpe, Some(8.5));
     }
 
     #[test]
@@ -9527,10 +9543,11 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 45_000) as u64));
         rt.frame(0.0);
 
-        // Sled Push exposes BOTH load (weight_inc) and distance (dist_inc) simultaneously
+        // Sled Push exposes prescribed Target RPE badge + simultaneous load (weight_inc) & distance (dist_inc)
+        assert!(rt.find("cond_target_rpe").is_some());
+        assert!(rt.find("rpe_inc").is_none());
         assert!(rt.find("weight_inc").is_some());
         assert!(rt.find("dist_inc").is_some());
-        assert!(rt.find("cond_rpe_strip").is_some());
 
         let initial_sled_lb = rt.state.active.as_ref().unwrap().input_weight_lb;
         tap(&mut rt, "weight_inc", 0.1);
@@ -9569,6 +9586,17 @@ mod tests {
         assert_eq!(stored_erg_sets[0].actual_watts, Some(20.0));
         assert_eq!(stored_erg_sets[0].actual_calories, Some(10.0));
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+
+        // During Interval Rest, post-effort RPE adjustment replaces RIR and persists actual_rpe to SQLite
+        assert!(rt.find("rpe_set_9").is_some());
+        assert!(rt.find("rir_set_2").is_none());
+        tap(&mut rt, "rpe_set_9", 1.8);
+        let stored_erg_sets = rt.state.store.list_sets_for_block(&erg_blk_id).unwrap();
+        assert_eq!(stored_erg_sets[0].actual_rpe, Some(9.0));
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[1].logged_sets[0].rpe,
+            Some(9.0)
+        );
 
         // Verify OpenSet v1 export contains watts and calories
         let all_blocks = rt.state.store.list_exercise_blocks(&sess_id).unwrap();
