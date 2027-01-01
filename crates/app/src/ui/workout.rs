@@ -4,18 +4,21 @@
 use std::collections::BTreeMap;
 
 use anyset_domain::ExecutionMode;
-use anyset_engine::BlockRole;
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
+use anyset_engine::{BlockRole, TempoPhases, parse_tempo_cue};
+use rune::text::Icon;
+use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::app::{
     ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, execution_mode_badge, format_lb,
     format_mmss, is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
+use crate::assets::exercise_fallback_code;
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT, ICON_INFO, ICON_SWAP,
-    KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
-    primary_cta, recessed_well, sans, segmented_rail,
+    ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP, KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL,
+    SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    header_keycap, icon_keycap, keycap, mono, primary_cta, recessed_well, sans, segmented_rail,
+    start_peak_faceplate,
 };
 
 fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
@@ -241,9 +244,13 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
     let Some(active) = &s.active else {
         return el();
     };
-    let Some(ramp) = active.warmup_ramp.get(active.warmup_idx) else {
+    let drills_len = active.warmup_drills.len();
+    let ramps_len = active.warmup_ramp.len();
+    let total_steps = drills_len + ramps_len;
+    if total_steps == 0 {
         return el();
-    };
+    }
+
     let first_main = active
         .blocks
         .iter()
@@ -255,12 +262,206 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
     let ex_name = first_ex.map(|e| e.name.as_str()).unwrap_or("Opening Lift");
     let unit = load_unit_label(first_ex);
 
+    let in_mobility = active.warmup_drill_idx < drills_len;
+    let current_step_1based = if in_mobility {
+        active.warmup_drill_idx + 1
+    } else {
+        drills_len + active.warmup_idx + 1
+    };
+
+    let skip_btn = keycap("skip_warmup_btn", "Skip", false, 48.0).on_press(
+        move |st: &mut State, tx: &mut Tx| st.skip_warmup(now_ms, tx),
+    );
+
+    if in_mobility {
+        let drill = &active.warmup_drills[active.warmup_drill_idx];
+        let scale = cx.env().scale;
+        let drill_spec = s.catalog.get(&drill.exercise_id);
+        let start_img = s
+            .assets
+            .exercise_start_image(drill_spec, &drill.exercise_id, 180.0, scale);
+        let peak_img = s
+            .assets
+            .exercise_peak_image(drill_spec, &drill.exercise_id, 180.0, scale);
+        let fallback_code = exercise_fallback_code(&drill.name);
+        let single_position =
+            peak_img.is_none() && drill_spec.is_some_and(|e| e.image_peak.is_none());
+
+        // Compact preview of the next up to 3 remaining warm-up items (drills + ramps)
+        let mut upcoming = col().w_full().gap(6.0);
+        let mut preview_count = 0usize;
+        for d in active.warmup_drills.iter().skip(active.warmup_drill_idx + 1) {
+            if preview_count >= 3 {
+                break;
+            }
+            preview_count += 1;
+            upcoming = upcoming.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(d.name.clone())
+                            .font(sans(13.0, 600.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        text(d.prescription.clone())
+                            .font(mono(12.0, 600.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            );
+        }
+        for (idx, r) in active.warmup_ramp.iter().enumerate() {
+            if preview_count >= 3 {
+                break;
+            }
+            preview_count += 1;
+            upcoming = upcoming.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(format!("Warm-up {}: {ex_name}", idx + 1))
+                            .font(sans(13.0, 600.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        text(format!("{} × {}", format_lb(r.display_setting_lb), r.reps))
+                            .font(mono(12.0, 600.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            );
+        }
+
+        let cta_label = if active.warmup_drill_idx + 1 < drills_len {
+            "DONE — NEXT DRILL"
+        } else if ramps_len > 0 {
+            "START WARM-UP SETS"
+        } else {
+            "START WORKING SETS"
+        };
+
+        let mut middle = col()
+            .key("warmup_mobility_scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .scroll(ScrollSpec::default())
+            .child(start_peak_faceplate(
+                "warmup_drill_illus",
+                &drill.name,
+                start_img.as_ref(),
+                peak_img.as_ref(),
+                &fallback_code,
+                single_position,
+            ))
+            .child(
+                recessed_well().px(16.0).py(16.0).child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text(drill.prescription.clone())
+                                .font(mono(28.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                        )
+                        .child(
+                            text(drill.cue.clone())
+                                .font(sans(14.0, 400.0))
+                                .color(Color::srgb(TEXT_SECONDARY))
+                                .wrap(),
+                        ),
+                ),
+            );
+
+        if preview_count > 0 {
+            middle = middle.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(Color::srgb(BG_SLAB))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        text("UP NEXT IN WARM-UP")
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    )
+                    .child(upcoming),
+            );
+        }
+
+        return col()
+            .key("warmup_mobility_screen")
+            .on_escape(move |st: &mut State, tx: &mut Tx| {
+                st.return_to_today_keeping_session(now_ms, tx);
+            })
+            .w_full()
+            .h_full()
+            .gap(10.0)
+            .fill(Color::srgb(BG_CANVAS))
+            .child(session_bar(s, active, now_ms))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("WARM-UP · MOBILITY")
+                                    .font(mono(12.0, 700.0))
+                                    .color(Color::srgb(SAFETY_ORANGE)),
+                            )
+                            .child(
+                                text(drill.name.clone())
+                                    .font(sans(22.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(skip_btn),
+            )
+            .child(
+                text(format!("STEP {current_step_1based} OF {total_steps}"))
+                    .font(mono(13.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            )
+            .child(segmented_rail(current_step_1based, total_steps, SAFETY_ORANGE))
+            .child(middle)
+            .child(
+                primary_cta("log_warmup_btn", cta_label, false)
+                    .on_press(move |st: &mut State, tx: &mut Tx| st.complete_warmup_step(now_ms, tx)),
+            );
+    }
+
+    let Some(ramp) = active.warmup_ramp.get(active.warmup_idx) else {
+        return el();
+    };
     let dropped_90_note = first_main
         .and_then(|b| b.slots.first())
         .is_some_and(|sl| sl.reps_min >= 15);
 
-    col()
-        .key("warmup_screen")
+    let mut screen_col = col()
+        .key("warmup_ramp_screen")
         .on_escape(move |st: &mut State, tx: &mut Tx| {
             st.return_to_today_keeping_session(now_ms, tx);
         })
@@ -281,35 +482,31 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("WARM-UP RAMP")
-                                .font(mono(13.0, 700.0))
+                            text("WARM-UP · SETS")
+                                .font(mono(12.0, 700.0))
                                 .color(Color::srgb(SAFETY_ORANGE)),
                         )
                         .child(
                             text(ex_name)
-                                .font(sans(24.0, 700.0))
+                                .font(sans(22.0, 700.0))
                                 .color(Color::srgb(TEXT_PRIMARY))
                                 .wrap(),
                         ),
                 )
-                .child(
-                    header_keycap("skip_warmup_btn", "Skip").on_press(
-                        move |st: &mut State, tx: &mut Tx| st.skip_warmup(now_ms, tx),
-                    ),
-                ),
+                .child(skip_btn),
         )
         .child(
             text(format!(
-                "RAMP SET {} OF {}",
+                "SET {} OF {}  ·  STEP {current_step_1based} OF {total_steps}",
                 active.warmup_idx + 1,
-                active.warmup_ramp.len()
+                ramps_len
             ))
-            .font(sans(18.0, 700.0))
-            .color(Color::srgb(TEXT_PRIMARY)),
+            .font(mono(13.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
         )
         .child(segmented_rail(
-            active.warmup_idx + 1,
-            active.warmup_ramp.len(),
+            current_step_1based,
+            total_steps,
             SAFETY_ORANGE,
         ))
         .child(
@@ -350,24 +547,25 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                             ),
                     ),
             ),
-        )
-        .child(
-            text(if dropped_90_note {
-                "90% ramp omitted automatically — working reps are 15+ under Home Gym cap."
-            } else {
-                "Keep warm-up sets snappy with zero grind; move straight into working sets."
-            })
-            .font(sans(13.0, 400.0))
-            .color(Color::srgb(TEXT_SECONDARY))
-            .wrap(),
-        )
+        );
+
+    if dropped_90_note {
+        screen_col = screen_col.child(
+            text("90% warm-up set skipped — working sets are already 15+ reps at the equipment cap.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    }
+
+    screen_col
         .child(el().grow(1.0))
         .child(
             primary_cta(
                 "log_warmup_btn",
-                if active.warmup_idx + 1 < active.warmup_ramp.len() {
+                if active.warmup_idx + 1 < ramps_len {
                     format!(
-                        "LOG RAMP {}  —  {} × {}",
+                        "LOG WARM-UP {}  —  {} × {}",
                         active.warmup_idx + 1,
                         format_lb(ramp.display_setting_lb),
                         ramp.reps
@@ -377,7 +575,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 },
                 false,
             )
-            .on_press(move |st: &mut State, tx: &mut Tx| st.log_warmup_set(now_ms, tx)),
+            .on_press(move |st: &mut State, tx: &mut Tx| st.complete_warmup_step(now_ms, tx)),
         )
 }
 
@@ -757,10 +955,10 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         format!("SET {} OF {}", blk.current_round, blk.total_rounds)
     };
 
-    // Recessed 56sp two-column target well (Load | Reps · 2 RIR)
+    // Recessed 56sp two-column target well (Load | Reps · 2 RIR) + optional static tempo cue
     let unit_label = load_unit_label(spec);
     let rir_str = format!("REPS · {} RIR ⓘ", format_lb(slot.target_rir));
-    let hero_well = recessed_well().px(14.0).py(16.0).child(
+    let mut well_inner = col().w_full().gap(12.0).child(
         row()
             .w_full()
             .gap(12.0)
@@ -811,6 +1009,12 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                     ),
             ),
     );
+    if s.show_high_rep_tempo_cues {
+        if let Some(phases) = slot.tempo_cue.as_deref().and_then(parse_tempo_cue) {
+            well_inner = well_inner.child(tempo_instrument_strip(phases));
+        }
+    }
+    let hero_well = recessed_well().px(14.0).py(16.0).child(well_inner);
 
     // Today's logged sets only (tappable to edit/delete; shows exercise name if mid-block swapped!)
     let mut ledger = col().w_full().gap(6.0);
@@ -940,7 +1144,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     let cta = primary_cta("log_set_btn", cta_text, locked)
         .on_press(move |st: &mut State, tx: &mut Tx| st.log_current_set(now_ms, tx));
 
-    col()
+    let body_col = col()
         .key("active_set_body")
         .w_full()
         .grow(1.0)
@@ -958,13 +1162,90 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
             blk.total_rounds as usize,
             SAFETY_ORANGE,
         ))
-        .child(hero_well)
+        .child(hero_well);
+
+    body_col
         .child(ledger)
         .child(el().grow(1.0))
         .child(weight_row)
         .child(reps_row)
         .child(cta)
         .child(up_next_dock(s, active))
+}
+
+/// Proportional Field Instrument tempo rhythm strip:
+/// each active phase (`DOWN`, optional `HOLD`, `UP`, optional `TOP`) scales horizontally by its
+/// duration in seconds with directional stroke icons and discrete 1-second beat pips.
+fn tempo_instrument_strip(phases: TempoPhases) -> El {
+    let mut phase_defs: Vec<(&'static Icon, &'static str, u8)> = Vec::with_capacity(4);
+    if phases.down > 0 {
+        phase_defs.push((&ICON_TEMPO_DOWN, "DOWN", phases.down));
+    }
+    if phases.hold > 0 {
+        phase_defs.push((&ICON_TEMPO_HOLD, "HOLD", phases.hold));
+    }
+    if phases.up > 0 {
+        phase_defs.push((&ICON_TEMPO_UP, "UP", phases.up));
+    }
+    if phases.top > 0 {
+        phase_defs.push((&ICON_TEMPO_HOLD, "TOP", phases.top));
+    }
+
+    let mut timeline = row()
+        .key("active_tempo_cue")
+        .w_full()
+        .pt(10.0)
+        .gap(6.0)
+        .items_stretch()
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE));
+
+    for (phase_icon, phase_label, secs) in phase_defs {
+        let mut pips = row().w_full().gap(3.0).items_center();
+        for _ in 0..(secs as usize) {
+            pips = pips.child(
+                el().grow(1.0)
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(Color::srgb(TEXT_MUTED)),
+            );
+        }
+
+        timeline = timeline.child(
+            col()
+                .grow(secs as f32)
+                .min_w(48.0)
+                .h(54.0)
+                .px(8.0)
+                .py(6.0)
+                .justify_between()
+                .radius(6.0)
+                .fill(Color::srgb(BG_SLAB))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(4.0)
+                        .items_center()
+                        .justify_center()
+                        .child(icon(phase_icon, 12.0).color(Color::srgb(TEXT_PRIMARY)))
+                        .child(
+                            text(format!("{secs}s"))
+                                .font(mono(13.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        ),
+                )
+                .child(
+                    row().w_full().justify_center().child(
+                        text(phase_label)
+                            .font(mono(10.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+                )
+                .child(pips),
+        );
+    }
+
+    timeline
 }
 
 fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {
@@ -1402,6 +1683,7 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
 
 pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
+    let scale = cx.env().scale;
     schedule_second_tick(cx, now_ms);
     let Some(active) = &s.active else {
         return el();
@@ -1413,13 +1695,118 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or("stretch");
     let spec = s.catalog.get(stretch_id);
     let name = spec.map(|e| e.name.as_str()).unwrap_or(stretch_id);
+    let start_img = s.assets.exercise_start_image(spec, stretch_id, 180.0, scale);
+    let peak_img = s.assets.exercise_peak_image(spec, stretch_id, 180.0, scale);
+    let fallback_code = exercise_fallback_code(name);
+    let single_position = peak_img.is_none() && spec.is_some_and(|e| e.image_peak.is_none());
+    let is_unilateral = spec.is_some_and(|e| e.is_unilateral);
+    let hold_sec = s.stretch_hold_sec;
     let cue = spec
         .and_then(|e| e.instructions.first())
         .map(String::as_str)
-        .unwrap_or("Hold gently and breathe smoothly for 30 seconds.");
+        .unwrap_or("Hold gently and breathe smoothly.");
 
     let started = active.stretch_started_at_ms.unwrap_or(now_ms);
-    let rem = (30 - ((now_ms - started) / 1000)).max(0);
+    let rem = (hold_sec - ((now_ms - started) / 1000) as i32).max(0);
+
+    let mut well_inner = col().w_full().gap(8.0).child(
+        text(format!("0:{rem:02}"))
+            .font(mono(64.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY)),
+    );
+    if is_unilateral {
+        let (side_text, side_color) = if active.stretch_side == 0 {
+            ("LEFT SIDE · THEN RIGHT", SOLAR_YELLOW)
+        } else {
+            ("SWITCH SIDES · RIGHT SIDE", STATE_READY)
+        };
+        well_inner = well_inner.child(
+            text(side_text)
+                .key("stretch_side_badge")
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(side_color))
+                .wrap(),
+        );
+    }
+    well_inner = well_inner.child(
+        text(cue)
+            .font(sans(14.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+    );
+
+    let ctrl_row_1 = row()
+        .w_full()
+        .h(48.0)
+        .gap(6.0)
+        .child(
+            keycap("stretch_dur_30", "30s", hold_sec == 30, 48.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_stretch_hold_sec(30, now_ms, tx);
+                }),
+        )
+        .child(
+            keycap("stretch_dur_45", "45s", hold_sec == 45, 48.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_stretch_hold_sec(45, now_ms, tx);
+                }),
+        )
+        .child(
+            keycap(
+                "stretch_auto_toggle",
+                if s.stretch_auto_advance {
+                    "Auto: ON"
+                } else {
+                    "Auto: OFF"
+                },
+                s.stretch_auto_advance,
+                48.0,
+            )
+            .grow(1.4)
+            .on_press(|st: &mut State, tx: &mut Tx| st.toggle_stretch_auto_advance(tx)),
+        );
+
+    let ctrl_row_2 = row()
+        .w_full()
+        .h(52.0)
+        .gap(8.0)
+        .child(
+            keycap("prev_stretch_btn", "← Prev", false, 52.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.prev_stretch(now_ms, tx)),
+        )
+        .child(
+            keycap("skip_stretch_btn", "Skip This", false, 52.0)
+                .grow(1.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.skip_stretch(now_ms, tx)),
+        );
+
+    let cta_label = if is_unilateral && active.stretch_side == 0 {
+        "SWITCH SIDES"
+    } else if active.stretch_idx + 1 < active.stretch_ids.len() {
+        "NEXT STRETCH"
+    } else {
+        "FINISH WORKOUT"
+    };
+
+    let stretch_middle = col()
+        .key("stretch_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(start_peak_faceplate(
+            "stretch_illus",
+            name,
+            start_img.as_ref(),
+            peak_img.as_ref(),
+            &fallback_code,
+            single_position,
+        ))
+        .child(recessed_well().px(16.0).py(16.0).child(well_inner));
 
     col()
         .key("stretch_screen")
@@ -1428,52 +1815,46 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         })
         .w_full()
         .h_full()
-        .gap(12.0)
+        .gap(10.0)
         .fill(Color::srgb(BG_CANVAS))
         .child(session_bar(s, active, now_ms))
         .child(
-            text("POST-WORKOUT STRETCH")
-                .font(mono(13.0, 700.0))
-                .color(Color::srgb(SIGNAL_TEAL)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("POST-WORKOUT STRETCH")
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    text("Workout saved")
+                        .font(mono(12.0, 700.0))
+                        .color(Color::srgb(STATE_READY)),
+                ),
         )
         .child(
             text(name)
-                .font(sans(24.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+                .font(sans(22.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .wrap(),
         )
         .child(segmented_rail(
             active.stretch_idx + 1,
             active.stretch_ids.len().max(1),
-            SIGNAL_TEAL,
+            TEXT_PRIMARY,
         ))
+        .child(stretch_middle)
+        .child(ctrl_row_1)
+        .child(ctrl_row_2)
         .child(
-            recessed_well().px(16.0).py(22.0).child(
-                col()
-                    .gap(6.0)
-                    .child(
-                        text(format!("0:{rem:02}"))
-                            .font(mono(72.0, 700.0))
-                            .color(Color::srgb(SIGNAL_TEAL)),
-                    )
-                    .child(
-                        text(cue)
-                            .font(sans(14.0, 400.0))
-                            .color(Color::srgb(TEXT_SECONDARY)),
-                    ),
-            ),
-        )
-        .child(el().grow(1.0))
-        .child(
-            primary_cta(
-                "next_stretch_btn",
-                if active.stretch_idx + 1 < active.stretch_ids.len() {
-                    "NEXT STRETCH"
-                } else {
-                    "FINISH WORKOUT"
-                },
-                false,
-            )
-            .on_press(move |st: &mut State, tx: &mut Tx| st.next_stretch(now_ms, tx)),
+            primary_cta("next_stretch_btn", cta_label, false)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.next_stretch(now_ms, tx)),
         )
 }
 

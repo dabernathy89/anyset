@@ -19,7 +19,8 @@ use anyset_domain::{
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
-    SwapCandidate, WarmupRampSet, compute_recovery, display_to_total_load, plan_workout,
+    SwapCandidate, WarmupMobilityDrill, WarmupRampSet, automatic_tempo_for_exercise,
+    compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
     prescribe_for_history, rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
@@ -321,13 +322,17 @@ pub struct ActiveWorkout {
     pub last_active_screen: ActiveScreenKind,
     pub started_at_ms: i64,
     pub phase: WorkoutPhase,
+    pub warmup_drills: Vec<WarmupMobilityDrill>,
+    pub warmup_drill_idx: usize,
     pub warmup_ramp: Vec<WarmupRampSet>,
     pub warmup_idx: usize,
     pub blocks: Vec<ActiveBlock>,
     pub block_idx: usize,
     pub stretch_ids: Vec<String>,
     pub stretch_idx: usize,
+    pub stretch_side: u8,
     pub stretch_started_at_ms: Option<i64>,
+    pub stretch_alert_fired: bool,
     // Current live input steppers
     pub input_weight_lb: f32,
     pub input_reps: u16,
@@ -479,6 +484,8 @@ pub struct State {
     pub platform: Box<dyn PlatformBridge>,
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
+    pub stretch_hold_sec: i32,
+    pub stretch_auto_advance: bool,
     last_keep_screen_on_applied: Option<bool>,
     // History tab, PR search, and PR sort state
     pub history_tab: HistoryTab,
@@ -489,6 +496,7 @@ pub struct State {
     // Issue #19: Exercise preferences, opt-in advanced auto-picks, and swap mode
     pub exercise_preferences: HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
+    pub show_high_rep_tempo_cues: bool,
     pub swap_prefer_mode: bool,
 }
 
@@ -621,6 +629,19 @@ impl State {
             .flatten()
             .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let stretch_hold_sec = store
+            .get_setting("stretch_hold_sec")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .map(|v| if v >= 45 { 45 } else { 30 })
+            .unwrap_or(30);
+        let stretch_auto_advance = store
+            .get_setting("stretch_auto_advance")
+            .ok()
+            .flatten()
+            .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
 
         let base_url = store
             .get_setting("sync_url")
@@ -747,6 +768,7 @@ impl State {
             .unwrap_or(1.0);
         let default_hands_free_myo_reps = bool_setting(&store, "hands_free_myo_reps", false);
         let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
+        let show_high_rep_tempo_cues = bool_setting(&store, "show_high_rep_tempo_cues", true);
 
         let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
         let plan = plan_workout(
@@ -766,6 +788,7 @@ impl State {
                 rest_duration_scale,
                 exercise_preferences: &exercise_preferences,
                 include_advanced_lifts,
+                show_high_rep_tempo_cues,
                 bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
             },
@@ -850,6 +873,8 @@ impl State {
             platform,
             rest_alert_mode,
             keep_screen_on,
+            stretch_hold_sec,
+            stretch_auto_advance,
             last_keep_screen_on_applied: None,
             history_tab: HistoryTab::Sessions,
             history_pr_search: TextEdit::default(),
@@ -858,6 +883,7 @@ impl State {
             last_keep_awake_sent: false,
             exercise_preferences,
             include_advanced_lifts,
+            show_high_rep_tempo_cues,
             swap_prefer_mode: false,
         };
         state.sync_keep_screen_on();
@@ -1074,6 +1100,34 @@ impl State {
                 }
                 if kind == TimerKind::LongRest && self.rest_auto_advance {
                     self.auto_advance_rest(end_ms, now_ms);
+                }
+                changed = true;
+            }
+        }
+
+        if self.screen == Screen::Stretch {
+            let fire_stretch_alert = if let Some(active) = &mut self.active {
+                let started_ms = active.stretch_started_at_ms.unwrap_or(now_ms);
+                let rem = self.stretch_hold_sec - ((now_ms - started_ms) / 1000) as i32;
+                if rem <= 0 && !active.stretch_alert_fired {
+                    active.stretch_alert_fired = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if fire_stretch_alert {
+                self.platform.play_timer_alert(
+                    next_process_timer_id(),
+                    TimerKind::ShortPause,
+                    self.rest_alert_mode,
+                );
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                if self.stretch_auto_advance {
+                    self.advance_stretch_step(now_ms, tx);
                 }
                 changed = true;
             }
@@ -1600,6 +1654,7 @@ impl State {
                 rest_duration_scale: self.rest_duration_scale,
                 exercise_preferences: &self.exercise_preferences,
                 include_advanced_lifts: self.include_advanced_lifts,
+                show_high_rep_tempo_cues: self.show_high_rep_tempo_cues,
                 bypass_reacclimation: self.bypass_reacclimation,
                 now_epoch_sec: now_sec,
             },
@@ -1654,6 +1709,46 @@ impl State {
             "include_advanced_auto_picks",
             if self.include_advanced_lifts { "1" } else { "0" },
         );
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_show_high_rep_tempo_cues(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.show_high_rep_tempo_cues = !self.show_high_rep_tempo_cues;
+        let enabled = self.show_high_rep_tempo_cues;
+        let _ = self
+            .store
+            .set_setting("show_high_rep_tempo_cues", if enabled { "1" } else { "0" });
+
+        let mut persist_blocks: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some(active) = &mut self.active {
+            for blk in &mut active.blocks {
+                for slot in &mut blk.slots {
+                    slot.tempo_cue = if enabled {
+                        self.catalog
+                            .get(&slot.exercise_id)
+                            .and_then(|sp| automatic_tempo_for_exercise(sp, slot.reps_min))
+                    } else {
+                        None
+                    };
+                }
+                let first_cue = blk.slots.first().and_then(|sl| sl.tempo_cue.clone());
+                persist_blocks.push((active.session_id.clone(), blk.block_id.clone(), first_cue));
+            }
+        }
+        if !persist_blocks.is_empty() {
+            let now_sec = now_ms / 1000;
+            for (session_id, block_id, cue) in persist_blocks {
+                if let Ok(blocks) = self.store.list_exercise_blocks(&session_id) {
+                    if let Some(mut eb) = blocks.into_iter().find(|b| b.id == block_id) {
+                        eb.tempo_cue = cue;
+                        let _ = self.store.upsert_exercise_block(&eb, now_sec);
+                    }
+                }
+            }
+            self.persist_active_checkpoint(now_ms);
+        }
+
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -3452,7 +3547,7 @@ impl State {
                 },
                 planned_exercise_id: first.exercise_id.clone(),
                 cap_adaptation: first.cap_adaptation.clone(),
-                tempo_cue: None,
+                tempo_cue: first.tempo_cue.clone(),
                 burst_target_count: if pb.execution_mode == ExecutionMode::Cluster {
                     Some(3)
                 } else {
@@ -3483,7 +3578,8 @@ impl State {
             });
         }
 
-        let has_warmup = self.include_warmup && !self.plan.warmup_ramp.is_empty();
+        let has_warmup = self.include_warmup
+            && (!self.plan.warmup_drills.is_empty() || !self.plan.warmup_ramp.is_empty());
         let mut active = ActiveWorkout {
             session_id,
             location_id: self.active_location_id.clone(),
@@ -3497,13 +3593,17 @@ impl State {
             },
             started_at_ms: now_ms,
             phase: WorkoutPhase::ActiveSet,
+            warmup_drills: self.plan.warmup_drills.clone(),
+            warmup_drill_idx: 0,
             warmup_ramp: self.plan.warmup_ramp.clone(),
             warmup_idx: 0,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
             stretch_idx: 0,
+            stretch_side: 0,
             stretch_started_at_ms: None,
+            stretch_alert_fired: false,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -3795,6 +3895,7 @@ impl State {
                     cap_adaptation: None,
                     use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
                     suggested_band_boost_lb: None,
+                    tempo_cue: eb.tempo_cue.clone(),
                     working_e1rm_lb: None,
                     all_time_pr_lb: None,
                     reacclimation_pct: None,
@@ -3818,13 +3919,17 @@ impl State {
             last_active_screen: ActiveScreenKind::Workout,
             started_at_ms: now_ms,
             phase: WorkoutPhase::ActiveSet,
+            warmup_drills: Vec::new(),
+            warmup_drill_idx: 0,
             warmup_ramp: Vec::new(),
             warmup_idx: 0,
             blocks: active_blocks,
             block_idx: 0,
             stretch_ids: self.plan.stretch_exercise_ids.clone(),
             stretch_idx: 0,
+            stretch_side: 0,
             stretch_started_at_ms: None,
+            stretch_alert_fired: false,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -3870,6 +3975,47 @@ impl State {
         self.platform.request_notification_permission();
         self.sync_keep_screen_on();
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn complete_warmup_step(&mut self, now_ms: i64, tx: &mut Tx) {
+        enum StepOutcome {
+            Advance,
+            FinishToWorkout,
+            RunRamp,
+        }
+        let outcome = {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if active.warmup_drill_idx < active.warmup_drills.len() {
+                active.warmup_drill_idx += 1;
+                if active.warmup_drill_idx >= active.warmup_drills.len()
+                    && active.warmup_ramp.is_empty()
+                {
+                    active.last_active_screen = ActiveScreenKind::Workout;
+                    active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                    StepOutcome::FinishToWorkout
+                } else {
+                    active.last_active_screen = ActiveScreenKind::Warmup;
+                    StepOutcome::Advance
+                }
+            } else {
+                StepOutcome::RunRamp
+            }
+        };
+        match outcome {
+            StepOutcome::Advance => {
+                self.persist_active_checkpoint(now_ms);
+                tx.haptic(Haptic::Selection);
+            }
+            StepOutcome::FinishToWorkout => {
+                self.screen = Screen::Workout;
+                self.sync_keep_screen_on();
+                self.persist_active_checkpoint(now_ms);
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            }
+            StepOutcome::RunRamp => self.log_warmup_set(now_ms, tx),
+        }
     }
 
     pub fn log_warmup_set(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -4627,7 +4773,9 @@ impl State {
                 0u8
             } else if !active.stretch_ids.is_empty() {
                 active.stretch_idx = 0;
+                active.stretch_side = 0;
                 active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
                 active.last_active_screen = ActiveScreenKind::Stretch;
                 1u8
             } else {
@@ -4653,11 +4801,50 @@ impl State {
         }
     }
 
-    pub fn next_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
-        let finished = if let Some(active) = &mut self.active {
-            if active.stretch_idx + 1 < active.stretch_ids.len() {
-                active.stretch_idx += 1;
+    pub fn set_stretch_hold_sec(&mut self, sec: i32, now_ms: i64, tx: &mut Tx) {
+        let normalized = if sec >= 45 { 45 } else { 30 };
+        self.stretch_hold_sec = normalized;
+        let _ = self
+            .store
+            .set_setting("stretch_hold_sec", &normalized.to_string());
+        if self.screen == Screen::Stretch {
+            if let Some(active) = &mut self.active {
                 active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+                active.last_active_screen = ActiveScreenKind::Stretch;
+            }
+            self.persist_active_checkpoint(now_ms);
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_stretch_auto_advance(&mut self, tx: &mut Tx) {
+        self.stretch_auto_advance = !self.stretch_auto_advance;
+        let _ = self.store.set_setting(
+            "stretch_auto_advance",
+            if self.stretch_auto_advance { "1" } else { "0" },
+        );
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn advance_stretch_step(&mut self, now_ms: i64, tx: &mut Tx) {
+        let finished = if let Some(active) = &mut self.active {
+            let is_unilateral = active
+                .stretch_ids
+                .get(active.stretch_idx)
+                .and_then(|id| self.catalog.get(id))
+                .is_some_and(|spec| spec.is_unilateral);
+            if is_unilateral && active.stretch_side == 0 {
+                active.stretch_side = 1;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+                active.last_active_screen = ActiveScreenKind::Stretch;
+                false
+            } else if active.stretch_idx + 1 < active.stretch_ids.len() {
+                active.stretch_idx += 1;
+                active.stretch_side = 0;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
                 active.last_active_screen = ActiveScreenKind::Stretch;
                 false
             } else {
@@ -4672,6 +4859,50 @@ impl State {
             self.persist_active_checkpoint(now_ms);
             tx.haptic(Haptic::Selection);
         }
+    }
+
+    pub fn next_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.advance_stretch_step(now_ms, tx);
+    }
+
+    pub fn skip_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        let finished = if let Some(active) = &mut self.active {
+            if active.stretch_idx + 1 < active.stretch_ids.len() {
+                active.stretch_idx += 1;
+                active.stretch_side = 0;
+                active.stretch_started_at_ms = Some(now_ms);
+                active.stretch_alert_fired = false;
+                active.last_active_screen = ActiveScreenKind::Stretch;
+                false
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if finished {
+            self.finalize_workout(now_ms, tx);
+        } else {
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn prev_stretch(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.stretch_side == 1 {
+            active.stretch_side = 0;
+        } else if active.stretch_idx > 0 {
+            active.stretch_idx -= 1;
+            active.stretch_side = 0;
+        }
+        active.stretch_started_at_ms = Some(now_ms);
+        active.stretch_alert_fired = false;
+        active.last_active_screen = ActiveScreenKind::Stretch;
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
     }
 
     fn persist_active_checkpoint(&mut self, now_ms: i64) {
@@ -4979,7 +5210,7 @@ impl State {
         let Some(spec) = self.catalog.get(new_exercise_id) else {
             return;
         };
-        let prescribed = prescribe_for_history(
+        let mut prescribed = prescribe_for_history(
             &self.catalog,
             spec,
             &self.location_equipment,
@@ -4988,6 +5219,9 @@ impl State {
             self.now_ms / 1000,
             self.bypass_reacclimation,
         );
+        if !self.show_high_rep_tempo_cues {
+            prescribed.tempo_cue = None;
+        }
 
         let now_sec = now_ms / 1000;
         let mut persist_block_info: Option<(String, String, Option<anyset_domain::CapAdaptation>, usize)> =
@@ -5253,7 +5487,7 @@ impl State {
 
     fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
         let spec = self.catalog.get(exercise_id)?;
-        let prescribed = prescribe_for_history(
+        let mut prescribed = prescribe_for_history(
             &self.catalog,
             spec,
             &self.location_equipment,
@@ -5262,6 +5496,9 @@ impl State {
             now_sec,
             self.bypass_reacclimation,
         );
+        if !self.show_high_rep_tempo_cues {
+            prescribed.tempo_cue = None;
+        }
 
         let execution_mode = if spec.category == ExerciseCategory::Cardio
             || spec.pattern == MovementPattern::Conditioning
@@ -6088,6 +6325,7 @@ fn build_fallback_active_workout(
                 cap_adaptation: eb.cap_adaptation.clone(),
                 use_myo_reps: eb.execution_mode == ExecutionMode::Cluster,
                 suggested_band_boost_lb: None,
+                tempo_cue: eb.tempo_cue.clone(),
                 working_e1rm_lb: None,
                 all_time_pr_lb: None,
                 reacclimation_pct: None,
@@ -6127,13 +6365,17 @@ fn build_fallback_active_workout(
         last_active_screen: ActiveScreenKind::Workout,
         started_at_ms: session.started_at * 1000,
         phase: WorkoutPhase::ActiveSet,
+        warmup_drills: Vec::new(),
+        warmup_drill_idx: 0,
         warmup_ramp: Vec::new(),
         warmup_idx: 0,
         blocks,
         block_idx,
         stretch_ids: Vec::new(),
         stretch_idx: 0,
+        stretch_side: 0,
         stretch_started_at_ms: None,
+        stretch_alert_fired: false,
         input_weight_lb: 0.0,
         input_reps: 10,
         input_rir: 2.0,
@@ -6485,6 +6727,7 @@ pub fn start() {
                             rest_duration_scale: s.rest_duration_scale,
                             exercise_preferences: &s.exercise_preferences,
                             include_advanced_lifts: s.include_advanced_lifts,
+                            show_high_rep_tempo_cues: s.show_high_rep_tempo_cues,
                             bypass_reacclimation: false,
                             now_epoch_sec: s.now_ms / 1000,
                         },
@@ -6603,6 +6846,96 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("warmup-mobility", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Lower, now, &mut tx);
+                s.include_warmup = true;
+                s.include_stretch = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+            }),
+            ("stretch-unilateral", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Lower, now, &mut tx);
+                s.include_warmup = false;
+                s.include_stretch = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    let uni_id = s
+                        .catalog
+                        .all()
+                        .find(|e| {
+                            e.category == anyset_domain::ExerciseCategory::Stretching
+                                && e.is_unilateral
+                                && anyset_engine::exercise_available(e, &s.location_equipment)
+                        })
+                        .map(|e| e.id.clone());
+                    if let Some(id) = uni_id {
+                        active.stretch_ids.insert(0, id);
+                    }
+                    active.stretch_idx = 0;
+                    active.stretch_side = 0;
+                    active.stretch_started_at_ms = Some(now - 6_000);
+                    active.stretch_alert_fired = false;
+                }
+                s.screen = Screen::Stretch;
+                s.sync_keep_screen_on();
+            }),
+            ("workout-tempo", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.show_high_rep_tempo_cues = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    let ex_id = active.blocks[0].slots[0].exercise_id.clone();
+                    if let Some(spec) = s.catalog.get(&ex_id) {
+                        let high_rep = prescribe_exercise(
+                            &s.catalog,
+                            spec,
+                            &s.location_equipment,
+                            202.0,
+                            2.0,
+                        );
+                        active.input_weight_lb = high_rep.display_setting_lb;
+                        active.input_reps = ((high_rep.reps_min + high_rep.reps_max) / 2).max(1);
+                        active.blocks[0].slots[0] = high_rep;
+                    }
+                }
+            }),
+            ("workout-tempo-iso", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.show_high_rep_tempo_cues = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    if let Some(spec) = s.catalog.get("lateral-raise") {
+                        let mut high_rep = prescribe_exercise(
+                            &s.catalog,
+                            spec,
+                            &s.location_equipment,
+                            180.0,
+                            2.0,
+                        );
+                        if high_rep.reps_min < 15 {
+                            high_rep.reps_min = 16;
+                            high_rep.reps_max = 18;
+                            high_rep.tempo_cue = automatic_tempo_for_exercise(spec, high_rep.reps_min);
+                        }
+                        active.input_weight_lb = high_rep.display_setting_lb;
+                        active.input_reps = ((high_rep.reps_min + high_rep.reps_max) / 2).max(1);
+                        active.blocks[0].slots[0] = high_rep;
+                    }
+                }
             }),
             ("workout-rest", |s| {
                 let mut tx = Tx::default();
@@ -7127,6 +7460,7 @@ mod tests {
                     rest_duration_scale: state.rest_duration_scale,
                     exercise_preferences: &state.exercise_preferences,
                     include_advanced_lifts: state.include_advanced_lifts,
+                    show_high_rep_tempo_cues: state.show_high_rep_tempo_cues,
                     bypass_reacclimation: false,
                     now_epoch_sec: base_ms / 1000,
                 },
@@ -7366,8 +7700,8 @@ mod tests {
         }
         assert_eq!(rt.state.screen, Screen::Stretch);
 
-        // Advance through stretches -> Summary
-        for step in 0..6 {
+        // Advance through stretches -> Summary (allowing for unilateral side switches)
+        for step in 0..8 {
             if rt.state.screen == Screen::Summary {
                 break;
             }
@@ -11448,5 +11782,272 @@ mod tests {
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
         assert_eq!(rt.state.active.as_ref().unwrap().short_pause_burst, 2);
         assert_eq!(rt.state.active.as_ref().unwrap().input_reps, 6);
+    }
+
+    #[test]
+    fn warmup_progresses_from_mobility_drills_to_ramps_and_supports_one_tap_skip() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        rt.wheel(206.0, 400.0, -400.0);
+        rt.frame(0.05);
+        tap(&mut rt, "split_lower", 0.1);
+        assert!(
+            !rt.state.plan.warmup_drills.is_empty(),
+            "expected joint-matched mobility drills on Lower warm-up"
+        );
+        let drill_count = rt.state.plan.warmup_drills.len();
+        let ramp_count = rt.state.plan.warmup_ramp.len();
+        assert!(ramp_count > 0, "expected load ramp sets after mobility drills");
+
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Warmup);
+        assert_eq!(rt.state.active.as_ref().unwrap().warmup_drill_idx, 0);
+        assert!(
+            rt.find("warmup_drill_illus_frame").is_some(),
+            "mobility drill screen should render RepDB illustration faceplate"
+        );
+
+        // Complete all mobility drills -> automatically transitions to Phase 2 (load ramps)
+        for i in 0..drill_count {
+            tap(&mut rt, "log_warmup_btn", 0.3 + (i as f64) * 0.1);
+            if i + 1 < drill_count {
+                assert_eq!(rt.state.screen, Screen::Warmup);
+                assert_eq!(rt.state.active.as_ref().unwrap().warmup_drill_idx, i + 1);
+            }
+        }
+        assert_eq!(rt.state.screen, Screen::Warmup);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().warmup_drill_idx,
+            drill_count
+        );
+        assert_eq!(rt.state.active.as_ref().unwrap().warmup_idx, 0);
+
+        // Complete load ramps -> lands on ActiveSet
+        for i in 0..ramp_count {
+            tap(&mut rt, "log_warmup_btn", 0.8 + (i as f64) * 0.1);
+        }
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        // Start a second session and verify 1-tap Skip still jumps directly to Workout
+        let mut rt2 = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt2.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt2.frame(0.0);
+        rt2.wheel(206.0, 400.0, -400.0);
+        rt2.frame(0.05);
+        tap(&mut rt2, "split_lower", 0.1);
+        tap(&mut rt2, "start_workout_btn", 0.2);
+        assert_eq!(rt2.state.screen, Screen::Warmup);
+        tap(&mut rt2, "skip_warmup_btn", 0.3);
+        assert_eq!(rt2.state.screen, Screen::Workout);
+    }
+
+    #[test]
+    fn stretch_timer_persists_45s_fires_alert_and_switches_unilateral_sides() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let mut st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        st.include_warmup = false;
+        st.include_stretch = true;
+        st.recompute_plan(base_ms);
+        st.start_workout(base_ms, &mut Tx::default());
+
+        let uni_id = st
+            .catalog
+            .all()
+            .find(|e| {
+                e.category == anyset_domain::ExerciseCategory::Stretching
+                    && e.is_unilateral
+                    && anyset_engine::exercise_available(e, &st.location_equipment)
+            })
+            .expect("unilateral stretch exists in RepDB")
+            .id
+            .clone();
+        let other_id = st
+            .catalog
+            .all()
+            .find(|e| {
+                e.category == anyset_domain::ExerciseCategory::Stretching
+                    && e.id != uni_id
+                    && anyset_engine::exercise_available(e, &st.location_equipment)
+            })
+            .expect("second stretch exists")
+            .id
+            .clone();
+        if let Some(active) = &mut st.active {
+            active.stretch_ids = vec![uni_id, other_id];
+            active.stretch_idx = 0;
+            active.stretch_side = 0;
+            active.stretch_started_at_ms = Some(base_ms);
+            active.stretch_alert_fired = false;
+        }
+        st.screen = Screen::Stretch;
+        let _ = recorder.take_calls();
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(rt.find("stretch_side_badge").is_some());
+        assert!(
+            rt.find("stretch_illus_frame").is_some(),
+            "stretch screen should render RepDB illustration faceplate"
+        );
+        tap(&mut rt, "stretch_dur_45", 0.1);
+        assert_eq!(rt.state.stretch_hold_sec, 45);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("stretch_hold_sec")
+                .unwrap()
+                .as_deref(),
+            Some("45")
+        );
+
+        tap(&mut rt, "stretch_auto_toggle", 0.2);
+        assert!(!rt.state.stretch_auto_advance);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("stretch_auto_advance")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        tap(&mut rt, "stretch_auto_toggle", 0.3);
+        assert!(rt.state.stretch_auto_advance);
+
+        let mut tx = Tx::default();
+        let fired = rt.state.poll_timers(base_ms + 46_000, &mut tx);
+        assert!(fired);
+        let calls = recorder.take_calls();
+        assert!(
+            calls.iter().any(|c| matches!(
+                c,
+                RecordedPlatformCall::PlayAlert {
+                    kind: TimerKind::ShortPause,
+                    ..
+                }
+            )),
+            "expected stretch completion alert via PlatformBridge, got {calls:?}"
+        );
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.stretch_idx, 0);
+        assert_eq!(active.stretch_side, 1);
+        assert!(!active.stretch_alert_fired);
+
+        tap(&mut rt, "prev_stretch_btn", 0.4);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_side, 0);
+        tap(&mut rt, "skip_stretch_btn", 0.5);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_idx, 1);
+        assert_eq!(rt.state.active.as_ref().unwrap().stretch_side, 0);
+    }
+
+    #[test]
+    fn active_set_displays_visual_tempo_for_high_reps_and_global_setting_toggles_it() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(
+            rt.state.show_high_rep_tempo_cues,
+            "high-rep tempo cues should default to ON"
+        );
+
+        rt.wheel(206.0, 400.0, -400.0);
+        rt.frame(0.05);
+        tap(&mut rt, "split_push", 0.1);
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        tap(&mut rt, "start_workout_btn", 0.2);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        // Standard rep range (<15) has no tempo strip.
+        assert!(rt.find("active_tempo_cue").is_none());
+
+        // Exercise Info sheet must NOT show a manual tempo picker.
+        tap(&mut rt, "info_btn", 0.3);
+        assert!(rt.find("info_tempo_section").is_none());
+
+        // High-rep set (15+ reps) automatically gets the visual tempo strip + Beat toggle.
+        {
+            let ex_id = rt.state.active.as_ref().unwrap().blocks[0].slots[0]
+                .exercise_id
+                .clone();
+            let spec = rt.state.catalog.get(&ex_id).unwrap().clone();
+            let high_rep = prescribe_exercise(
+                &rt.state.catalog,
+                &spec,
+                &rt.state.location_equipment,
+                202.0,
+                2.0,
+            );
+            assert!(high_rep.reps_min >= 15);
+            assert_eq!(high_rep.tempo_cue.as_deref(), Some("3-1-1-0"));
+            rt.state.active.as_mut().unwrap().blocks[0].slots[0] = high_rep;
+        }
+        tap(&mut rt, "overlay_close_btn", 0.4);
+
+        assert!(rt.find("active_tempo_cue").is_some());
+        assert!(rt.find("tempo_metronome_toggle").is_none());
+
+        // Open Settings via Today and toggle global high-rep tempo cues OFF.
+        tap(&mut rt, "workout_back_today_btn", 0.7);
+        tap(&mut rt, "sync_settings_btn", 0.8);
+        rt.wheel(206.0, 500.0, -300.0);
+        rt.frame(0.85);
+        tap(&mut rt, "pref_high_rep_tempo_toggle", 0.9);
+        assert!(!rt.state.show_high_rep_tempo_cues);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("show_high_rep_tempo_cues")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        tap(&mut rt, "overlay_close_btn", 1.0);
+        tap(&mut rt, "resume_workout_btn", 1.1);
+        assert!(rt.find("active_tempo_cue").is_none());
+
+        // Toggle global setting back ON and verify the visual tempo strip returns.
+        tap(&mut rt, "workout_back_today_btn", 1.2);
+        tap(&mut rt, "sync_settings_btn", 1.3);
+        rt.wheel(206.0, 500.0, -300.0);
+        rt.frame(1.35);
+        tap(&mut rt, "pref_high_rep_tempo_toggle", 1.4);
+        assert!(rt.state.show_high_rep_tempo_cues);
+        tap(&mut rt, "overlay_close_btn", 1.5);
+        tap(&mut rt, "resume_workout_btn", 1.6);
+        assert!(rt.find("active_tempo_cue").is_some());
     }
 }

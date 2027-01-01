@@ -2253,7 +2253,7 @@ fn rir_help_sheet(insets: SafeInsets) -> El {
                 .child(text("0 RIR  — True muscular failure").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY)))
                 .child(text("1 RIR  — One hard rep left").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY)))
                 .child(text("2 RIR  — Target hypertrophy zone").font(mono(13.0, 600.0)).color(Color::srgb(STATE_READY)))
-                .child(text("3 RIR  — Controlled volume / ramp").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY))),
+                .child(text("3 RIR  — Light / controlled volume").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY))),
         );
     bottom_sheet("rir_help_sheet", "What is RIR?", insets, body)
 }
@@ -5357,6 +5357,13 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
             "Auto-cues GO at 0s during Short Pause",
             s.default_hands_free_myo_reps,
             |st: &mut State, tx: &mut Tx| st.toggle_default_hands_free_myo_reps(tx),
+        ))
+        .child(pref_toggle_row(
+            "pref_high_rep_tempo_toggle",
+            "Tempo Cues on High-Rep Sets",
+            "Shows pacing guide on sets of 15+ reps",
+            s.show_high_rep_tempo_cues,
+            move |st: &mut State, tx: &mut Tx| st.toggle_show_high_rep_tempo_cues(now_ms, tx),
         ))
         .child(pref_toggle_row(
             "pref_advanced_lifts_toggle",

@@ -41,6 +41,24 @@ pub static ICON_RESET: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>"#,
 );
 
+/// Crisp 24×24 stroke vector icon for eccentric lowering tempo phase (down arrow).
+pub static ICON_TEMPO_DOWN: Icon = Icon::svg(
+    "anyset-tempo-down",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="4.5" x2="12" y2="19"/><polyline points="6.5 13.5 12 19 17.5 13.5"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for stretch/isometric hold tempo phase (pause bars).
+pub static ICON_TEMPO_HOLD: Icon = Icon::svg(
+    "anyset-tempo-hold",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="8.5" y1="6" x2="8.5" y2="18"/><line x1="15.5" y1="6" x2="15.5" y2="18"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for concentric lifting tempo phase (up arrow).
+pub static ICON_TEMPO_UP: Icon = Icon::svg(
+    "anyset-tempo-up",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19.5" x2="12" y2="5"/><polyline points="6.5 10.5 12 5 17.5 10.5"/></svg>"#,
+);
+
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
 pub const BG_SLAB: u32 = 0x1B201E;
