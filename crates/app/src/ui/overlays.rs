@@ -4,17 +4,18 @@
 
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{
-    EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, MuscleGroup,
-    MuscleTarget, SetKind,
+    EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, LoadDisplayMode,
+    MovementPattern, MuscleGroup, MuscleTarget, SetKind,
 };
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
     AddExerciseTarget, HistoryPrSort, HistoryTab, InfoReturn, MAX_SPECIALIZED_MUSCLES,
-    MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds, equipment_label,
-    format_delta_lb, format_e1rm_lb, format_lb, format_relative_age, format_utc_date,
-    history_display_weight_lb, history_unit_tag, matches_equipment_filter, muscle_label,
-    muscle_slug, pattern_label, readiness_status_word, short_unit_label, split_label,
+    MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds, catalog_category_label,
+    default_load_display_for_equipment, equipment_label, format_delta_lb, format_e1rm_lb,
+    format_lb, format_relative_age, format_utc_date, history_display_weight_lb, history_unit_tag,
+    load_display_label, matches_equipment_filter, muscle_label, muscle_slug, pattern_label,
+    readiness_status_word, short_unit_label, split_label,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
@@ -66,6 +67,21 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         )),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, now_ms, insets)),
+        Overlay::ExerciseCatalog => Some(exercise_catalog_sheet(s, scale, insets)),
+        Overlay::CustomExerciseEditor { editing_id, .. } => Some(custom_exercise_editor_sheet(
+            s,
+            editing_id.as_deref(),
+            now_ms,
+            insets,
+        )),
+        Overlay::ConfirmDeleteCustomExercise { exercise_id } => {
+            Some(confirm_delete_custom_exercise_sheet(
+                s,
+                exercise_id,
+                now_ms,
+                insets,
+            ))
+        }
         Overlay::MuscleReadiness { tab } => Some(muscle_readiness_sheet(s, *tab, now_ms, insets)),
         Overlay::SessionDetail { session_id } => {
             Some(session_detail_sheet(s, session_id, now_ms, insets))
@@ -120,6 +136,27 @@ fn modal_shell_with_close_label(
     insets: SafeInsets,
     content: El,
 ) -> El {
+    modal_shell_with_header_actions(key, title, close_label, None, insets, content)
+}
+
+fn modal_shell_with_header_actions(
+    key: &'static str,
+    title: impl Into<String>,
+    close_label: &'static str,
+    header_extra: Option<El>,
+    insets: SafeInsets,
+    content: El,
+) -> El {
+    let mut actions = row().gap(6.0).items_center();
+    if let Some(extra) = header_extra {
+        actions = actions.child(extra);
+    }
+    actions = actions.child(header_keycap("overlay_close_btn", close_label).on_press(
+        |st: &mut State, tx: &mut Tx| {
+            st.dismiss_current_overlay(tx);
+        },
+    ));
+
     col()
         .key(key)
         .role("dialog")
@@ -141,18 +178,18 @@ fn modal_shell_with_close_label(
                 .w_full()
                 .justify_between()
                 .items_center()
+                .gap(8.0)
                 .pb(8.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER_HAIRLINE))
                 .child(
                     text(title.into())
                         .font(sans(18.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 )
-                .child(header_keycap("overlay_close_btn", close_label).on_press(
-                    |st: &mut State, tx: &mut Tx| {
-                        st.dismiss_current_overlay(tx);
-                    },
-                )),
+                .child(actions),
         )
         .child(content)
 }
@@ -843,7 +880,11 @@ fn info_sheet(
         ))
         .child(bone_faceplate(
             name,
-            format!("MUSCLES: {muscles_str}"),
+            if s.catalog.is_custom(exercise_id) {
+                format!("CUSTOM · MUSCLES: {muscles_str}")
+            } else {
+                format!("MUSCLES: {muscles_str}")
+            },
         ));
 
     // Per-exercise preference controls (Favorite / Dislike / Exclude) — 48dp tactile keycaps
@@ -1413,6 +1454,17 @@ fn info_sheet(
         }
     }
 
+    if s.catalog.is_custom(exercise_id) {
+        let edit_id = exercise_id.to_string();
+        body = body.child(
+            keycap("info_edit_custom_btn", "Edit Custom Exercise", false, 48.0)
+                .w_full()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.open_edit_custom_exercise(&edit_id, tx);
+                }),
+        );
+    }
+
     if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
         if prescribed.is_some() {
             body = body.child(
@@ -1778,10 +1830,29 @@ fn add_exercise_picker_sheet(
                 ),
             );
         }
+        empty_col = empty_col.child(
+            keycap(
+                "add_ex_empty_create_custom",
+                "+ Create Custom Exercise",
+                false,
+                48.0,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                let q = st.add_exercise_search.text.trim().to_string();
+                let prefill = if q.is_empty() { None } else { Some(q) };
+                st.open_new_custom_exercise(
+                    prefill,
+                    crate::app::CustomEditorReturn::AddExercise(target),
+                    tx,
+                );
+            }),
+        );
         list = list.child(empty_col);
     } else {
         for (idx, (spec, presc)) in candidates.into_iter().enumerate() {
             let ex_id = spec.id.clone();
+            let ex_id_info = ex_id.clone();
+            let is_custom = s.catalog.is_custom(&ex_id);
             let thumb = s.assets.exercise_start_image(Some(spec), &ex_id, 44.0, scale);
             let thumb_code = exercise_fallback_code(&spec.name);
             let thumb_alt = format!("{} illustration", spec.name);
@@ -1817,6 +1888,22 @@ fn add_exercise_picker_sheet(
                 preview
             };
 
+            let mut title_row = row().w_full().gap(6.0).items_center().child(
+                text(spec.name.clone())
+                    .font(sans(14.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+            if is_custom {
+                title_row = title_row.child(
+                    text("CUSTOM")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
+                );
+            }
+
             list = list.child(
                 row()
                     .key(format!("add_ex_row_{idx}"))
@@ -1830,33 +1917,48 @@ fn add_exercise_picker_sheet(
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .justify_between()
                     .items_center()
-                    .child(thumbnail_faceplate(
-                        format!("add_ex_thumb_{idx}"),
-                        thumb.as_ref(),
-                        thumb_code,
-                        thumb_alt,
-                        44.0,
-                    ))
                     .child(
-                        col()
+                        row()
+                            .key(format!("add_ex_info_{ex_id_info}"))
+                            .role("button")
+                            .label(format!("Exercise info for {}", spec.name))
+                            .focusable(true)
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
+                            .gap(8.0)
+                            .items_center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_exercise_info(
+                                    ex_id_info.clone(),
+                                    None,
+                                    None,
+                                    InfoReturn::AddExercise(target),
+                                    tx,
+                                );
+                            })
+                            .child(thumbnail_faceplate(
+                                format!("add_ex_thumb_{idx}"),
+                                thumb.as_ref(),
+                                thumb_code,
+                                thumb_alt,
+                                44.0,
+                            ))
                             .child(
-                                text(spec.name.clone())
-                                    .font(sans(14.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY))
-                                    .wrap(),
-                            )
-                            .child(
-                                text(sub_text)
-                                    .font(mono(11.0, 600.0))
-                                    .color(Color::srgb(if is_avail {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        SOLAR_YELLOW
-                                    }))
-                                    .wrap(),
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(title_row)
+                                    .child(
+                                        text(sub_text)
+                                            .font(mono(11.0, 600.0))
+                                            .color(Color::srgb(if is_avail {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                SOLAR_YELLOW
+                                            }))
+                                            .wrap(),
+                                    ),
                             ),
                     )
                     .child(
@@ -1871,18 +1973,30 @@ fn add_exercise_picker_sheet(
     }
 
     let title = match target {
-        AddExerciseTarget::TodayPlan => "Add Exercise to Plan",
-        AddExerciseTarget::ActiveWorkout => "Add Exercise to Workout",
+        AddExerciseTarget::TodayPlan => "Add Exercise",
+        AddExerciseTarget::ActiveWorkout => "Add Exercise",
     };
     let close_label = match target {
         AddExerciseTarget::TodayPlan => "Close",
         AddExerciseTarget::ActiveWorkout => "Back",
     };
-
-    modal_shell_with_close_label(
+    modal_shell_with_header_actions(
         "add_exercise_picker_sheet",
         title,
         close_label,
+        Some(
+            header_keycap("add_ex_new_custom_btn", "+ Custom").on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    let q = st.add_exercise_search.text.trim().to_string();
+                    let prefill = if q.is_empty() { None } else { Some(q) };
+                    st.open_new_custom_exercise(
+                        prefill,
+                        crate::app::CustomEditorReturn::AddExercise(target),
+                        tx,
+                    );
+                },
+            ),
+        ),
         insets,
         col()
             .w_full()
@@ -5158,6 +5272,13 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 }),
         )
         .child(
+            keycap("settings_catalog_btn", "EXERCISE LIBRARY →", false, 48.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.open_exercise_catalog(tx);
+                }),
+        )
+        .child(
             keycap("settings_import_openset_btn", "IMPORT OPENSET v1 WORKOUT →", false, 48.0)
                 .w_full()
                 .on_press(|st: &mut State, tx: &mut Tx| {
@@ -5848,7 +5969,20 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         .child(tabs)
         .child(scroll_body);
 
-    modal_shell("history_sheet", "History & Strength", insets, body)
+    modal_shell_with_header_actions(
+        "history_sheet",
+        "History & Strength",
+        "Close",
+        Some(
+            header_keycap("history_catalog_btn", "Exercises").on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.open_exercise_catalog(tx);
+                },
+            ),
+        ),
+        insets,
+        body,
+    )
 }
 
 fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeInsets) -> El {
@@ -6291,6 +6425,975 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
         "session_detail_sheet",
         split_label(sess.chosen_split),
         "Back",
+        insets,
+        body,
+    )
+}
+
+fn compact_chip(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    active: bool,
+    height: f32,
+    font_size: f32,
+) -> El {
+    let label_s = label.into();
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let text_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key.into())
+        .role("button")
+        .label(label_s.clone())
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(height)
+        .px(4.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label_s)
+                .font(sans(font_size, 700.0))
+                .color(Color::srgb(text_col))
+                .wrap(),
+        )
+}
+
+fn muscle_short_label(m: MuscleGroup) -> &'static str {
+    match m {
+        MuscleGroup::HipFlexors => "Hip Flex.",
+        other => muscle_label(other),
+    }
+}
+
+fn pattern_short_label(p: MovementPattern) -> &'static str {
+    match p {
+        MovementPattern::HorizontalPush => "Horiz. Push",
+        MovementPattern::VerticalPush => "Vert. Push",
+        MovementPattern::HorizontalPull => "Horiz. Pull",
+        MovementPattern::VerticalPull => "Vert. Pull",
+        MovementPattern::ElbowFlexion => "Bicep / Curl",
+        MovementPattern::ElbowExtension => "Tricep Ext.",
+        other => pattern_label(other),
+    }
+}
+
+fn exercise_catalog_sheet(s: &State, scale: f32, insets: SafeInsets) -> El {
+    let matched_ids = s.filtered_catalog_ids();
+    let matched_total = matched_ids.len();
+    let total_catalog = s.catalog.len();
+    let custom_count = s.catalog.custom_count();
+    let adv_count = s.active_catalog_advanced_filter_count();
+    let query_trimmed = s.catalog_search.text.trim().to_string();
+    let loc_name = s
+        .active_location()
+        .map(|l| l.name.as_str())
+        .unwrap_or("current gym");
+
+    // Search input row with inline clear button
+    let mut search_bar = row()
+        .w_full()
+        .h(48.0)
+        .pl(12.0)
+        .pr(if s.catalog_search.text.is_empty() {
+            12.0
+        } else {
+            4.0
+        })
+        .gap(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .items_center()
+        .child(
+            text_input(&s.catalog_search, sans(14.0, 500.0))
+                .key("catalog_search_input")
+                .label("Search exercises")
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .placeholder(
+                    format!("Search {total_catalog}+ exercises…"),
+                    Color::srgb(TEXT_SECONDARY),
+                )
+                .color(Color::srgb(TEXT_PRIMARY))
+                .on_edit(|st: &mut State| &mut st.catalog_search),
+        );
+    if !s.catalog_search.text.is_empty() {
+        search_bar = search_bar.child(
+            el().key("catalog_search_clear")
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .w(40.0)
+                .h(40.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_KEYCAP))
+                .border_sides([1.0, 1.0, 2.0, 1.0], Color::srgb(KEYCAP_LIP))
+                .center()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.catalog_search = rune::TextEdit::default();
+                    tx.haptic(rune::Haptic::Selection);
+                })
+                .child(
+                    text("×")
+                        .font(mono(16.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        );
+    }
+
+    // Filter row 1: Available Here + expandable Filters drawer toggle
+    let avail_label = if s.catalog_available_only {
+        "Available Here: ON"
+    } else {
+        "Available Here: OFF"
+    };
+    let filters_label = match (s.catalog_filters_expanded, adv_count) {
+        (true, 0) => "Filters ▴".to_string(),
+        (true, n) => format!("Filters ({n}) ▴"),
+        (false, 0) => "Filters ▾".to_string(),
+        (false, n) => format!("Filters ({n}) ▾"),
+    };
+    let filter_row_1 = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            compact_chip(
+                "catalog_avail_toggle",
+                avail_label,
+                s.catalog_available_only,
+                44.0,
+                12.0,
+            )
+            .grow(1.3)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.catalog_available_only = !st.catalog_available_only;
+                tx.haptic(rune::Haptic::Selection);
+            }),
+        )
+        .child(
+            compact_chip(
+                "catalog_filters_toggle",
+                filters_label,
+                s.catalog_filters_expanded || adv_count > 0,
+                44.0,
+                12.0,
+            )
+            .grow(1.0)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.catalog_filters_expanded = !st.catalog_filters_expanded;
+                tx.haptic(rune::Haptic::Selection);
+            }),
+        );
+
+    // Filter row 2: 5 category chips guaranteed to fit at 360dp
+    let cats: [(&str, &str, Option<ExerciseCategory>); 5] = [
+        ("catalog_cat_all", "All", None),
+        ("catalog_cat_strength", "Strength", Some(ExerciseCategory::Strength)),
+        ("catalog_cat_plyo", "Plyo", Some(ExerciseCategory::Plyometrics)),
+        ("catalog_cat_cardio", "Cardio", Some(ExerciseCategory::Cardio)),
+        ("catalog_cat_stretch", "Stretch", Some(ExerciseCategory::Stretching)),
+    ];
+    let mut filter_row_2 = row().w_full().gap(4.0);
+    for (key, label, cat_opt) in cats {
+        let active = s.catalog_category == cat_opt;
+        filter_row_2 = filter_row_2.child(
+            compact_chip(key, label, active, 42.0, 11.5).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.catalog_category = cat_opt;
+                    tx.haptic(rune::Haptic::Selection);
+                },
+            ),
+        );
+    }
+
+    let mut top_controls = col()
+        .w_full()
+        .gap(6.0)
+        .child(search_bar)
+        .child(filter_row_1)
+        .child(filter_row_2);
+
+    // Expandable Muscle Group & Movement Pattern drawer
+    let mut scroll_body = col()
+        .key("catalog_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default());
+
+    if s.catalog_filters_expanded {
+        let mut drawer = col()
+            .key("catalog_filter_drawer")
+            .w_full()
+            .px(10.0)
+            .py(10.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .child(
+                text("MUSCLE GROUP")
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+            );
+
+        for chunk in MuscleGroup::ALL.chunks(3) {
+            let mut r = row().w_full().gap(4.0);
+            for &m in chunk {
+                let active = s.catalog_muscle_filter == Some(m);
+                let key = format!("catalog_muscle_{m:?}").to_lowercase();
+                r = r.child(
+                    compact_chip(key, muscle_short_label(m), active, 40.0, 11.5).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.catalog_muscle_filter = if st.catalog_muscle_filter == Some(m) {
+                                None
+                            } else {
+                                Some(m)
+                            };
+                            tx.haptic(rune::Haptic::Selection);
+                        },
+                    ),
+                );
+            }
+            drawer = drawer.child(r);
+        }
+
+        drawer = drawer.child(
+            text("MOVEMENT PATTERN")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        );
+        const ALL_PATTERNS: [MovementPattern; 17] = [
+            MovementPattern::HorizontalPush,
+            MovementPattern::VerticalPush,
+            MovementPattern::HorizontalPull,
+            MovementPattern::VerticalPull,
+            MovementPattern::Squat,
+            MovementPattern::Hinge,
+            MovementPattern::HipThrust,
+            MovementPattern::LateralRaise,
+            MovementPattern::RearDelt,
+            MovementPattern::ElbowFlexion,
+            MovementPattern::ElbowExtension,
+            MovementPattern::CalfRaise,
+            MovementPattern::Core,
+            MovementPattern::Carry,
+            MovementPattern::Conditioning,
+            MovementPattern::Plyometric,
+            MovementPattern::Mobility,
+        ];
+        for chunk in ALL_PATTERNS.chunks(2) {
+            let mut r = row().w_full().gap(4.0);
+            for &p in chunk {
+                let active = s.catalog_pattern_filter == Some(p);
+                let key = format!("catalog_pattern_{p:?}").to_lowercase();
+                r = r.child(
+                    compact_chip(key, pattern_short_label(p), active, 40.0, 11.5).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.catalog_pattern_filter = if st.catalog_pattern_filter == Some(p) {
+                                None
+                            } else {
+                                Some(p)
+                            };
+                            tx.haptic(rune::Haptic::Selection);
+                        },
+                    ),
+                );
+            }
+            if chunk.len() == 1 {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            drawer = drawer.child(r);
+        }
+
+        drawer = drawer.child(
+            keycap("catalog_clear_filters_btn", "Clear Filters", false, 44.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.clear_catalog_filters(tx);
+                }),
+        );
+        scroll_body = scroll_body.child(drawer);
+    }
+
+    // Count strip
+    let count_line = format!(
+        "{matched_total} exercises · {custom_count} custom{}",
+        if s.catalog_available_only {
+            " · Current gym only"
+        } else {
+            ""
+        }
+    );
+    top_controls = top_controls.child(
+        text(count_line)
+            .font(mono(11.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+    );
+
+    // Results or empty state
+    if matched_ids.is_empty() {
+        let msg = if !query_trimmed.is_empty() && s.catalog_available_only {
+            format!("No exercises match \"{query_trimmed}\" at {loc_name}.")
+        } else if !query_trimmed.is_empty() {
+            format!("No exercises match \"{query_trimmed}\".")
+        } else if s.catalog_available_only {
+            format!("No exercises match these filters at {loc_name}.")
+        } else {
+            "No exercises match these filters.".to_string()
+        };
+        let prefill = if query_trimmed.is_empty() {
+            None
+        } else {
+            Some(query_trimmed)
+        };
+        let mut empty_card = col()
+            .key("catalog_empty_state")
+            .w_full()
+            .px(12.0)
+            .py(14.0)
+            .gap(10.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .child(
+                text(msg)
+                    .font(sans(14.0, 600.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
+            );
+        if s.catalog_available_only {
+            empty_card = empty_card.child(
+                keycap("catalog_show_all_eq_btn", "Show All Equipment", false, 48.0)
+                    .w_full()
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.catalog_available_only = false;
+                        tx.haptic(rune::Haptic::Selection);
+                    }),
+            );
+        }
+        empty_card = empty_card.child(
+            keycap(
+                "catalog_empty_create_custom_btn",
+                "+ Create Custom Exercise",
+                false,
+                48.0,
+            )
+            .w_full()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.open_new_custom_exercise(
+                    prefill.clone(),
+                    crate::app::CustomEditorReturn::Catalog,
+                    tx,
+                );
+            }),
+        );
+        scroll_body = scroll_body.child(empty_card);
+    } else {
+        for ex_id in matched_ids.iter().take(60) {
+            let Some(spec) = s.catalog.get(ex_id) else {
+                continue;
+            };
+            let is_custom = s.catalog.is_custom(ex_id);
+            let thumb = s.assets.exercise_start_image(Some(spec), ex_id, 44.0, scale);
+            let thumb_code = exercise_fallback_code(&spec.name);
+            let primary_muscle = spec
+                .muscles
+                .first()
+                .map(|m| muscle_label(m.muscle))
+                .unwrap_or(catalog_category_label(spec.category));
+            let eq_str = equipment_label(&spec.primary_equipment);
+            let ex_id_tap = ex_id.clone();
+
+            let mut title_row = row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(spec.name.clone())
+                        .font(sans(15.0, 600.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                );
+            if is_custom {
+                title_row = title_row.child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(Color::srgb(BG_KEYCAP_PRESSED))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+                        .child(
+                            text("CUSTOM")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(SAFETY_ORANGE)),
+                        ),
+                );
+            }
+
+            scroll_body = scroll_body.child(
+                row()
+                    .key(format!("catalog_ex_{ex_id}"))
+                    .role("button")
+                    .label(format!("Exercise info for {}", spec.name))
+                    .focusable(true)
+                    .w_full()
+                    .min_h(64.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .items_center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.open_exercise_info(ex_id_tap.clone(), None, None, InfoReturn::Catalog, tx);
+                    })
+                    .child(thumbnail_faceplate(
+                        format!("cat_thumb_{ex_id}"),
+                        thumb.as_ref(),
+                        thumb_code,
+                        format!("{} illustration", spec.name),
+                        44.0,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(title_row)
+                            .child(
+                                text(format!("{primary_muscle} · {eq_str}"))
+                                    .font(mono(11.5, 500.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        text("›")
+                            .font(mono(16.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            );
+        }
+
+        if matched_total > 60 {
+            scroll_body = scroll_body.child(
+                text(format!(
+                    "Showing first 60 of {matched_total} — refine search to see more…"
+                ))
+                .font(mono(11.5, 500.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+            );
+        }
+    }
+
+    let content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(top_controls)
+        .child(scroll_body);
+
+    modal_shell_with_header_actions(
+        "exercise_catalog_sheet",
+        "Exercise Library",
+        "Close",
+        Some(
+            header_keycap("catalog_new_custom_btn", "+ Custom").on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.open_new_custom_exercise(None, crate::app::CustomEditorReturn::Catalog, tx);
+                },
+            ),
+        ),
+        insets,
+        content,
+    )
+}
+
+fn custom_exercise_editor_sheet(
+    s: &State,
+    editing_id: Option<&str>,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let is_editing = editing_id.is_some();
+    let title = if is_editing {
+        "Edit Custom Exercise"
+    } else {
+        "New Custom Exercise"
+    };
+
+    let mut form = col()
+        .key("custom_ex_form_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default());
+
+    // 1. Exercise Name
+    form = form
+        .child(
+            text("EXERCISE NAME")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            el().w_full()
+                .h(48.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .items_center()
+                .child(
+                    text_input(&s.custom_ex_name, sans(15.0, 600.0))
+                        .key("custom_ex_name_input")
+                        .label("Custom exercise name")
+                        .w_full()
+                        .single_line()
+                        .placeholder("e.g. Pendulum Squat, Seal Row", Color::srgb(TEXT_SECONDARY))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.custom_ex_name),
+                ),
+        );
+
+    // 2. Category (4 keycaps)
+    let cats = [
+        ("custom_ex_cat_strength", ExerciseCategory::Strength),
+        ("custom_ex_cat_plyo", ExerciseCategory::Plyometrics),
+        ("custom_ex_cat_cardio", ExerciseCategory::Cardio),
+        ("custom_ex_cat_stretch", ExerciseCategory::Stretching),
+    ];
+    let mut cat_row = row().w_full().gap(6.0);
+    for (key, cat) in cats {
+        let active = s.custom_ex_category == cat;
+        cat_row = cat_row.child(
+            compact_chip(key, catalog_category_label(cat), active, 48.0, 12.5).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.custom_ex_category = cat;
+                    tx.haptic(rune::Haptic::Selection);
+                },
+            ),
+        );
+    }
+    form = form
+        .child(
+            text("CATEGORY")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(cat_row);
+
+    // 3. Movement Pattern (core 12 in 2-col grid + expandable remaining 5)
+    const CORE_PATTERNS: [MovementPattern; 12] = [
+        MovementPattern::HorizontalPush,
+        MovementPattern::VerticalPush,
+        MovementPattern::HorizontalPull,
+        MovementPattern::VerticalPull,
+        MovementPattern::Squat,
+        MovementPattern::Hinge,
+        MovementPattern::HipThrust,
+        MovementPattern::LateralRaise,
+        MovementPattern::ElbowFlexion,
+        MovementPattern::ElbowExtension,
+        MovementPattern::Core,
+        MovementPattern::Conditioning,
+    ];
+    const EXTRA_PATTERNS: [MovementPattern; 5] = [
+        MovementPattern::RearDelt,
+        MovementPattern::CalfRaise,
+        MovementPattern::Carry,
+        MovementPattern::Plyometric,
+        MovementPattern::Mobility,
+    ];
+    let mut pat_col = col().w_full().gap(6.0);
+    for chunk in CORE_PATTERNS.chunks(2) {
+        let mut r = row().w_full().gap(6.0);
+        for &p in chunk {
+            let active = s.custom_ex_pattern == p;
+            let key = format!("custom_ex_pat_{p:?}").to_lowercase();
+            r = r.child(
+                compact_chip(key, pattern_short_label(p), active, 48.0, 12.5).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        st.custom_ex_pattern = p;
+                        tx.haptic(rune::Haptic::Selection);
+                    },
+                ),
+            );
+        }
+        pat_col = pat_col.child(r);
+    }
+    pat_col = pat_col.child(
+        compact_chip(
+            "custom_ex_more_patterns_toggle",
+            if s.custom_ex_more_patterns_expanded {
+                "Fewer patterns ▴"
+            } else {
+                "More patterns (5) ▾"
+            },
+            s.custom_ex_more_patterns_expanded,
+            44.0,
+            12.0,
+        )
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.custom_ex_more_patterns_expanded = !st.custom_ex_more_patterns_expanded;
+            tx.haptic(rune::Haptic::Selection);
+        }),
+    );
+    if s.custom_ex_more_patterns_expanded {
+        for chunk in EXTRA_PATTERNS.chunks(2) {
+            let mut r = row().w_full().gap(6.0);
+            for &p in chunk {
+                let active = s.custom_ex_pattern == p;
+                let key = format!("custom_ex_pat_{p:?}").to_lowercase();
+                r = r.child(
+                    compact_chip(key, pattern_short_label(p), active, 48.0, 12.5).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            st.custom_ex_pattern = p;
+                            tx.haptic(rune::Haptic::Selection);
+                        },
+                    ),
+                );
+            }
+            if chunk.len() == 1 {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            pat_col = pat_col.child(r);
+        }
+    }
+    form = form
+        .child(
+            text("MOVEMENT PATTERN")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(pat_col);
+
+    // 4. Primary Muscle (required 1-select) & Secondary Muscles (collapsible multi-select)
+    let mut primary_grid = col().w_full().gap(6.0);
+    for chunk in MuscleGroup::ALL.chunks(3) {
+        let mut r = row().w_full().gap(6.0);
+        for &m in chunk {
+            let active = s.custom_ex_primary_muscle == Some(m);
+            let key = format!("custom_ex_primary_{m:?}").to_lowercase();
+            r = r.child(
+                compact_chip(key, muscle_short_label(m), active, 48.0, 11.5).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        st.custom_ex_primary_muscle = Some(m);
+                        st.custom_ex_secondary_muscles.remove(&m);
+                        st.custom_ex_error = None;
+                        tx.haptic(rune::Haptic::Selection);
+                    },
+                ),
+            );
+        }
+        primary_grid = primary_grid.child(r);
+    }
+    form = form
+        .child(
+            text("PRIMARY MUSCLE (REQUIRED)")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(primary_grid);
+
+    let sec_count = s.custom_ex_secondary_muscles.len();
+    let sec_label = match (s.custom_ex_secondary_expanded, sec_count) {
+        (true, 0) => "SECONDARY MUSCLES (OPTIONAL) ▴".to_string(),
+        (true, n) => format!("SECONDARY MUSCLES ({n}) ▴"),
+        (false, 0) => "SECONDARY MUSCLES (OPTIONAL) ▾".to_string(),
+        (false, n) => format!("SECONDARY MUSCLES ({n}) ▾"),
+    };
+    form = form.child(
+        compact_chip(
+            "custom_ex_secondary_toggle",
+            sec_label,
+            s.custom_ex_secondary_expanded || sec_count > 0,
+            44.0,
+            11.5,
+        )
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.custom_ex_secondary_expanded = !st.custom_ex_secondary_expanded;
+            tx.haptic(rune::Haptic::Selection);
+        }),
+    );
+    if s.custom_ex_secondary_expanded {
+        let mut sec_grid = col().w_full().gap(6.0);
+        for chunk in MuscleGroup::ALL.chunks(3) {
+            let mut r = row().w_full().gap(6.0);
+            for &m in chunk {
+                let is_primary = s.custom_ex_primary_muscle == Some(m);
+                let active = !is_primary && s.custom_ex_secondary_muscles.contains(&m);
+                let key = format!("custom_ex_sec_{m:?}").to_lowercase();
+                r = r.child(
+                    compact_chip(key, muscle_short_label(m), active, 44.0, 11.5).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            if st.custom_ex_primary_muscle == Some(m) {
+                                return;
+                            }
+                            if !st.custom_ex_secondary_muscles.insert(m) {
+                                st.custom_ex_secondary_muscles.remove(&m);
+                            }
+                            tx.haptic(rune::Haptic::Selection);
+                        },
+                    ),
+                );
+            }
+            sec_grid = sec_grid.child(r);
+        }
+        form = form.child(sec_grid);
+    }
+
+    // 5. Equipment & Load Display Model
+    let mut eq_items: Vec<(&'static str, &'static str)> = Vec::with_capacity(EQUIPMENT_CATALOG.len() + 1);
+    eq_items.push(("none", "Bodyweight / None"));
+    for tpl in EQUIPMENT_CATALOG {
+        eq_items.push((tpl.id, tpl.name));
+    }
+    let mut eq_grid = col().w_full().gap(6.0);
+    for chunk in eq_items.chunks(2) {
+        let mut r = row().w_full().gap(6.0);
+        for &(eq_id, eq_name) in chunk {
+            let active = s.custom_ex_equipment == eq_id;
+            let eq_id_owned = eq_id.to_string();
+            r = r.child(
+                compact_chip(format!("custom_ex_eq_{eq_id}"), eq_name, active, 48.0, 12.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.custom_ex_equipment = eq_id_owned.clone();
+                        st.custom_ex_load_display = default_load_display_for_equipment(eq_id);
+                        tx.haptic(rune::Haptic::Selection);
+                    }),
+            );
+        }
+        if chunk.len() == 1 {
+            r = r.child(el().grow(1.0).min_w(0.0));
+        }
+        eq_grid = eq_grid.child(r);
+    }
+    form = form
+        .child(
+            text("EQUIPMENT")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(eq_grid);
+
+    let load_modes_row1 = [
+        ("custom_ex_load_per_hand", LoadDisplayMode::PerHandPair),
+        ("custom_ex_load_total", LoadDisplayMode::TotalLoad),
+        ("custom_ex_load_stack", LoadDisplayMode::StackSetting),
+    ];
+    let load_modes_row2 = [
+        ("custom_ex_load_band", LoadDisplayMode::BandResistance),
+        ("custom_ex_load_bw", LoadDisplayMode::BodyweightPlus),
+    ];
+    let mut lr1 = row().w_full().gap(6.0);
+    for (key, mode) in load_modes_row1 {
+        let active = s.custom_ex_load_display == mode;
+        lr1 = lr1.child(
+            compact_chip(key, load_display_label(mode), active, 48.0, 12.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.custom_ex_load_display = mode;
+                    tx.haptic(rune::Haptic::Selection);
+                },
+            ),
+        );
+    }
+    let mut lr2 = row().w_full().gap(6.0);
+    for (key, mode) in load_modes_row2 {
+        let active = s.custom_ex_load_display == mode;
+        lr2 = lr2.child(
+            compact_chip(key, load_display_label(mode), active, 48.0, 12.0).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.custom_ex_load_display = mode;
+                    tx.haptic(rune::Haptic::Selection);
+                },
+            ),
+        );
+    }
+    form = form
+        .child(
+            text("LOAD DISPLAY MODEL")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(lr1)
+        .child(lr2);
+
+    // 6. Form Notes (Optional)
+    form = form
+        .child(
+            text("FORM NOTES (OPTIONAL)")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            el().w_full()
+                .min_h(88.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text_input(&s.custom_ex_notes, sans(13.5, 400.0))
+                        .key("custom_ex_notes_input")
+                        .label("Form notes")
+                        .w_full()
+                        .placeholder(
+                            "Tempo, seat height, setup cues (one per line)…",
+                            Color::srgb(TEXT_SECONDARY),
+                        )
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .on_edit(|st: &mut State| &mut st.custom_ex_notes),
+                ),
+        );
+
+    let mut footer = col().w_full().gap(8.0).pt(8.0).border_sides(
+        [1.0, 0.0, 0.0, 0.0],
+        Color::srgb(BORDER_HAIRLINE),
+    );
+    if let Some(err) = &s.custom_ex_error {
+        footer = footer.child(
+            col()
+                .key("custom_ex_error")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 3.0], Color::srgb(STATE_FATIGUED))
+                .child(
+                    text(err.clone())
+                        .font(sans(12.5, 600.0))
+                        .color(Color::srgb(STATE_FATIGUED))
+                        .wrap(),
+                ),
+        );
+    }
+    footer = footer.child(
+        primary_cta("custom_ex_save_btn", "SAVE CUSTOM EXERCISE", false).on_press(
+            move |st: &mut State, tx: &mut Tx| {
+                st.save_custom_exercise(now_ms, tx);
+            },
+        ),
+    );
+    if let Some(del_id) = editing_id {
+        let del_id_owned = del_id.to_string();
+        footer = footer.child(
+            el().key("custom_ex_delete_btn")
+                .role("button")
+                .label("Delete custom exercise")
+                .focusable(true)
+                .w_full()
+                .h(48.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_KEYCAP))
+                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.overlay = Overlay::ConfirmDeleteCustomExercise {
+                        exercise_id: del_id_owned.clone(),
+                    };
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                })
+                .child(
+                    text("DELETE CUSTOM EXERCISE")
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(STATE_FATIGUED)),
+                ),
+        );
+    }
+
+    let content = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(form)
+        .child(footer);
+
+    modal_shell("custom_exercise_editor_sheet", title, insets, content)
+}
+
+fn confirm_delete_custom_exercise_sheet(
+    s: &State,
+    exercise_id: &str,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let name = s
+        .catalog
+        .get(exercise_id)
+        .map(|e| e.name.as_str())
+        .unwrap_or(exercise_id);
+    let del_id = exercise_id.to_string();
+    let cancel_id = exercise_id.to_string();
+
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(format!(
+                "Remove \"{name}\" from your Exercise Library? Future plans and swaps will no longer use it. Any previously logged sets remain in History."
+            ))
+            .font(sans(14.0, 400.0))
+            .color(Color::srgb(TEXT_PRIMARY))
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    keycap("confirm_delete_custom_cancel", "Cancel", false, 48.0)
+                        .grow(1.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.overlay = Overlay::CustomExerciseEditor {
+                                editing_id: Some(cancel_id.clone()),
+                                return_to: crate::app::CustomEditorReturn::Catalog,
+                            };
+                            tx.haptic(rune::Haptic::Selection);
+                        }),
+                )
+                .child(
+                    el().key("confirm_delete_custom_yes")
+                        .role("button")
+                        .label(format!("Delete {name}"))
+                        .focusable(true)
+                        .grow(1.0)
+                        .h(48.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_KEYCAP))
+                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(STATE_FATIGUED))
+                        .center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.confirm_delete_custom_exercise(&del_id, now_ms, tx);
+                        })
+                        .child(
+                            text("DELETE")
+                                .font(mono(14.0, 700.0))
+                                .color(Color::srgb(STATE_FATIGUED)),
+                        ),
+                ),
+        );
+
+    bottom_sheet(
+        "confirm_delete_custom_sheet",
+        "Delete custom exercise?",
         insets,
         body,
     )
