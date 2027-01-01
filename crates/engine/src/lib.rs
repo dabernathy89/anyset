@@ -92,12 +92,18 @@ mod tests {
                 constraint: EquipmentConstraint::ResistanceBands {
                     bands: vec![
                         BandSpec {
-                            id: "b1".into(),
+                            id: "b1a".into(),
                             effective_lb: 15.0,
                             min_lb: None,
                             max_lb: None,
                             color_tag: Some("red".into()),
-                            count: 2,
+                        },
+                        BandSpec {
+                            id: "b1b".into(),
+                            effective_lb: 15.0,
+                            min_lb: None,
+                            max_lb: None,
+                            color_tag: Some("red".into()),
                         },
                         BandSpec {
                             id: "b2".into(),
@@ -105,7 +111,6 @@ mod tests {
                             min_lb: Some(25.0),
                             max_lb: Some(50.0),
                             color_tag: None,
-                            count: 1,
                         },
                     ],
                     allow_stacking: true,

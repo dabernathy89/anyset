@@ -178,8 +178,6 @@ pub struct BandSpec {
     pub max_lb: Option<f32>,
     /// Optional visual color tag to locate the band on the hook.
     pub color_tag: Option<String>,
-    /// 1 = single band, 2 = matching pair.
-    pub count: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -380,10 +378,7 @@ impl EquipmentConstraint {
                 let mut expanded = Vec::new();
                 for b in bands {
                     if b.effective_lb.is_finite() && b.effective_lb > 0.0 {
-                        let copies = b.count.clamp(1, 2);
-                        for _ in 0..copies {
-                            expanded.push(round2(b.effective_lb));
-                        }
+                        expanded.push(round2(b.effective_lb));
                     }
                 }
                 for &w in &expanded {

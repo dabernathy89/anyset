@@ -2720,32 +2720,6 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn set_band_count(
-        &mut self,
-        equipment_id: &str,
-        band_id: &str,
-        count: u8,
-        now_ms: i64,
-        tx: &mut Tx,
-    ) {
-        let now_sec = now_ms / 1000;
-        if let Some(eq) = self
-            .location_equipment
-            .iter_mut()
-            .find(|e| e.equipment_id == equipment_id)
-        {
-            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
-                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
-                    b.count = count.clamp(1, 2);
-                    eq.updated_at = now_sec;
-                    let _ = self.store.upsert_location_equipment(eq);
-                }
-            }
-        }
-        self.recompute_plan(now_ms);
-        tx.haptic(Haptic::Selection);
-    }
-
     pub fn set_band_color_tag(
         &mut self,
         equipment_id: &str,
@@ -3087,7 +3061,6 @@ impl State {
                     min_lb: Some((w * 0.7).round()),
                     max_lb: Some((w * 1.3).round()),
                     color_tag: None,
-                    count: 1,
                 });
                 bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
                 eq.available = true;
@@ -6067,7 +6040,6 @@ pub fn start() {
                     });
                 if let Some(bid) = first_band_id.as_deref() {
                     s.set_band_color_tag("resistance_bands", bid, Some("Red"), now, &mut tx);
-                    s.set_band_count("resistance_bands", bid, 2, now, &mut tx);
                     s.open_equipment_editor("resistance_bands", &mut tx);
                     s.eq_expanded_band_id = Some(bid.to_string());
                 } else {
@@ -6090,7 +6062,6 @@ pub fn start() {
                     });
                 if let Some(bid) = first_band_id.as_deref() {
                     s.set_band_color_tag("resistance_bands", bid, Some("Red"), now, &mut tx);
-                    s.set_band_count("resistance_bands", bid, 2, now, &mut tx);
                 }
                 s.open_equipment_editor("resistance_bands", &mut tx);
             }),
@@ -8527,7 +8498,7 @@ mod tests {
         tap(&mut rt, &format!("band_expand_{first_band_id}"), 1.05);
         tap(&mut rt, "band_eff_inc", 1.1);
         for _ in 0..6 {
-            if let Some((_, y)) = rt.find("band_count_2") {
+            if let Some((_, y)) = rt.find("band_color_red") {
                 if y >= 120.0 && y <= vh - 160.0 {
                     break;
                 }
@@ -8535,7 +8506,6 @@ mod tests {
                 rt.frame(1.12);
             }
         }
-        tap(&mut rt, "band_count_2", 1.15);
         tap(&mut rt, "band_color_red", 1.2);
         for key in ["band_use_standalone", "band_use_assistance", "band_use_cap_boost"] {
             for _ in 0..8 {
@@ -8560,7 +8530,6 @@ mod tests {
         if let EquipmentConstraint::ResistanceBands { bands, uses, .. } = bands_after.constraint {
             let b = bands.iter().find(|b| b.id == first_band_id).unwrap();
             assert_eq!(b.effective_lb, 20.0);
-            assert_eq!(b.count, 2);
             assert_eq!(b.color_tag.as_deref(), Some("Red"));
             assert!(!uses.standalone);
             assert!(!uses.assistance);

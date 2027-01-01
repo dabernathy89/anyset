@@ -3844,7 +3844,6 @@ fn equipment_editor_sheet(
                     (Some(lo), Some(hi)) => format!("{}–{} stretch", format_lb(lo), format_lb(hi)),
                     _ => "1 rating".into(),
                 };
-                let count_str = if b.count >= 2 { "Pair" } else { "Single" };
 
                 let mut color_badge = row().gap(5.0).items_center();
                 if let Some(tag) = &b.color_tag {
@@ -3892,12 +3891,9 @@ fn equipment_editor_sheet(
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text(format!(
-                                    "{} lb · {range_str} · {count_str}",
-                                    format_lb(b.effective_lb)
-                                ))
-                                .font(mono(13.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY))
+                                text(format!("{} lb · {range_str}", format_lb(b.effective_lb)))
+                                    .font(mono(13.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
                                 .wrap(),
                             )
                             .child(color_badge),
@@ -3933,10 +3929,6 @@ fn equipment_editor_sheet(
                     let eq_rng = equipment_id.to_string();
                     let b_one = b.id.clone();
                     let b_rng = b.id.clone();
-                    let eq_c1 = equipment_id.to_string();
-                    let eq_c2 = equipment_id.to_string();
-                    let b_c1 = b.id.clone();
-                    let b_c2 = b.id.clone();
                     let b_rm = b.id.clone();
 
                     let mut expanded_panel = col()
@@ -4058,26 +4050,6 @@ fn equipment_editor_sheet(
                                     )),
                             );
                     }
-
-                    expanded_panel = expanded_panel.child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .child(
-                                editor_chip("band_count_1", "Single", b.count < 2, 48.0)
-                                    .grow(1.0)
-                                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                                        st.set_band_count(&eq_c1, &b_c1, 1, now_ms, tx);
-                                    }),
-                            )
-                            .child(
-                                editor_chip("band_count_2", "Matching Pair", b.count >= 2, 48.0)
-                                    .grow(1.0)
-                                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                                        st.set_band_count(&eq_c2, &b_c2, 2, now_ms, tx);
-                                    }),
-                            ),
-                    );
 
                     // 2-row labeled color swatch grid (NEVER color-only!)
                     let mut color_grid = col()

@@ -1514,7 +1514,6 @@ mod tests {
                     min_lb: Some(25.0),
                     max_lb: Some(50.0),
                     color_tag: None,
-                    count: 1,
                 }],
                 allow_stacking: true,
                 uses: BandUses {
