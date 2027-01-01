@@ -174,6 +174,13 @@ pub enum InfoReturn {
     Catalog,
     Lookahead,
     Swap { block_idx: usize, slot_idx: usize },
+    AddExercise(AddExerciseTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomEditorReturn {
+    Catalog,
+    AddExercise(AddExerciseTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +218,7 @@ pub enum Overlay {
     ExerciseCatalog,
     CustomExerciseEditor {
         editing_id: Option<String>,
+        return_to: CustomEditorReturn,
     },
     ConfirmDeleteCustomExercise {
         exercise_id: String,
@@ -5784,8 +5792,11 @@ impl State {
         matches.sort_by(|a, b| {
             let a_prefix = !query.is_empty() && a.name.to_lowercase().starts_with(&query);
             let b_prefix = !query.is_empty() && b.name.to_lowercase().starts_with(&query);
+            let a_custom = self.catalog.is_custom(&a.id);
+            let b_custom = self.catalog.is_custom(&b.id);
             b_prefix
                 .cmp(&a_prefix)
+                .then_with(|| b_custom.cmp(&a_custom))
                 .then_with(|| b.is_compound.cmp(&a.is_compound))
                 .then_with(|| a.name.cmp(&b.name))
         });
@@ -5964,11 +5975,18 @@ impl State {
                     block_idx: *block_idx,
                     slot_idx: *slot_idx,
                 },
+                InfoReturn::AddExercise(target) => Overlay::AddExercisePicker { target: *target },
             },
-            Overlay::CustomExerciseEditor { .. } => Overlay::ExerciseCatalog,
+            Overlay::CustomExerciseEditor { return_to, .. } => match return_to {
+                CustomEditorReturn::Catalog => Overlay::ExerciseCatalog,
+                CustomEditorReturn::AddExercise(target) => {
+                    Overlay::AddExercisePicker { target: *target }
+                }
+            },
             Overlay::ConfirmDeleteCustomExercise { exercise_id } => {
                 Overlay::CustomExerciseEditor {
                     editing_id: Some(exercise_id.clone()),
+                    return_to: CustomEditorReturn::Catalog,
                 }
             }
             Overlay::EditWeightIncrement { equipment_id } => Overlay::EquipmentEditor {
@@ -6066,7 +6084,12 @@ impl State {
         ids.into_iter().map(|(_, _, id)| id).collect()
     }
 
-    pub fn open_new_custom_exercise(&mut self, prefill_name: Option<String>, tx: &mut Tx) {
+    pub fn open_new_custom_exercise(
+        &mut self,
+        prefill_name: Option<String>,
+        return_to: CustomEditorReturn,
+        tx: &mut Tx,
+    ) {
         self.custom_ex_name = TextEdit::new(prefill_name.unwrap_or_default());
         self.custom_ex_notes = TextEdit::default();
         self.custom_ex_category = ExerciseCategory::Strength;
@@ -6078,7 +6101,10 @@ impl State {
         self.custom_ex_load_display = LoadDisplayMode::PerHandPair;
         self.custom_ex_error = None;
         self.custom_ex_more_patterns_expanded = false;
-        self.overlay = Overlay::CustomExerciseEditor { editing_id: None };
+        self.overlay = Overlay::CustomExerciseEditor {
+            editing_id: None,
+            return_to,
+        };
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
     }
 
@@ -6113,6 +6139,7 @@ impl State {
         self.custom_ex_more_patterns_expanded = !is_core_custom_pattern(spec.pattern);
         self.overlay = Overlay::CustomExerciseEditor {
             editing_id: Some(exercise_id.to_string()),
+            return_to: CustomEditorReturn::Catalog,
         };
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
     }
@@ -6132,9 +6159,12 @@ impl State {
             return;
         }
 
-        let editing_id = match &self.overlay {
-            Overlay::CustomExerciseEditor { editing_id } => editing_id.clone(),
-            _ => None,
+        let (editing_id, return_to) = match &self.overlay {
+            Overlay::CustomExerciseEditor {
+                editing_id,
+                return_to,
+            } => (editing_id.clone(), *return_to),
+            _ => (None, CustomEditorReturn::Catalog),
         };
 
         let id = if let Some(existing_id) = editing_id {
@@ -6222,10 +6252,24 @@ impl State {
             tx.haptic(Haptic::Notify(HapticOutcome::Error));
             return;
         }
+        let saved_name_lower = spec.name.to_lowercase();
+        let saved_available = anyset_engine::exercise_available(&spec, &self.location_equipment);
         self.catalog.upsert_custom(spec);
         self.custom_ex_error = None;
         self.recompute_plan(now_ms);
-        self.overlay = Overlay::ExerciseCatalog;
+        self.overlay = match return_to {
+            CustomEditorReturn::Catalog => Overlay::ExerciseCatalog,
+            CustomEditorReturn::AddExercise(target) => {
+                if self.add_exercise_available_only && !saved_available {
+                    self.add_exercise_available_only = false;
+                }
+                let q = self.add_exercise_search.text.trim().to_lowercase();
+                if !q.is_empty() && !saved_name_lower.contains(&q) {
+                    self.add_exercise_search = TextEdit::default();
+                }
+                Overlay::AddExercisePicker { target }
+            }
+        };
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
@@ -7377,7 +7421,11 @@ pub fn start() {
             ("catalog", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
-                s.open_new_custom_exercise(Some("Pendulum Squat".into()), &mut tx);
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
                 s.custom_ex_pattern = MovementPattern::Squat;
                 s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
                 s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
@@ -7389,7 +7437,11 @@ pub fn start() {
             ("catalog-filters", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
-                s.open_new_custom_exercise(Some("Pendulum Squat".into()), &mut tx);
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
                 s.custom_ex_pattern = MovementPattern::Squat;
                 s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
                 s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
@@ -7401,7 +7453,11 @@ pub fn start() {
             }),
             ("custom-editor", |s| {
                 let mut tx = Tx::default();
-                s.open_new_custom_exercise(Some("Pendulum Squat".into()), &mut tx);
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
                 s.custom_ex_category = ExerciseCategory::Strength;
                 s.custom_ex_pattern = MovementPattern::Squat;
                 s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
@@ -7410,6 +7466,21 @@ pub fn start() {
                 s.custom_ex_equipment = "leg_press".into();
                 s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
                 s.custom_ex_notes = TextEdit::new("Full depth with controlled 3s eccentric.\nDrive knees over toes smoothly.");
+            }),
+            ("add-exercise-custom", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::AddExercise(AddExerciseTarget::TodayPlan),
+                    &mut tx,
+                );
+                s.custom_ex_pattern = MovementPattern::Squat;
+                s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+                s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
+                s.custom_ex_equipment = "leg_press".into();
+                s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
+                s.save_custom_exercise(now, &mut tx);
             }),
             ("readiness-18", |s| {
                 let mut tx = Tx::default();
@@ -10426,8 +10497,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected rect for key `{key}`"))
         };
 
-        // 1. Open Exercise Catalog from Today
-        tap(&mut rt, "today_catalog_btn", 0.1);
+        // 1. Today has no competing Catalog button; Exercise Library opens from History ("Exercises")
+        assert!(
+            rt.find("today_catalog_btn").is_none(),
+            "Catalog button must not appear on Today launchpad"
+        );
+        tap(&mut rt, "history_btn", 0.05);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        tap(&mut rt, "history_catalog_btn", 0.1);
         assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
 
         // Narrow 360dp check: all 5 category chips & top filter row fit with zero overflow
@@ -10475,7 +10552,10 @@ mod tests {
         tap(&mut rt, "catalog_new_custom_btn", 0.6);
         assert_eq!(
             rt.state.overlay,
-            Overlay::CustomExerciseEditor { editing_id: None }
+            Overlay::CustomExerciseEditor {
+                editing_id: None,
+                return_to: CustomEditorReturn::Catalog,
+            }
         );
         // Silent save blocked with visible error
         tap(&mut rt, "custom_ex_save_btn", 0.7);
@@ -10522,6 +10602,7 @@ mod tests {
             rt.state.overlay,
             Overlay::CustomExerciseEditor {
                 editing_id: Some("custom-pendulum-squat".into()),
+                return_to: CustomEditorReturn::Catalog,
             }
         );
         rt.state.custom_ex_name = TextEdit::new("Pendulum Squat Deep");
@@ -10544,18 +10625,67 @@ mod tests {
         assert!(!rt.state.catalog.is_custom("custom-pendulum-squat"));
         assert!(rt.state.store.list_custom_exercises().unwrap().is_empty());
 
-        // 5. Verify Settings and History entry points also open Catalog
+        // 5. Verify Settings entry point opens Exercise Library, and + Add Exercise -> + Custom returns to picker
         tap(&mut rt, "overlay_close_btn", 1.55);
         assert_eq!(rt.state.overlay, Overlay::None);
-        tap(&mut rt, "history_btn", 1.6);
-        assert_eq!(rt.state.overlay, Overlay::History);
-        tap(&mut rt, "history_catalog_btn", 1.65);
+        tap(&mut rt, "sync_settings_btn", 1.6);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        scroll_and_tap(&mut rt, "settings_catalog_btn", 1.65);
         assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
         tap(&mut rt, "overlay_close_btn", 1.7);
-        tap(&mut rt, "sync_settings_btn", 1.75);
-        assert_eq!(rt.state.overlay, Overlay::Settings);
-        scroll_and_tap(&mut rt, "settings_catalog_btn", 1.8);
-        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // Open + Add Exercise to Plan -> open Info on a row (returns to picker) -> + Custom (returns to picker)
+        scroll_and_tap(&mut rt, "today_add_exercise_btn", 1.75);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+        let r_custom = rect_of(&rt, "add_ex_new_custom_btn");
+        assert!(
+            r_custom[0] >= 0.0 && r_custom[0] + r_custom[2] <= vw + 0.5,
+            "add_ex_new_custom_btn overflowed 360dp viewport: {r_custom:?}"
+        );
+        let first_pick_id = rt.state.filtered_add_exercise_candidates(1)[0].0.id.clone();
+        tap(&mut rt, &format!("add_ex_info_{first_pick_id}"), 1.8);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                return_to: InfoReturn::AddExercise(AddExerciseTarget::TodayPlan),
+                ..
+            }
+        ));
+        tap(&mut rt, "overlay_close_btn", 1.85);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+
+        rt.state.add_exercise_search = TextEdit::new("Belt Squat");
+        rt.frame(1.9);
+        tap(&mut rt, "add_ex_new_custom_btn", 1.95);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::CustomExerciseEditor {
+                editing_id: None,
+                return_to: CustomEditorReturn::AddExercise(AddExerciseTarget::TodayPlan),
+            }
+        );
+        assert_eq!(rt.state.custom_ex_name.text, "Belt Squat");
+        scroll_and_tap(&mut rt, "custom_ex_pat_squat", 2.0);
+        scroll_and_tap(&mut rt, "custom_ex_primary_quads", 2.05);
+        tap(&mut rt, "custom_ex_save_btn", 2.1);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+        assert!(rt.find("add_ex_pick_custom-belt-squat").is_some());
     }
 
     #[test]

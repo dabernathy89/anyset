@@ -68,7 +68,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, now_ms, insets)),
         Overlay::ExerciseCatalog => Some(exercise_catalog_sheet(s, scale, insets)),
-        Overlay::CustomExerciseEditor { editing_id } => Some(custom_exercise_editor_sheet(
+        Overlay::CustomExerciseEditor { editing_id, .. } => Some(custom_exercise_editor_sheet(
             s,
             editing_id.as_deref(),
             now_ms,
@@ -1830,10 +1830,29 @@ fn add_exercise_picker_sheet(
                 ),
             );
         }
+        empty_col = empty_col.child(
+            keycap(
+                "add_ex_empty_create_custom",
+                "+ Create Custom Exercise",
+                false,
+                48.0,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                let q = st.add_exercise_search.text.trim().to_string();
+                let prefill = if q.is_empty() { None } else { Some(q) };
+                st.open_new_custom_exercise(
+                    prefill,
+                    crate::app::CustomEditorReturn::AddExercise(target),
+                    tx,
+                );
+            }),
+        );
         list = list.child(empty_col);
     } else {
         for (idx, (spec, presc)) in candidates.into_iter().enumerate() {
             let ex_id = spec.id.clone();
+            let ex_id_info = ex_id.clone();
+            let is_custom = s.catalog.is_custom(&ex_id);
             let thumb = s.assets.exercise_start_image(Some(spec), &ex_id, 44.0, scale);
             let thumb_code = exercise_fallback_code(&spec.name);
             let thumb_alt = format!("{} illustration", spec.name);
@@ -1869,6 +1888,22 @@ fn add_exercise_picker_sheet(
                 preview
             };
 
+            let mut title_row = row().w_full().gap(6.0).items_center().child(
+                text(spec.name.clone())
+                    .font(sans(14.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+            if is_custom {
+                title_row = title_row.child(
+                    text("CUSTOM")
+                        .font(mono(10.0, 700.0))
+                        .color(Color::srgb(SAFETY_ORANGE)),
+                );
+            }
+
             list = list.child(
                 row()
                     .key(format!("add_ex_row_{idx}"))
@@ -1882,33 +1917,48 @@ fn add_exercise_picker_sheet(
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                     .justify_between()
                     .items_center()
-                    .child(thumbnail_faceplate(
-                        format!("add_ex_thumb_{idx}"),
-                        thumb.as_ref(),
-                        thumb_code,
-                        thumb_alt,
-                        44.0,
-                    ))
                     .child(
-                        col()
+                        row()
+                            .key(format!("add_ex_info_{ex_id_info}"))
+                            .role("button")
+                            .label(format!("Exercise info for {}", spec.name))
+                            .focusable(true)
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
+                            .gap(8.0)
+                            .items_center()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_exercise_info(
+                                    ex_id_info.clone(),
+                                    None,
+                                    None,
+                                    InfoReturn::AddExercise(target),
+                                    tx,
+                                );
+                            })
+                            .child(thumbnail_faceplate(
+                                format!("add_ex_thumb_{idx}"),
+                                thumb.as_ref(),
+                                thumb_code,
+                                thumb_alt,
+                                44.0,
+                            ))
                             .child(
-                                text(spec.name.clone())
-                                    .font(sans(14.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY))
-                                    .wrap(),
-                            )
-                            .child(
-                                text(sub_text)
-                                    .font(mono(11.0, 600.0))
-                                    .color(Color::srgb(if is_avail {
-                                        TEXT_SECONDARY
-                                    } else {
-                                        SOLAR_YELLOW
-                                    }))
-                                    .wrap(),
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(title_row)
+                                    .child(
+                                        text(sub_text)
+                                            .font(mono(11.0, 600.0))
+                                            .color(Color::srgb(if is_avail {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                SOLAR_YELLOW
+                                            }))
+                                            .wrap(),
+                                    ),
                             ),
                     )
                     .child(
@@ -1923,18 +1973,30 @@ fn add_exercise_picker_sheet(
     }
 
     let title = match target {
-        AddExerciseTarget::TodayPlan => "Add Exercise to Plan",
-        AddExerciseTarget::ActiveWorkout => "Add Exercise to Workout",
+        AddExerciseTarget::TodayPlan => "Add Exercise",
+        AddExerciseTarget::ActiveWorkout => "Add Exercise",
     };
     let close_label = match target {
         AddExerciseTarget::TodayPlan => "Close",
         AddExerciseTarget::ActiveWorkout => "Back",
     };
-
-    modal_shell_with_close_label(
+    modal_shell_with_header_actions(
         "add_exercise_picker_sheet",
         title,
         close_label,
+        Some(
+            header_keycap("add_ex_new_custom_btn", "+ Custom").on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    let q = st.add_exercise_search.text.trim().to_string();
+                    let prefill = if q.is_empty() { None } else { Some(q) };
+                    st.open_new_custom_exercise(
+                        prefill,
+                        crate::app::CustomEditorReturn::AddExercise(target),
+                        tx,
+                    );
+                },
+            ),
+        ),
         insets,
         col()
             .w_full()
@@ -5210,7 +5272,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 }),
         )
         .child(
-            keycap("settings_catalog_btn", "BROWSE EXERCISE CATALOG →", false, 48.0)
+            keycap("settings_catalog_btn", "EXERCISE LIBRARY →", false, 48.0)
                 .w_full()
                 .on_press(|st: &mut State, tx: &mut Tx| {
                     st.open_exercise_catalog(tx);
@@ -5912,7 +5974,7 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         "History & Strength",
         "Close",
         Some(
-            header_keycap("history_catalog_btn", "Catalog").on_press(
+            header_keycap("history_catalog_btn", "Exercises").on_press(
                 |st: &mut State, tx: &mut Tx| {
                     st.open_exercise_catalog(tx);
                 },
@@ -6727,7 +6789,11 @@ fn exercise_catalog_sheet(s: &State, scale: f32, insets: SafeInsets) -> El {
             )
             .w_full()
             .on_press(move |st: &mut State, tx: &mut Tx| {
-                st.open_new_custom_exercise(prefill.clone(), tx);
+                st.open_new_custom_exercise(
+                    prefill.clone(),
+                    crate::app::CustomEditorReturn::Catalog,
+                    tx,
+                );
             }),
         );
         scroll_body = scroll_body.child(empty_card);
@@ -6842,12 +6908,12 @@ fn exercise_catalog_sheet(s: &State, scale: f32, insets: SafeInsets) -> El {
 
     modal_shell_with_header_actions(
         "exercise_catalog_sheet",
-        "Exercise Catalog",
+        "Exercise Library",
         "Close",
         Some(
             header_keycap("catalog_new_custom_btn", "+ Custom").on_press(
                 |st: &mut State, tx: &mut Tx| {
-                    st.open_new_custom_exercise(None, tx);
+                    st.open_new_custom_exercise(None, crate::app::CustomEditorReturn::Catalog, tx);
                 },
             ),
         ),
@@ -7282,7 +7348,7 @@ fn confirm_delete_custom_exercise_sheet(
         .gap(12.0)
         .child(
             text(format!(
-                "Remove \"{name}\" from your Exercise Catalog? Future plans and swaps will no longer use it. Any previously logged sets remain in History."
+                "Remove \"{name}\" from your Exercise Library? Future plans and swaps will no longer use it. Any previously logged sets remain in History."
             ))
             .font(sans(14.0, 400.0))
             .color(Color::srgb(TEXT_PRIMARY))
@@ -7298,6 +7364,7 @@ fn confirm_delete_custom_exercise_sheet(
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             st.overlay = Overlay::CustomExerciseEditor {
                                 editing_id: Some(cancel_id.clone()),
+                                return_to: crate::app::CustomEditorReturn::Catalog,
                             };
                             tx.haptic(rune::Haptic::Selection);
                         }),
