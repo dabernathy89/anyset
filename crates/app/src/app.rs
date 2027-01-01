@@ -333,10 +333,6 @@ pub struct ActiveWorkout {
     pub stretch_side: u8,
     pub stretch_started_at_ms: Option<i64>,
     pub stretch_alert_fired: bool,
-    pub tempo_metronome_on: bool,
-    pub tempo_last_beat_sec: i64,
-    #[serde(default)]
-    pub tempo_beat_started_sec: i64,
     // Current live input steppers
     pub input_weight_lb: f32,
     pub input_reps: u16,
@@ -1067,9 +1063,7 @@ impl State {
         }
 
         // Rest keeps running while the user looks at Today, so this is not limited to the workout screen.
-        let mut tempo_pulse = false;
         {
-            let on_workout = self.screen == Screen::Workout;
             let alert_to_fire = if let Some(active) = &mut self.active {
                 match active.phase {
                     WorkoutPhase::LongRest | WorkoutPhase::ShortPause => {
@@ -1087,30 +1081,11 @@ impl State {
                             None
                         }
                     }
-                    WorkoutPhase::ActiveSet => {
-                        if on_workout && self.show_high_rep_tempo_cues && active.tempo_metronome_on {
-                            let has_tempo = active
-                                .blocks
-                                .get(active.block_idx)
-                                .and_then(|b| b.slots.get(b.active_slot))
-                                .is_some_and(|sl| sl.tempo_cue.is_some());
-                            let cur_sec = now_ms / 1000;
-                            if has_tempo && cur_sec > active.tempo_last_beat_sec {
-                                active.tempo_last_beat_sec = cur_sec;
-                                tempo_pulse = true;
-                            }
-                        }
-                        None
-                    }
+                    WorkoutPhase::ActiveSet => None,
                 }
             } else {
                 None
             };
-
-            if tempo_pulse {
-                tx.haptic(Haptic::Impact(ImpactStrength::Light));
-                changed = true;
-            }
 
             if let Some((timer_id, kind, hands_free, end_ms)) = alert_to_fire {
                 self.platform
@@ -1747,9 +1722,6 @@ impl State {
 
         let mut persist_blocks: Vec<(String, String, Option<String>)> = Vec::new();
         if let Some(active) = &mut self.active {
-            if !enabled {
-                active.tempo_metronome_on = false;
-            }
             for blk in &mut active.blocks {
                 for slot in &mut blk.slots {
                     slot.tempo_cue = if enabled {
@@ -3632,9 +3604,6 @@ impl State {
             stretch_side: 0,
             stretch_started_at_ms: None,
             stretch_alert_fired: false,
-            tempo_metronome_on: false,
-            tempo_last_beat_sec: now_ms / 1000,
-            tempo_beat_started_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -3961,9 +3930,6 @@ impl State {
             stretch_side: 0,
             stretch_started_at_ms: None,
             stretch_alert_fired: false,
-            tempo_metronome_on: false,
-            tempo_last_beat_sec: now_ms / 1000,
-            tempo_beat_started_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -4075,21 +4041,6 @@ impl State {
             tx.haptic(Haptic::Selection);
         }
         self.persist_active_checkpoint(now_ms);
-    }
-
-    pub fn toggle_tempo_metronome(&mut self, now_ms: i64, tx: &mut Tx) {
-        if !self.show_high_rep_tempo_cues {
-            return;
-        }
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        active.tempo_metronome_on = !active.tempo_metronome_on;
-        let sec = now_ms / 1000;
-        active.tempo_last_beat_sec = sec;
-        active.tempo_beat_started_sec = sec;
-        self.persist_active_checkpoint(now_ms);
-        tx.haptic(Haptic::Impact(ImpactStrength::Light));
     }
 
     pub fn skip_warmup(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -6425,9 +6376,6 @@ fn build_fallback_active_workout(
         stretch_side: 0,
         stretch_started_at_ms: None,
         stretch_alert_fired: false,
-        tempo_metronome_on: false,
-        tempo_last_beat_sec: last_set_ms / 1000,
-        tempo_beat_started_sec: last_set_ms / 1000,
         input_weight_lb: 0.0,
         input_reps: 10,
         input_rir: 2.0,
@@ -12070,17 +12018,7 @@ mod tests {
         tap(&mut rt, "overlay_close_btn", 0.4);
 
         assert!(rt.find("active_tempo_cue").is_some());
-        assert!(rt.find("tempo_metronome_toggle").is_some());
-
-        // Toggling Beat starts the 1/s haptic metronome.
-        assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
-        tap(&mut rt, "tempo_metronome_toggle", 0.6);
-        assert!(rt.state.active.as_ref().unwrap().tempo_metronome_on);
-        let beat_ms = rt.state.active.as_ref().unwrap().tempo_last_beat_sec * 1000;
-        let mut tx = Tx::default();
-        assert!(!rt.state.poll_timers(beat_ms, &mut tx));
-        assert!(rt.state.poll_timers(beat_ms + 1_100, &mut tx));
-        assert!(!rt.state.poll_timers(beat_ms + 1_400, &mut tx));
+        assert!(rt.find("tempo_metronome_toggle").is_none());
 
         // Open Settings via Today and toggle global high-rep tempo cues OFF.
         tap(&mut rt, "workout_back_today_btn", 0.7);
@@ -12100,7 +12038,6 @@ mod tests {
         tap(&mut rt, "overlay_close_btn", 1.0);
         tap(&mut rt, "resume_workout_btn", 1.1);
         assert!(rt.find("active_tempo_cue").is_none());
-        assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
 
         // Toggle global setting back ON and verify the visual tempo strip returns.
         tap(&mut rt, "workout_back_today_btn", 1.2);

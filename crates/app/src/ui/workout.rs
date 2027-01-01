@@ -14,11 +14,11 @@ use crate::app::{
 };
 use crate::assets::exercise_fallback_code;
 use crate::theme::{
-    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
-    ICON_INFO, ICON_SWAP, ICON_TEMPO_BEAT, ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP,
-    KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
-    primary_cta, recessed_well, sans, segmented_rail, start_peak_faceplate,
+    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT, ICON_INFO, ICON_SWAP,
+    ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP, KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL,
+    SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    header_keycap, icon_keycap, keycap, mono, primary_cta, recessed_well, sans, segmented_rail,
+    start_peak_faceplate,
 };
 
 fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
@@ -1011,7 +1011,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     );
     if s.show_high_rep_tempo_cues {
         if let Some(phases) = slot.tempo_cue.as_deref().and_then(parse_tempo_cue) {
-            well_inner = well_inner.child(tempo_instrument_strip(phases, active, now_ms));
+            well_inner = well_inner.child(tempo_instrument_strip(phases));
         }
     }
     let hero_well = recessed_well().px(14.0).py(16.0).child(well_inner);
@@ -1175,17 +1175,8 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
 
 /// Proportional Field Instrument tempo rhythm strip:
 /// each active phase (`DOWN`, optional `HOLD`, `UP`, optional `TOP`) scales horizontally by its
-/// duration in seconds with discrete 1-second beat pips, paired with an integrated tactile Beat
-/// keycap that steps the active pip in lockstep with the 1/s haptic metronome.
-fn tempo_instrument_strip(phases: TempoPhases, active: &ActiveWorkout, now_ms: i64) -> El {
-    let total_beats = phases.total_seconds().max(1);
-    let active_beat = if active.tempo_metronome_on {
-        let elapsed = (now_ms / 1000 - active.tempo_beat_started_sec).max(0) as usize;
-        Some(elapsed % total_beats)
-    } else {
-        None
-    };
-
+/// duration in seconds with directional stroke icons and discrete 1-second beat pips.
+fn tempo_instrument_strip(phases: TempoPhases) -> El {
     let mut phase_defs: Vec<(&'static Icon, &'static str, u8)> = Vec::with_capacity(4);
     if phases.down > 0 {
         phase_defs.push((&ICON_TEMPO_DOWN, "DOWN", phases.down));
@@ -1200,60 +1191,43 @@ fn tempo_instrument_strip(phases: TempoPhases, active: &ActiveWorkout, now_ms: i
         phase_defs.push((&ICON_TEMPO_HOLD, "TOP", phases.top));
     }
 
-    let mut timeline = row().grow(1.0).min_w(0.0).gap(4.0).items_stretch();
-    let mut beat_cursor = 0usize;
+    let mut timeline = row()
+        .key("active_tempo_cue")
+        .w_full()
+        .pt(10.0)
+        .gap(6.0)
+        .items_stretch()
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE));
 
     for (phase_icon, phase_label, secs) in phase_defs {
-        let secs_usize = secs as usize;
-        let phase_end = beat_cursor + secs_usize;
-        let phase_active = active_beat.is_some_and(|b| b >= beat_cursor && b < phase_end);
-
         let mut pips = row().w_full().gap(3.0).items_center();
-        for offset in 0..secs_usize {
-            let this_beat = beat_cursor + offset;
-            let pip_color = match active_beat {
-                Some(b) if b == this_beat => SAFETY_ORANGE,
-                Some(b) if b > this_beat => TEXT_SECONDARY,
-                _ => TEXT_MUTED,
-            };
+        for _ in 0..(secs as usize) {
             pips = pips.child(
                 el().grow(1.0)
                     .h(4.0)
                     .radius(2.0)
-                    .fill(Color::srgb(pip_color)),
+                    .fill(Color::srgb(TEXT_MUTED)),
             );
         }
-        beat_cursor = phase_end;
-
-        let border_col = if phase_active {
-            SAFETY_ORANGE
-        } else {
-            BORDER_HAIRLINE
-        };
-        let icon_col = if phase_active {
-            SAFETY_ORANGE
-        } else {
-            TEXT_PRIMARY
-        };
 
         timeline = timeline.child(
             col()
                 .grow(secs as f32)
-                .min_w(44.0)
+                .min_w(48.0)
                 .h(54.0)
-                .px(6.0)
+                .px(8.0)
                 .py(6.0)
                 .justify_between()
                 .radius(6.0)
                 .fill(Color::srgb(BG_SLAB))
-                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(border_col))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                 .child(
                     row()
                         .w_full()
-                        .gap(3.0)
+                        .gap(4.0)
                         .items_center()
                         .justify_center()
-                        .child(icon(phase_icon, 12.0).color(Color::srgb(icon_col)))
+                        .child(icon(phase_icon, 12.0).color(Color::srgb(TEXT_PRIMARY)))
                         .child(
                             text(format!("{secs}s"))
                                 .font(mono(13.0, 700.0))
@@ -1271,46 +1245,7 @@ fn tempo_instrument_strip(phases: TempoPhases, active: &ActiveWorkout, now_ms: i
         );
     }
 
-    let beat_on = active.tempo_metronome_on;
-    let beat_fill = if beat_on { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
-    let beat_border = if beat_on { SAFETY_ORANGE } else { KEYCAP_LIP };
-    let beat_lip = if beat_on { 1.0 } else { 3.0 };
-    let beat_fg = if beat_on { SAFETY_ORANGE } else { TEXT_PRIMARY };
-    let beat_sub = if beat_on { SAFETY_ORANGE } else { TEXT_SECONDARY };
-
-    let beat_btn = col()
-        .key("tempo_metronome_toggle")
-        .role("button")
-        .label(if beat_on {
-            "Haptic Beat On"
-        } else {
-            "Haptic Beat Off"
-        })
-        .focusable(true)
-        .w(54.0)
-        .h(54.0)
-        .gap(3.0)
-        .radius(6.0)
-        .fill(Color::srgb(beat_fill))
-        .border_sides([1.0, 1.0, beat_lip, 1.0], Color::srgb(beat_border))
-        .center()
-        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_tempo_metronome(now_ms, tx))
-        .child(icon(&ICON_TEMPO_BEAT, 17.0).color(Color::srgb(beat_fg)))
-        .child(
-            text(if beat_on { "ON" } else { "BEAT" })
-                .font(mono(10.0, 700.0))
-                .color(Color::srgb(beat_sub)),
-        );
-
-    row()
-        .key("active_tempo_cue")
-        .w_full()
-        .pt(10.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
-        .child(timeline)
-        .child(beat_btn)
+    timeline
 }
 
 fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: i64) -> El {

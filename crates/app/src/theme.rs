@@ -59,12 +59,6 @@ pub static ICON_TEMPO_UP: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19.5" x2="12" y2="5"/><polyline points="6.5 10.5 12 5 17.5 10.5"/></svg>"#,
 );
 
-/// Crisp 24×24 stroke vector icon for haptic tempo beat toggle (geometric metronome).
-pub static ICON_TEMPO_BEAT: Icon = Icon::svg(
-    "anyset-tempo-beat",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 20L10 5h4l3.5 15H6.5z"/><line x1="12" y1="16" x2="18" y2="7.5"/><line x1="5" y1="20" x2="19" y2="20"/></svg>"#,
-);
-
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
 pub const BG_SLAB: u32 = 0x1B201E;
