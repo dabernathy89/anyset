@@ -29,6 +29,8 @@ pub struct PlannedBlock {
     pub exercises: Vec<PrescribedExercise>,
     pub sets: u8,
     pub rest_between_sets_sec: u16,
+    pub block_time_cap_sec: Option<u32>,
+    pub work_interval_sec: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -686,6 +688,8 @@ fn plan_plyo_primer(
                 exercises: vec![presc],
                 sets: default_sets,
                 rest_between_sets_sec: rest_sec,
+                block_time_cap_sec: None,
+                work_interval_sec: None,
             });
         }
     }
@@ -803,6 +807,12 @@ fn plan_cardio_finisher(
                 exercises: vec![presc],
                 sets,
                 rest_between_sets_sec: rest_sec,
+                block_time_cap_sec: match mode {
+                    ExecutionMode::Amrap => Some(600),
+                    ExecutionMode::Emom => Some((sets as u32) * 60),
+                    _ => None,
+                },
+                work_interval_sec: (mode == ExecutionMode::Interval).then_some(60),
             });
         }
     }
@@ -1306,6 +1316,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 exercises: vec![presc_a, presc_b],
                 sets: sets_a.min(chosen_sets[j]).min(3),
                 rest_between_sets_sec: scaled_rest_sec(90, req.rest_duration_scale),
+                block_time_cap_sec: None,
+                work_interval_sec: None,
             });
         } else {
             paired[idx] = true;
@@ -1323,6 +1335,12 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 exercises: vec![presc_a],
                 sets: sets_a,
                 rest_between_sets_sec: scaled_rest_sec(ex_a.default_rest_sec, req.rest_duration_scale),
+                block_time_cap_sec: match mode {
+                    ExecutionMode::Amrap => Some(600),
+                    ExecutionMode::Emom => Some((sets_a as u32) * 60),
+                    _ => None,
+                },
+                work_interval_sec: (mode == ExecutionMode::Interval).then_some(60),
             });
         }
     }
@@ -1396,6 +1414,9 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     } else {
                         b.sets += 1;
                     }
+                    if b.execution_mode == ExecutionMode::Emom {
+                        b.block_time_cap_sec = Some((b.sets as u32) * 60);
+                    }
                     grew = true;
                     break;
                 }
@@ -1412,6 +1433,9 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             for b in main_blocks.iter_mut().rev() {
                 if b.sets > 2 {
                     b.sets -= 1;
+                    if b.execution_mode == ExecutionMode::Emom {
+                        b.block_time_cap_sec = Some((b.sets as u32) * 60);
+                    }
                     trimmed = true;
                     break;
                 }
@@ -1515,6 +1539,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     exercises: vec![presc],
                     sets: allowed,
                     rest_between_sets_sec: rest_sec,
+                    block_time_cap_sec: None,
+                    work_interval_sec: None,
                 });
             }
         }
