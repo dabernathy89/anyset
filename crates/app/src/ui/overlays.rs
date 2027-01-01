@@ -93,7 +93,6 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
-        Overlay::WorkoutAlerts => Some(workout_alerts_sheet(s, now_ms, insets)),
         Overlay::ConfirmEndWorkout => Some(confirm_end_workout_sheet(s, now_ms, insets)),
         Overlay::ConfirmDiscardWorkout => Some(confirm_discard_workout_sheet(s, now_ms, insets)),
         Overlay::Info {
@@ -196,7 +195,7 @@ fn modal_shell_with_header_actions(
 
 /// Compact edge-to-edge bottom sheet with tap-outside scrim dismiss and proper safe-area insets.
 fn bottom_sheet(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
-    bottom_sheet_inner(key, title, None, "Close", insets, content)
+    bottom_sheet_inner(key, title, "Close", insets, content)
 }
 
 fn bottom_sheet_with_close_label(
@@ -206,36 +205,20 @@ fn bottom_sheet_with_close_label(
     insets: SafeInsets,
     content: El,
 ) -> El {
-    bottom_sheet_inner(key, title, None, close_label, insets, content)
-}
-
-fn bottom_sheet_with_header_actions(
-    key: &'static str,
-    title: impl Into<String>,
-    header_extra: Option<El>,
-    insets: SafeInsets,
-    content: El,
-) -> El {
-    bottom_sheet_inner(key, title, header_extra, "Close", insets, content)
+    bottom_sheet_inner(key, title, close_label, insets, content)
 }
 
 fn bottom_sheet_inner(
     key: &'static str,
     title: impl Into<String>,
-    header_extra: Option<El>,
     close_label: &'static str,
     insets: SafeInsets,
     content: El,
 ) -> El {
-    let mut actions = row().gap(6.0).items_center();
-    if let Some(extra) = header_extra {
-        actions = actions.child(extra);
-    }
-    actions = actions.child(
+    let close_btn =
         header_keycap("overlay_close_btn", close_label).on_press(|st: &mut State, tx: &mut Tx| {
             st.dismiss_current_overlay(tx);
-        }),
-    );
+        });
 
     col()
         .key(key)
@@ -286,7 +269,7 @@ fn bottom_sheet_inner(
                                 .min_w(0.0)
                                 .wrap(),
                         )
-                        .child(actions),
+                        .child(close_btn),
                 )
                 .child(content),
         )
@@ -702,13 +685,6 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 ),
         );
 
-    let alerts_btn = header_keycap("lookahead_settings_btn", "Alerts").on_press(
-        |st: &mut State, tx: &mut Tx| {
-            st.overlay = Overlay::WorkoutAlerts;
-            tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-        },
-    );
-
     let add_ex_btn = keycap(
         "la_add_exercise_btn",
         "+ Add Exercise to Workout",
@@ -720,10 +696,9 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         st.open_add_exercise_picker(AddExerciseTarget::ActiveWorkout, tx);
     });
 
-    bottom_sheet_with_header_actions(
+    bottom_sheet(
         "lookahead_sheet",
         "Up Next Queue",
-        Some(alerts_btn),
         insets,
         col()
             .w_full()
@@ -794,15 +769,6 @@ fn workout_timer_display_controls(s: &State, now_ms: i64) -> El {
                 .color(Color::srgb(TEXT_SECONDARY))
                 .wrap(),
         )
-}
-
-fn workout_alerts_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
-    bottom_sheet(
-        "workout_alerts_sheet",
-        "Rest Alerts & Display",
-        insets,
-        workout_timer_display_controls(s, now_ms),
-    )
 }
 
 fn format_mmss_sec(sec: f32) -> String {
