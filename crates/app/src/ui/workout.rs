@@ -432,7 +432,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         .and_then(|b| b.slots.first())
         .is_some_and(|sl| sl.reps_min >= 15);
 
-    col()
+    let mut screen_col = col()
         .key("warmup_screen")
         .on_escape(move |st: &mut State, tx: &mut Tx| {
             st.return_to_today_keeping_session(now_ms, tx);
@@ -519,17 +519,18 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                             ),
                     ),
             ),
-        )
-        .child(
-            text(if dropped_90_note {
-                "90% warm-up set skipped — working sets are already 15+ reps at the equipment cap."
-            } else {
-                "Light, controlled reps — save your effort for the working sets."
-            })
-            .font(sans(13.0, 400.0))
-            .color(Color::srgb(TEXT_SECONDARY))
-            .wrap(),
-        )
+        );
+
+    if dropped_90_note {
+        screen_col = screen_col.child(
+            text("90% warm-up set skipped — working sets are already 15+ reps at the equipment cap.")
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    }
+
+    screen_col
         .child(el().grow(1.0))
         .child(
             primary_cta(
