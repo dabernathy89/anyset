@@ -157,6 +157,146 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
     expect(snap.workout_sets[1]?.exercise_id).toBe("dumbbell-floor-press");
   });
 
+  it("syncs custom_workouts, custom_exercises, session names, LWW conflicts, and >500-op pagination", async () => {
+    const userHeader = { "x-anyset-user-id": "user-custom-workouts", "content-type": "application/json" };
+    const now = Date.now();
+
+    const cwPayload = {
+      id: "cw-garage-upper",
+      name: "Garage Upper A",
+      location: { mode: "active_location" },
+      include_warmup: true,
+      include_stretch: false,
+      blocks: [],
+      created_at: now,
+      updated_at: now + 10,
+    };
+    const cePayload = {
+      id: "custom-pendulum-squat",
+      spec_json: JSON.stringify({ id: "custom-pendulum-squat", name: "Pendulum Squat" }),
+      updated_at: now + 10,
+    };
+
+    const res1 = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: userHeader,
+        body: JSON.stringify({
+          client_id: "pixel-9",
+          last_seq: 0,
+          ops: [
+            {
+              op_id: "op-cw-1",
+              client_id: "pixel-9",
+              entity_type: "custom_workout",
+              action: "upsert",
+              created_at: now + 10,
+              payload: cwPayload,
+            },
+            {
+              op_id: "op-ce-1",
+              client_id: "pixel-9",
+              entity_type: "custom_exercise",
+              action: "upsert",
+              created_at: now + 11,
+              payload: cePayload,
+            },
+            {
+              op_id: "op-sess-named",
+              client_id: "pixel-9",
+              entity_type: "workout_session",
+              action: "upsert",
+              created_at: now + 12,
+              payload: {
+                id: "sess-named-1",
+                location_id: "none",
+                name: "Garage Upper A",
+                started_at: now + 12,
+                ended_at: null,
+                target_duration_min: 45,
+                recommended_split: "lower",
+                chosen_split: "custom",
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                status: "completed",
+              },
+            },
+          ],
+        }),
+      }),
+    );
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as SyncResponse;
+    expect(body1.accepted_count).toBe(3);
+
+    // Stale custom_workout upsert must not overwrite newer updated_at
+    const staleRes = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: userHeader,
+        body: JSON.stringify({
+          client_id: "tablet-1",
+          last_seq: 3,
+          ops: [
+            {
+              op_id: "op-cw-stale",
+              client_id: "tablet-1",
+              entity_type: "custom_workout",
+              action: "upsert",
+              created_at: now + 1,
+              payload: { ...cwPayload, name: "Stale Name", updated_at: now + 1 },
+            },
+          ],
+        }),
+      }),
+    );
+    expect(staleRes.status).toBe(200);
+
+    const snapRes = await exports.default.fetch(
+      new Request("https://anyset.local/snapshot", { headers: userHeader }),
+    );
+    const snap = (await snapRes.json()) as SnapshotResponse;
+    expect(snap.custom_workouts).toHaveLength(1);
+    expect(snap.custom_workouts[0]?.name).toBe("Garage Upper A");
+    expect(snap.custom_exercises).toHaveLength(1);
+    expect(snap.workout_sessions[0]?.name).toBe("Garage Upper A");
+    expect(snap.workout_sessions[0]?.location_id).toBe("none");
+
+    // Verify >500-op pagination reports page last seq instead of global MAX(seq)
+    const pagUser = { "x-anyset-user-id": "user-pagination-test", "content-type": "application/json" };
+    const bulkOps = Array.from({ length: 505 }, (_, i) => ({
+      op_id: `op-bulk-${i}`,
+      client_id: "seed-device",
+      entity_type: "location",
+      action: "upsert",
+      created_at: now + i,
+      payload: { id: `loc-${i}`, name: `Gym ${i}`, kind: "custom", is_default: false },
+    }));
+    const pushRes = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: pagUser,
+        body: JSON.stringify({ client_id: "seed-device", last_seq: 0, ops: bulkOps }),
+      }),
+    );
+    const page1 = (await pushRes.json()) as SyncResponse;
+    expect(page1.new_ops).toHaveLength(500);
+    expect(page1.latest_seq).toBe(500);
+
+    const page2Res = await exports.default.fetch(
+      new Request("https://anyset.local/sync", {
+        method: "POST",
+        headers: pagUser,
+        body: JSON.stringify({ client_id: "fresh-device", last_seq: page1.latest_seq, ops: [] }),
+      }),
+    );
+    const page2 = (await page2Res.json()) as SyncResponse;
+    expect(page2.new_ops).toHaveLength(5);
+    expect(page2.latest_seq).toBe(505);
+  });
+
   it("removes a deleted session's rows and relays the deletes to other devices", async () => {
     const stub = env.USER_LIFTING_DO.getByName("user-delete-session");
     const op = (entity_type: SyncOpRpc["entity_type"], action: SyncOpRpc["action"], payload: object) => ({

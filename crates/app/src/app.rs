@@ -13,17 +13,18 @@ use anyset_android_bridge::{
 };
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    AutoPickTier, BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseCategory,
-    ExercisePreference, ExerciseSpec, ExecutionMode, LoadDisplayMode, Location, LocationEquipment,
-    MovementPattern, MuscleContribution, MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind,
-    SplitKind, WorkoutSession, WorkoutSet,
+    AutoPickTier, BandSpec, CustomWorkout, CustomWorkoutLocation, EquipmentConstraint,
+    ExerciseBlock, ExerciseCategory, ExercisePreference, ExerciseSpec, ExecutionMode,
+    LoadDisplayMode, Location, LocationEquipment, MovementPattern, MuscleContribution, MuscleGroup,
+    MuscleTarget, PreSetWarmupMode, SetKind, SplitKind, WorkoutSession, WorkoutSet,
+    is_unconstrained_location,
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
     SwapCandidate, WarmupMobilityDrill, WarmupRampSet, assign_pre_set_warmups,
     automatic_tempo_for_exercise, compute_recovery, compute_slot_pre_set_warmups,
-    display_to_total_load, plan_workout, prescribe_exercise, prescribe_for_history,
-    rank_similar_swaps,
+    display_to_total_load_opt, plan_workout, prescribe_exercise, prescribe_for_history,
+    prescribe_unconstrained_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained,
 };
 use anyset_openset::{
     BuiltHistoryImportBatch, ParsedOpenSetHistory, build_history_import_batch, export_workout,
@@ -184,6 +185,8 @@ pub enum InfoReturn {
     Lookahead,
     Swap { block_idx: usize, slot_idx: usize },
     AddExercise(AddExerciseTarget),
+    CustomBuilder,
+    CustomBlockEditor { block_idx: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,10 +196,21 @@ pub enum CustomEditorReturn {
     HistoryImport { raw_name: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomBuilderReturn {
+    Today,
+    CustomWorkouts,
+    SessionDetail { session_id: String },
+    Summary,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddExerciseTarget {
     TodayPlan,
     ActiveWorkout,
+    CustomBuilder,
+    CustomBuilderSupersetPartner(usize),
+    CustomBuilderReplaceSlot(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +267,15 @@ pub enum Overlay {
     ImportHistory {
         step: HistoryImportStep,
     },
+    CustomWorkouts,
+    CustomWorkoutBuilder,
+    CustomBlockEditor {
+        block_idx: usize,
+    },
+    ConfirmDeleteCustomWorkout {
+        workout_id: String,
+    },
+    ConfirmDiscardCustomDraft,
     Info {
         exercise_id: String,
         block_idx: Option<usize>,
@@ -467,6 +490,12 @@ pub struct ActiveWorkout {
     /// Set once the workout is finished, so Summary stops counting.
     #[serde(default)]
     pub ended_at_ms: Option<i64>,
+    /// Optional human-readable workout title (e.g., custom workout template name).
+    #[serde(default)]
+    pub custom_workout_name: Option<String>,
+    /// Optional source `CustomWorkout.id` when launched from a saved template.
+    #[serde(default)]
+    pub custom_workout_id: Option<String>,
 }
 
 impl ActiveWorkout {
@@ -635,6 +664,14 @@ pub struct State {
     pub show_high_rep_tempo_cues: bool,
     pub swap_prefer_mode: bool,
     pub show_pre_set_warmup_style_info: bool,
+    // Custom Workouts library & builder draft state
+    pub custom_workouts: Vec<CustomWorkout>,
+    pub cw_draft: CustomWorkout,
+    pub cw_draft_name: TextEdit,
+    pub cw_draft_editing_id: Option<String>,
+    pub cw_draft_dirty: bool,
+    pub cw_draft_return_to: CustomBuilderReturn,
+    pub cw_feedback: Option<String>,
 }
 
 /// High enough that an exercise's all-time best is never cut off, as it was at 200 sets.
@@ -823,7 +860,7 @@ impl State {
         }
 
         let locations = store.list_locations().unwrap_or_default();
-        let mut active_location_id = locations
+        let active_location_id = locations
             .iter()
             .find(|l| l.is_default)
             .or_else(|| locations.first())
@@ -841,12 +878,18 @@ impl State {
                 .iter()
                 .find(|s| s.id == cp_session_id && s.status == "active");
             if let Some(session) = matching_active_session {
+                let eq_for_session = if is_unconstrained_location(&session.location_id) {
+                    Vec::new()
+                } else {
+                    store
+                        .list_location_equipment(&session.location_id)
+                        .unwrap_or_default()
+                };
                 if let Ok(mut active) = serde_json::from_str::<ActiveWorkout>(&cp_json) {
                     active.last_active_screen = ActiveScreenKind::from_tag(&cp_screen_tag);
-                    active_location_id = session.location_id.clone();
-                    let eq_for_session = store
-                        .list_location_equipment(&active_location_id)
-                        .unwrap_or_default();
+                    if active.custom_workout_name.is_none() {
+                        active.custom_workout_name = session.name.clone();
+                    }
                     reconcile_active_workout_from_store(
                         &catalog,
                         &eq_for_session,
@@ -859,18 +902,12 @@ impl State {
                     // Written by a different app version: rebuild what we can from the logged sets.
                     // Sessions without a checkpoint are never resumed. They may be running on another
                     // synced device, or predate checkpoints and be months old.
-                    let eq_for_session = store
-                        .list_location_equipment(&session.location_id)
-                        .unwrap_or_default();
                     recovered_active = build_fallback_active_workout(
                         &catalog,
                         &eq_for_session,
                         &store,
                         session,
                     );
-                    if recovered_active.is_some() {
-                        active_location_id = session.location_id.clone();
-                    }
                 }
                 active_recovered = recovered_active.is_some();
             } else {
@@ -878,6 +915,8 @@ impl State {
                 let _ = store.clear_active_checkpoint();
             }
         }
+
+        let custom_workouts = store.list_custom_workouts().unwrap_or_default();
 
         let location_equipment = store
             .list_location_equipment(&active_location_id)
@@ -1080,6 +1119,13 @@ impl State {
             show_high_rep_tempo_cues,
             swap_prefer_mode: false,
             show_pre_set_warmup_style_info: false,
+            custom_workouts,
+            cw_draft: Self::blank_custom_workout_draft(now_sec),
+            cw_draft_name: TextEdit::default(),
+            cw_draft_editing_id: None,
+            cw_draft_dirty: false,
+            cw_draft_return_to: CustomBuilderReturn::CustomWorkouts,
+            cw_feedback: None,
         };
         state.sync_keep_screen_on();
         // A recovered rest that is still counting down needs its notification and alert back.
@@ -1571,6 +1617,7 @@ impl State {
 
     /// Moves from a finished Long Rest to the next set, showing the overrun since `end_ms`.
     fn auto_advance_rest(&mut self, end_ms: i64, now_ms: i64) {
+        let eq = self.active_session_equipment();
         if let Some(active) = &mut self.active {
             if let Some(blk) = active.blocks.get_mut(active.block_idx) {
                 blk.current_round = (blk.current_round + 1).min(blk.total_rounds);
@@ -1581,7 +1628,7 @@ impl State {
             active.station_started_at_ms = now_ms;
             active.rest_overrun_since_ms = Some(end_ms);
             active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
-            Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+            Self::sync_inputs_for_current_slot(&self.catalog, &eq, active);
         }
         self.cancel_phase_timer();
         self.persist_active_checkpoint(now_ms);
@@ -1870,8 +1917,11 @@ impl State {
                             pulled: apply_res.applied_count,
                             seq: apply_res.latest_seq,
                         };
-                        if apply_res.applied_count > 0 && self.active.is_none() {
-                            self.recompute_plan(now_ms);
+                        if apply_res.applied_count > 0 {
+                            self.reload_custom_entities_from_store();
+                            if self.active.is_none() {
+                                self.recompute_plan(now_ms);
+                            }
                         }
                     }
                     Err(e) => {
@@ -4280,30 +4330,80 @@ impl State {
     // -------------------------------------------------------------------------
 
     pub fn start_workout(&mut self, now_ms: i64, tx: &mut Tx) {
+        if self.active.is_some() && self.screen != Screen::Summary {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
         if self.plan.blocks.is_empty() {
             return;
+        }
+        let plan = self.plan.clone();
+        let location_id = self.active_location_id.clone();
+        self.start_session_from_planned(
+            plan,
+            location_id,
+            None,
+            None,
+            self.include_warmup,
+            self.include_plyo,
+            self.include_cardio,
+            self.include_stretch,
+            self.include_pre_set_warmups,
+            self.pre_set_warmup_mode,
+            now_ms,
+            tx,
+        );
+        self.added_plan_exercise_ids.clear();
+    }
+
+    /// Shared session launcher used by Today (`start_workout`), OpenSet import, and Custom Workouts.
+    /// Enforces the active-workout guard and resolves equipment from `location_id` without
+    /// mutating Today's `active_location_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_session_from_planned(
+        &mut self,
+        plan: PlannedWorkout,
+        location_id: String,
+        custom_workout_name: Option<String>,
+        custom_workout_id: Option<String>,
+        include_warmup: bool,
+        include_plyo: bool,
+        include_cardio: bool,
+        include_stretch: bool,
+        include_pre_set_warmups: bool,
+        pre_set_warmup_mode: PreSetWarmupMode,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.active.is_some() && self.screen != Screen::Summary {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return false;
+        }
+        if plan.blocks.is_empty() {
+            return false;
         }
         let now_sec = now_ms / 1000;
         let session_id = format!("sess-{}", Uuid::now_v7());
 
         let session = WorkoutSession {
             id: session_id.clone(),
-            location_id: self.active_location_id.clone(),
+            location_id: location_id.clone(),
+            name: custom_workout_name.clone(),
             started_at: now_sec,
             ended_at: None,
-            target_duration_min: self.target_duration_min,
-            recommended_split: self.plan.recommended_split,
-            chosen_split: self.plan.chosen_split,
-            include_warmup: self.include_warmup,
-            include_plyo: self.include_plyo,
-            include_cardio: self.include_cardio,
-            include_stretch: self.include_stretch,
+            target_duration_min: plan.target_duration_min,
+            recommended_split: plan.recommended_split,
+            chosen_split: plan.chosen_split,
+            include_warmup,
+            include_plyo,
+            include_cardio,
+            include_stretch,
             status: "active".into(),
         };
         let _ = self.store.upsert_workout_session(&session, now_sec);
 
         let mut active_blocks = Vec::new();
-        for (idx, pb) in self.plan.blocks.iter().enumerate() {
+        for (idx, pb) in plan.blocks.iter().enumerate() {
             let block_id = format!("blk-{}", Uuid::now_v7());
             let first = pb.exercises.first().expect("planned block has exercise");
             let eb = ExerciseBlock {
@@ -4355,14 +4455,15 @@ impl State {
             });
         }
 
-        let has_warmup = self.include_warmup
-            && (!self.plan.warmup_drills.is_empty() || !self.plan.warmup_ramp.is_empty());
+        let has_warmup = include_warmup
+            && (!plan.warmup_drills.is_empty() || !plan.warmup_ramp.is_empty());
+        let session_eq = self.equipment_for_location(&location_id);
         let mut active = ActiveWorkout {
             session_id,
-            location_id: self.active_location_id.clone(),
-            split_kind: self.plan.chosen_split,
-            recommended_split: self.plan.recommended_split,
-            target_duration_min: self.target_duration_min,
+            location_id,
+            split_kind: plan.chosen_split,
+            recommended_split: plan.recommended_split,
+            target_duration_min: plan.target_duration_min,
             last_active_screen: if has_warmup {
                 ActiveScreenKind::Warmup
             } else {
@@ -4370,15 +4471,15 @@ impl State {
             },
             started_at_ms: now_ms,
             phase: WorkoutPhase::ActiveSet,
-            warmup_drills: self.plan.warmup_drills.clone(),
+            warmup_drills: plan.warmup_drills,
             warmup_drill_idx: 0,
-            warmup_ramp: self.plan.warmup_ramp.clone(),
+            warmup_ramp: plan.warmup_ramp,
             warmup_idx: 0,
-            include_pre_set_warmups: self.include_pre_set_warmups,
-            pre_set_warmup_mode: self.pre_set_warmup_mode,
+            include_pre_set_warmups,
+            pre_set_warmup_mode,
             blocks: active_blocks,
             block_idx: 0,
-            stretch_ids: self.plan.stretch_exercise_ids.clone(),
+            stretch_ids: plan.stretch_exercise_ids,
             stretch_idx: 0,
             stretch_side: 0,
             stretch_started_at_ms: None,
@@ -4411,12 +4512,13 @@ impl State {
             all_session_sets: Vec::new(),
             openset_preview: None,
             ended_at_ms: None,
+            custom_workout_name,
+            custom_workout_id,
         };
         Self::enter_current_slot_phase(&mut active);
-        Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
+        Self::sync_inputs_for_current_slot(&self.catalog, &session_eq, &mut active);
 
         self.active = Some(active);
-        self.added_plan_exercise_ids.clear();
         self.active_recovered = false;
         self.overlay = Overlay::None;
         self.screen = if has_warmup { Screen::Warmup } else { Screen::Workout };
@@ -4425,6 +4527,7 @@ impl State {
         self.platform.request_notification_permission();
         self.sync_keep_screen_on();
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        true
     }
 
     pub fn sync_inputs_for_current_slot(
@@ -4785,6 +4888,7 @@ impl State {
         let session = WorkoutSession {
             id: session_id.clone(),
             location_id: self.active_location_id.clone(),
+            name: None,
             started_at: now_sec,
             ended_at: None,
             target_duration_min: self.target_duration_min,
@@ -4866,6 +4970,10 @@ impl State {
                     reacclimation_pct: None,
                     progression_cue: None,
                     warmup_sets: Vec::new(),
+                    is_location_override: false,
+                    missing_equipment: Vec::new(),
+                    is_missing_exercise: false,
+                    snapped_up_to_min: false,
                 }],
                 total_rounds: rounds,
                 current_round: 1,
@@ -4930,6 +5038,8 @@ impl State {
             all_session_sets: Vec::new(),
             openset_preview: None,
             ended_at_ms: None,
+            custom_workout_name: None,
+            custom_workout_id: None,
         };
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
@@ -5082,12 +5192,9 @@ impl State {
             done_for_slot
         };
         if transition {
+            let eq = self.active_session_equipment();
             if let Some(active) = &mut self.active {
-                Self::sync_inputs_for_current_slot(
-                    &self.catalog,
-                    &self.location_equipment,
-                    active,
-                );
+                Self::sync_inputs_for_current_slot(&self.catalog, &eq, active);
             }
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
         } else {
@@ -5123,24 +5230,52 @@ impl State {
             true
         };
         if skipped {
+            let eq = self.active_session_equipment();
             if let Some(active) = &mut self.active {
-                Self::sync_inputs_for_current_slot(
-                    &self.catalog,
-                    &self.location_equipment,
-                    active,
-                );
+                Self::sync_inputs_for_current_slot(&self.catalog, &eq, active);
             }
             self.persist_active_checkpoint(now_ms);
             tx.haptic(Haptic::Selection);
         }
     }
 
-    fn constraint_for_exercise(&self, exercise_id: &str) -> Option<&EquipmentConstraint> {
+    /// Resolves equipment constraints for `location_id` without mutating Today's `active_location_id`.
+    /// Returns an empty list for `UNCONSTRAINED_LOCATION_ID` (`NoLocation` mode).
+    pub(crate) fn equipment_for_location(&self, location_id: &str) -> Vec<LocationEquipment> {
+        if is_unconstrained_location(location_id) {
+            return Vec::new();
+        }
+        if location_id == self.active_location_id {
+            return self.location_equipment.clone();
+        }
+        self.store
+            .list_location_equipment(location_id)
+            .unwrap_or_default()
+    }
+
+    /// Resolves equipment for the currently running workout (isolated from Today's selected gym).
+    pub(crate) fn active_session_equipment(&self) -> Vec<LocationEquipment> {
+        match &self.active {
+            Some(active) => self.equipment_for_location(&active.location_id),
+            None => self.location_equipment.clone(),
+        }
+    }
+
+    fn constraint_for_exercise_in(
+        &self,
+        exercise_id: &str,
+        equipment: &[LocationEquipment],
+    ) -> Option<EquipmentConstraint> {
         let ex = self.catalog.get(exercise_id)?;
-        self.location_equipment
+        equipment
             .iter()
             .find(|le| le.available && le.equipment_id == ex.primary_equipment)
-            .map(|le| &le.constraint)
+            .map(|le| le.constraint.clone())
+    }
+
+    fn constraint_for_active_exercise(&self, exercise_id: &str) -> Option<EquipmentConstraint> {
+        let eq = self.active_session_equipment();
+        self.constraint_for_exercise_in(exercise_id, &eq)
     }
 
     fn constraint_max_and_step(constraint: &EquipmentConstraint) -> (Option<f32>, f32) {
@@ -5158,36 +5293,33 @@ impl State {
         (constraint.max_setting_lb(), step)
     }
 
-    fn active_slot_constraint(&self) -> Option<&EquipmentConstraint> {
+    fn active_slot_constraint(&self) -> Option<EquipmentConstraint> {
         let active = self.active.as_ref()?;
         let blk = active.blocks.get(active.block_idx)?;
         let slot = blk.slots.get(blk.active_slot)?;
-        self.constraint_for_exercise(&slot.exercise_id)
+        self.constraint_for_active_exercise(&slot.exercise_id)
     }
 
     fn refresh_active_weight_constraints(&mut self) {
-        let Some(constraint) = self.active_slot_constraint().cloned() else {
-            return;
-        };
+        let constraint = self.active_slot_constraint();
         let Some(active) = &mut self.active else {
             return;
         };
-        active.max_display_weight_lb = constraint.max_setting_lb();
-        active.weight_step_lb = match &constraint {
-            EquipmentConstraint::SelectorizedStack {
-                increment_lb,
-                add_on_pin_lb,
-                ..
-            } => add_on_pin_lb
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(*increment_lb)
-                .max(0.25),
-            other => other.weight_increment_lb().unwrap_or(5.0).max(0.25),
-        };
+        match constraint {
+            Some(c) => {
+                let (max_lb, step_lb) = Self::constraint_max_and_step(&c);
+                active.max_display_weight_lb = max_lb;
+                active.weight_step_lb = step_lb;
+            }
+            None => {
+                active.max_display_weight_lb = None;
+                active.weight_step_lb = 5.0;
+            }
+        }
     }
 
     pub fn dec_weight(&mut self, tx: &mut Tx) {
-        let constraint = self.active_slot_constraint().cloned();
+        let constraint = self.active_slot_constraint();
         let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
@@ -5221,7 +5353,7 @@ impl State {
     }
 
     pub fn inc_weight(&mut self, tx: &mut Tx) {
-        let constraint = self.active_slot_constraint().cloned();
+        let constraint = self.active_slot_constraint();
         let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
@@ -5309,6 +5441,7 @@ impl State {
     }
 
     pub fn log_current_set(&mut self, now_ms: i64, tx: &mut Tx) {
+        let session_eq = self.active_session_equipment();
         let Some(active) = &mut self.active else {
             return;
         };
@@ -5332,11 +5465,12 @@ impl State {
             .unwrap_or_else(|| slot.exercise_id.clone());
 
         let total_load = ex_spec
-            .and_then(|ex| {
-                self.location_equipment
+            .map(|ex| {
+                let constraint = session_eq
                     .iter()
                     .find(|le| le.available && le.equipment_id == ex.primary_equipment)
-                    .map(|le| display_to_total_load(active.input_weight_lb, ex.load_display, &le.constraint))
+                    .map(|le| &le.constraint);
+                display_to_total_load_opt(active.input_weight_lb, ex.load_display, constraint)
             })
             .unwrap_or(active.input_weight_lb);
 
@@ -5414,8 +5548,16 @@ impl State {
             } else {
                 Some(slot.total_load_lb)
             },
-            target_reps_min: if is_conditioning { None } else { Some(slot.reps_min) },
-            target_reps_max: if is_conditioning { None } else { Some(slot.reps_max) },
+            target_reps_min: if is_conditioning && !is_loaded_cond_reps {
+                None
+            } else {
+                Some(slot.reps_min)
+            },
+            target_reps_max: if is_conditioning && !is_loaded_cond_reps {
+                None
+            } else {
+                Some(slot.reps_max)
+            },
             target_rir: if is_conditioning { None } else { Some(slot.target_rir) },
             actual_weight_lb: load_opt,
             actual_reps: if is_conditioning {
@@ -5424,7 +5566,7 @@ impl State {
                 Some(active.input_reps)
             },
             actual_rir: if is_conditioning { None } else { Some(active.input_rir) },
-            target_distance_m: dist_opt,
+            target_distance_m: None,
             target_duration_sec: None,
             target_pace_sec_per_km: None,
             actual_distance_m: dist_opt,
@@ -5519,7 +5661,7 @@ impl State {
             blk.active_slot += 1;
             active.last_active_screen = ActiveScreenKind::Workout;
             Self::enter_current_slot_phase(active);
-            Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+            Self::sync_inputs_for_current_slot(&self.catalog, &session_eq, active);
             if was_timed {
                 self.cancel_phase_timer();
             }
@@ -5743,7 +5885,8 @@ impl State {
             return;
         };
         let (max_lb, step_lb) = self
-            .constraint_for_exercise(&row.exercise_id)
+            .constraint_for_active_exercise(&row.exercise_id)
+            .as_ref()
             .map(Self::constraint_max_and_step)
             .unwrap_or((None, 5.0));
         self.edit_set_weight_lb = row.display_weight_lb;
@@ -5773,8 +5916,8 @@ impl State {
         };
         let constraint = ex_id
             .as_deref()
-            .and_then(|id| self.constraint_for_exercise(id));
-        let is_discrete = constraint.is_some_and(|c| match c {
+            .and_then(|id| self.constraint_for_active_exercise(id));
+        let is_discrete = constraint.as_ref().is_some_and(|c| match c {
             EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
                 discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
             }
@@ -5784,6 +5927,7 @@ impl State {
         if eff_weight_unit == WeightUnit::Kg && !is_discrete {
             let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
             let min_lb = constraint
+                .as_ref()
                 .and_then(|c| c.available_settings_lb().into_iter().next())
                 .unwrap_or(0.0);
             self.edit_set_weight_lb =
@@ -5818,8 +5962,8 @@ impl State {
         };
         let constraint = ex_id
             .as_deref()
-            .and_then(|id| self.constraint_for_exercise(id));
-        let is_discrete = constraint.is_some_and(|c| match c {
+            .and_then(|id| self.constraint_for_active_exercise(id));
+        let is_discrete = constraint.as_ref().is_some_and(|c| match c {
             EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
                 discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
             }
@@ -5900,14 +6044,16 @@ impl State {
             self.overlay = Overlay::None;
             return;
         };
+        let session_eq = self.active_session_equipment();
         let total_load = self
             .catalog
             .get(&ex_id)
-            .and_then(|ex| {
-                self.location_equipment
+            .map(|ex| {
+                let constraint = session_eq
                     .iter()
                     .find(|le| le.available && le.equipment_id == ex.primary_equipment)
-                    .map(|le| display_to_total_load(new_display_w, ex.load_display, &le.constraint))
+                    .map(|le| &le.constraint);
+                display_to_total_load_opt(new_display_w, ex.load_display, constraint)
             })
             .unwrap_or(new_display_w);
 
@@ -6009,7 +6155,10 @@ impl State {
             active.station_started_at_ms = now_ms;
             active.interval_work_alert_fired = false;
             active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
-            Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+        }
+        let session_eq = self.active_session_equipment();
+        if let Some(active) = &mut self.active {
+            Self::sync_inputs_for_current_slot(&self.catalog, &session_eq, active);
         }
         self.cancel_phase_timer();
         self.persist_active_checkpoint(now_ms);
@@ -6034,6 +6183,7 @@ impl State {
 
     fn advance_to_next_block_or_finish(&mut self, now_ms: i64, tx: &mut Tx) {
         self.cancel_phase_timer();
+        let session_eq = self.active_session_equipment();
         let next_step = {
             let Some(active) = &mut self.active else {
                 return;
@@ -6052,7 +6202,7 @@ impl State {
                 active.interval_work_alert_fired = false;
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
                 Self::enter_current_slot_phase(active);
-                Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+                Self::sync_inputs_for_current_slot(&self.catalog, &session_eq, active);
                 0u8
             } else if !active.stretch_ids.is_empty() {
                 active.stretch_idx = 0;
@@ -6238,19 +6388,12 @@ impl State {
             let loc_id = a.location_id.clone();
             (target_screen, rest_still_running, loc_id)
         });
-        let Some((target_screen, rest_still_running, session_loc_id)) = resume_info else {
+        let Some((target_screen, rest_still_running, _session_loc_id)) = resume_info else {
             return;
         };
-        if self.active_location_id != session_loc_id
-            && self.locations.iter().any(|l| l.id == session_loc_id)
-        {
-            self.active_location_id = session_loc_id;
-            self.location_equipment = self
-                .store
-                .list_location_equipment(&self.active_location_id)
-                .unwrap_or_default();
-            self.refresh_active_weight_constraints();
-        }
+        // Never mutate Today's `active_location_id` or `location_equipment` on resume;
+        // active workout constraints are always resolved directly from `active.location_id`.
+        self.refresh_active_weight_constraints();
         self.overlay = Overlay::None;
         self.screen = target_screen;
         self.sync_keep_screen_on();
@@ -6320,6 +6463,7 @@ impl State {
             .unwrap_or_else(|| WorkoutSession {
                 id: active.session_id.clone(),
                 location_id: active.location_id.clone(),
+                name: active.custom_workout_name.clone(),
                 started_at: active.started_at_ms / 1000,
                 ended_at: None,
                 target_duration_min: active.target_duration_min,
@@ -6369,7 +6513,10 @@ impl State {
                 .unwrap_or_default();
             let doc = export_workout(
                 &active.session_id,
-                split_label(active.split_kind),
+                active
+                    .custom_workout_name
+                    .as_deref()
+                    .unwrap_or_else(|| split_label(active.split_kind)),
                 Some(&active.location_id),
                 &domain_blocks,
                 &active.all_session_sets,
@@ -6405,18 +6552,27 @@ impl State {
     // -------------------------------------------------------------------------
 
     pub fn swap_candidates(&self, block_idx: usize, slot_idx: usize) -> Vec<SwapCandidate> {
-        let ex_id = if let Some(active) = &self.active {
-            active
+        let (ex_id, is_unconstrained, eq_list) = if let Some(active) = &self.active {
+            let ex = active
                 .blocks
                 .get(block_idx)
                 .and_then(|b| b.slots.get(slot_idx))
-                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()))
+                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()));
+            let unc = is_unconstrained_location(&active.location_id);
+            let eq = if unc {
+                Vec::new()
+            } else {
+                self.equipment_for_location(&active.location_id)
+            };
+            (ex, unc, eq)
         } else {
-            self.plan
+            let ex = self
+                .plan
                 .blocks
                 .get(block_idx)
                 .and_then(|b| b.exercises.get(slot_idx))
-                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()))
+                .map(|s| (s.exercise_id.as_str(), s.cap_adaptation.is_some()));
+            (ex, false, self.location_equipment.clone())
         };
 
         let Some((id, is_capped)) = ex_id else {
@@ -6426,18 +6582,31 @@ impl State {
             return Vec::new();
         };
 
-        let mut cands = rank_similar_swaps(
-            &self.catalog,
-            spec,
-            is_capped,
-            &self.location_equipment,
-            &self.history,
-            self.default_target_rir,
-            &self.exercise_preferences,
-            self.now_ms / 1000,
-            self.bypass_reacclimation,
-            6,
-        );
+        let mut cands = if is_unconstrained {
+            rank_similar_swaps_unconstrained(
+                &self.catalog,
+                spec,
+                &self.history,
+                self.default_target_rir,
+                &self.exercise_preferences,
+                self.now_ms / 1000,
+                self.bypass_reacclimation,
+                6,
+            )
+        } else {
+            rank_similar_swaps(
+                &self.catalog,
+                spec,
+                is_capped,
+                &eq_list,
+                &self.history,
+                self.default_target_rir,
+                &self.exercise_preferences,
+                self.now_ms / 1000,
+                self.bypass_reacclimation,
+                6,
+            )
+        };
 
         // If the pattern only had 1 available exercise at this location, include same-primary-muscle backups
         if cands.is_empty() {
@@ -6448,7 +6617,7 @@ impl State {
                 if alt.id == spec.id || alt.category != spec.category {
                     continue;
                 }
-                if !anyset_engine::exercise_available(alt, &self.location_equipment) {
+                if !is_unconstrained && !anyset_engine::exercise_available(alt, &eq_list) {
                     continue;
                 }
                 if alt.primary_muscles().any(|m| primary.contains(&m)) {
@@ -6457,15 +6626,26 @@ impl State {
                     if !is_excl && regular.len() >= 5 {
                         continue;
                     }
-                    let presc = prescribe_for_history(
-                        &self.catalog,
-                        alt,
-                        &self.location_equipment,
-                        &self.history,
-                        self.default_target_rir,
-                        self.now_ms / 1000,
-                        self.bypass_reacclimation,
-                    );
+                    let presc = if is_unconstrained {
+                        prescribe_unconstrained_for_history(
+                            alt,
+                            &self.history,
+                            self.default_target_rir,
+                            self.now_ms / 1000,
+                            self.bypass_reacclimation,
+                            5.0,
+                        )
+                    } else {
+                        prescribe_for_history(
+                            &self.catalog,
+                            alt,
+                            &eq_list,
+                            &self.history,
+                            self.default_target_rir,
+                            self.now_ms / 1000,
+                            self.bypass_reacclimation,
+                        )
+                    };
                     let item = SwapCandidate {
                         exercise_id: alt.id.clone(),
                         name: alt.name.clone(),
@@ -6497,15 +6677,35 @@ impl State {
         let Some(spec) = self.catalog.get(new_exercise_id) else {
             return;
         };
-        let mut prescribed = prescribe_for_history(
-            &self.catalog,
-            spec,
-            &self.location_equipment,
-            &self.history,
-            self.default_target_rir,
-            self.now_ms / 1000,
-            self.bypass_reacclimation,
-        );
+        let is_unconstrained = self
+            .active
+            .as_ref()
+            .is_some_and(|a| is_unconstrained_location(&a.location_id));
+        let eq_list = if self.active.is_some() {
+            self.active_session_equipment()
+        } else {
+            self.location_equipment.clone()
+        };
+        let mut prescribed = if is_unconstrained {
+            prescribe_unconstrained_for_history(
+                spec,
+                &self.history,
+                self.default_target_rir,
+                self.now_ms / 1000,
+                self.bypass_reacclimation,
+                5.0,
+            )
+        } else {
+            prescribe_for_history(
+                &self.catalog,
+                spec,
+                &eq_list,
+                &self.history,
+                self.default_target_rir,
+                self.now_ms / 1000,
+                self.bypass_reacclimation,
+            )
+        };
         if !self.show_high_rep_tempo_cues {
             prescribed.tempo_cue = None;
         }
@@ -6543,6 +6743,7 @@ impl State {
                             .any(|r| r.exercise_id == old.exercise_id)
                     });
                 if active.include_pre_set_warmups
+                    && !is_unconstrained
                     && blk.role == BlockRole::Main
                     && blk.current_round == 1
                     && !slot_has_logged_sets
@@ -6550,7 +6751,7 @@ impl State {
                 {
                     prescribed.warmup_sets = compute_slot_pre_set_warmups(
                         &self.catalog,
-                        &self.location_equipment,
+                        &eq_list,
                         &prior_refs,
                         &prescribed,
                         active.pre_set_warmup_mode,
@@ -6584,7 +6785,7 @@ impl State {
                 ) {
                     Self::enter_current_slot_phase(active);
                 }
-                Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
+                Self::sync_inputs_for_current_slot(&self.catalog, &eq_list, active);
             }
         } else if let Some(pb) = self.plan.blocks.get_mut(block_idx) {
             if let Some(slot) = pb.exercises.get_mut(slot_idx) {
@@ -6740,16 +6941,82 @@ impl State {
 
     pub fn open_add_exercise_picker(&mut self, target: AddExerciseTarget, tx: &mut Tx) {
         self.add_exercise_search = TextEdit::default();
-        self.add_exercise_available_only = true;
+        self.add_exercise_available_only = match target {
+            AddExerciseTarget::ActiveWorkout => self
+                .active
+                .as_ref()
+                .is_none_or(|a| !is_unconstrained_location(&a.location_id)),
+            AddExerciseTarget::CustomBuilder
+            | AddExerciseTarget::CustomBuilderSupersetPartner(_)
+            | AddExerciseTarget::CustomBuilderReplaceSlot(_, _) => {
+                !matches!(self.cw_draft.location, CustomWorkoutLocation::NoLocation)
+            }
+            AddExerciseTarget::TodayPlan => true,
+        };
         self.add_exercise_category = None;
         self.overlay = Overlay::AddExercisePicker { target };
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    /// Resolves `(location_label, Option<equipment_list>)` for the active `AddExerciseTarget`.
+    pub fn add_exercise_target_equipment(
+        &self,
+        target: AddExerciseTarget,
+    ) -> (Option<String>, Option<Vec<LocationEquipment>>) {
+        match target {
+            AddExerciseTarget::TodayPlan => {
+                let name = self
+                    .active_location()
+                    .map(|l| l.name.clone())
+                    .or_else(|| Some("Home Gym".into()));
+                (name, Some(self.location_equipment.clone()))
+            }
+            AddExerciseTarget::ActiveWorkout => match &self.active {
+                Some(a) if is_unconstrained_location(&a.location_id) => (None, None),
+                Some(a) => {
+                    let name = self
+                        .locations
+                        .iter()
+                        .find(|l| l.id == a.location_id)
+                        .map(|l| l.name.clone());
+                    (name, Some(self.equipment_for_location(&a.location_id)))
+                }
+                None => (
+                    self.active_location().map(|l| l.name.clone()),
+                    Some(self.location_equipment.clone()),
+                ),
+            },
+            AddExerciseTarget::CustomBuilder
+            | AddExerciseTarget::CustomBuilderSupersetPartner(_)
+            | AddExerciseTarget::CustomBuilderReplaceSlot(_, _) => match &self.cw_draft.location {
+                CustomWorkoutLocation::NoLocation => (None, None),
+                CustomWorkoutLocation::ActiveLocation => (
+                    self.active_location().map(|l| l.name.clone()),
+                    Some(self.location_equipment.clone()),
+                ),
+                CustomWorkoutLocation::FixedLocation { location_id } => {
+                    if let Some(loc) = self.locations.iter().find(|l| &l.id == location_id) {
+                        (
+                            Some(loc.name.clone()),
+                            Some(self.equipment_for_location(location_id)),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+            },
+        }
     }
 
     pub fn filtered_add_exercise_candidates(
         &self,
         limit: usize,
     ) -> Vec<(&ExerciseSpec, PrescribedExercise)> {
+        let target = match self.overlay {
+            Overlay::AddExercisePicker { target } => target,
+            _ => AddExerciseTarget::TodayPlan,
+        };
+        let (_, target_eq) = self.add_exercise_target_equipment(target);
         let query = self.add_exercise_search.text.trim().to_lowercase();
         let mut matches: Vec<&ExerciseSpec> = self
             .catalog
@@ -6771,10 +7038,12 @@ impl State {
                 if !cat_ok {
                     return false;
                 }
-                if self.add_exercise_available_only
-                    && !anyset_engine::exercise_available(ex, &self.location_equipment)
-                {
-                    return false;
+                if self.add_exercise_available_only {
+                    if let Some(eq_list) = target_eq.as_deref() {
+                        if !anyset_engine::exercise_available(ex, eq_list) {
+                            return false;
+                        }
+                    }
                 }
                 if query.is_empty() {
                     return true;
@@ -6807,31 +7076,56 @@ impl State {
             .into_iter()
             .take(limit)
             .map(|ex| {
-                let presc = prescribe_for_history(
-                    &self.catalog,
-                    ex,
-                    &self.location_equipment,
-                    &self.history,
-                    self.default_target_rir,
-                    self.now_ms / 1000,
-                    self.bypass_reacclimation,
-                );
+                let presc = match target_eq.as_deref() {
+                    Some(eq_list) => prescribe_for_history(
+                        &self.catalog,
+                        ex,
+                        eq_list,
+                        &self.history,
+                        self.default_target_rir,
+                        self.now_ms / 1000,
+                        self.bypass_reacclimation,
+                    ),
+                    None => prescribe_unconstrained_for_history(
+                        ex,
+                        &self.history,
+                        self.default_target_rir,
+                        self.now_ms / 1000,
+                        self.bypass_reacclimation,
+                        5.0,
+                    ),
+                };
                 (ex, presc)
             })
             .collect()
     }
 
-    fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
+    fn ad_hoc_block_for_equipment(
+        &self,
+        exercise_id: &str,
+        equipment: Option<&[LocationEquipment]>,
+        now_sec: i64,
+    ) -> Option<PlannedBlock> {
         let spec = self.catalog.get(exercise_id)?;
-        let mut prescribed = prescribe_for_history(
-            &self.catalog,
-            spec,
-            &self.location_equipment,
-            &self.history,
-            self.default_target_rir,
-            now_sec,
-            self.bypass_reacclimation,
-        );
+        let mut prescribed = match equipment {
+            Some(eq_list) => prescribe_for_history(
+                &self.catalog,
+                spec,
+                eq_list,
+                &self.history,
+                self.default_target_rir,
+                now_sec,
+                self.bypass_reacclimation,
+            ),
+            None => prescribe_unconstrained_for_history(
+                spec,
+                &self.history,
+                self.default_target_rir,
+                now_sec,
+                self.bypass_reacclimation,
+                5.0,
+            ),
+        };
         if !self.show_high_rep_tempo_cues {
             prescribed.tempo_cue = None;
         }
@@ -6874,6 +7168,10 @@ impl State {
         })
     }
 
+    fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
+        self.ad_hoc_block_for_equipment(exercise_id, Some(&self.location_equipment), now_sec)
+    }
+
     pub fn add_exercise_to_session(
         &mut self,
         target: AddExerciseTarget,
@@ -6890,8 +7188,26 @@ impl State {
                 self.append_added_plan_block(exercise_id, now_ms / 1000);
                 self.overlay = Overlay::None;
             }
+            AddExerciseTarget::CustomBuilder => {
+                self.cw_add_exercise(exercise_id, now_ms, tx);
+                return;
+            }
+            AddExerciseTarget::CustomBuilderSupersetPartner(block_idx) => {
+                self.cw_add_superset_partner(block_idx, exercise_id, tx);
+                return;
+            }
+            AddExerciseTarget::CustomBuilderReplaceSlot(block_idx, slot_idx) => {
+                self.cw_replace_slot(block_idx, slot_idx, exercise_id, tx);
+                return;
+            }
             AddExerciseTarget::ActiveWorkout => {
-                let Some(block) = self.ad_hoc_block(exercise_id, now_ms / 1000) else {
+                let is_unc = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| is_unconstrained_location(&a.location_id));
+                let session_eq = self.active_session_equipment();
+                let eq_opt = (!is_unc).then_some(session_eq.as_slice());
+                let Some(block) = self.ad_hoc_block_for_equipment(exercise_id, eq_opt, now_ms / 1000) else {
                     return;
                 };
                 let PlannedBlock {
@@ -6906,6 +7222,7 @@ impl State {
                 } = block;
                 if let Some(active) = &mut self.active {
                     if active.include_pre_set_warmups
+                        && !is_unc
                         && role == BlockRole::Main
                         && !is_conditioning_mode(execution_mode)
                     {
@@ -6920,7 +7237,7 @@ impl State {
                         for ex in &mut exercises {
                             ex.warmup_sets = compute_slot_pre_set_warmups(
                                 &self.catalog,
-                                &self.location_equipment,
+                                &session_eq,
                                 &prior_refs,
                                 ex,
                                 active.pre_set_warmup_mode,
@@ -7003,6 +7320,10 @@ impl State {
                     slot_idx: *slot_idx,
                 },
                 InfoReturn::AddExercise(target) => Overlay::AddExercisePicker { target: *target },
+                InfoReturn::CustomBuilder => Overlay::CustomWorkoutBuilder,
+                InfoReturn::CustomBlockEditor { block_idx } => Overlay::CustomBlockEditor {
+                    block_idx: *block_idx,
+                },
             },
             Overlay::CustomExerciseEditor { return_to, .. } => match return_to {
                 CustomEditorReturn::Catalog => Overlay::ExerciseCatalog,
@@ -7025,6 +7346,26 @@ impl State {
             Overlay::AddExercisePicker {
                 target: AddExerciseTarget::ActiveWorkout,
             } => Overlay::Lookahead,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::CustomBuilder,
+            } => Overlay::CustomWorkoutBuilder,
+            Overlay::AddExercisePicker {
+                target:
+                    AddExerciseTarget::CustomBuilderSupersetPartner(block_idx)
+                    | AddExerciseTarget::CustomBuilderReplaceSlot(block_idx, _),
+            } => Overlay::CustomBlockEditor {
+                block_idx: *block_idx,
+            },
+            Overlay::CustomBlockEditor { .. } => Overlay::CustomWorkoutBuilder,
+            Overlay::ConfirmDeleteCustomWorkout { .. } => Overlay::CustomWorkoutBuilder,
+            Overlay::ConfirmDiscardCustomDraft => Overlay::CustomWorkoutBuilder,
+            Overlay::CustomWorkoutBuilder => {
+                if self.cw_draft_dirty && !self.cw_draft.blocks.is_empty() {
+                    Overlay::ConfirmDiscardCustomDraft
+                } else {
+                    self.return_overlay_from_custom_builder()
+                }
+            }
             Overlay::SessionDetail { .. } => Overlay::History,
             Overlay::ConfirmDeleteSession { session_id } => Overlay::SessionDetail {
                 session_id: session_id.clone(),
@@ -7317,7 +7658,7 @@ impl State {
         now_ms: i64,
         tx: &mut Tx,
     ) {
-        let _ = self.store.delete_custom_exercise(exercise_id);
+        let _ = self.store.delete_custom_exercise(exercise_id, now_ms / 1000);
         self.catalog.remove_custom(exercise_id);
         self.recompute_plan(now_ms);
         self.overlay = Overlay::ExerciseCatalog;
@@ -7584,6 +7925,7 @@ pub fn split_label(split: SplitKind) -> &'static str {
         SplitKind::ArmsDelts => "Arms & Delts",
         SplitKind::ChestBack => "Chest & Back",
         SplitKind::Conditioning => "Conditioning",
+        SplitKind::Custom => "Custom",
     }
 }
 
@@ -8095,6 +8437,10 @@ fn build_fallback_active_workout(
                 reacclimation_pct: None,
                 progression_cue: None,
                 warmup_sets: Vec::new(),
+                is_location_override: false,
+                missing_equipment: Vec::new(),
+                is_missing_exercise: true,
+                snapped_up_to_min: false,
             }
         };
 
@@ -8175,6 +8521,8 @@ fn build_fallback_active_workout(
         all_session_sets,
         openset_preview: None,
         ended_at_ms: None,
+        custom_workout_name: session.name.clone(),
+        custom_workout_id: None,
     };
     State::sync_inputs_for_current_slot(catalog, location_equipment, &mut active);
     Some(active)
@@ -8242,6 +8590,7 @@ fn seed_rich_history_for_scene(s: &mut State) -> String {
         WorkoutSession {
             id: id.into(),
             location_id: loc.into(),
+            name: None,
             started_at,
             ended_at: Some(started_at + dur_min * 60),
             target_duration_min: 45,
@@ -10952,6 +11301,7 @@ mod tests {
                 &WorkoutSession {
                     id: "sess-21d".into(),
                     location_id: crate::seed::GYM_LOC_ID.into(),
+                    name: None,
                     started_at: old_ts,
                     ended_at: Some(old_ts + 2400),
                     target_duration_min: 45,
@@ -12744,6 +13094,7 @@ mod tests {
                 &WorkoutSession {
                     id: "sess-orphan".into(),
                     location_id: HOME_LOC_ID.into(),
+                    name: None,
                     started_at: now_sec - 600,
                     ended_at: None,
                     target_duration_min: 45,
@@ -13233,6 +13584,7 @@ mod tests {
                     &WorkoutSession {
                         id: sid.clone(),
                         location_id: HOME_LOC_ID.into(),
+                        name: None,
                         started_at,
                         ended_at: Some(started_at + 2400),
                         target_duration_min: 45,
@@ -15954,5 +16306,226 @@ mod tests {
         assert!(!rt.state.is_slot_distance_overridden(1, 0));
 
         let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn custom_workout_nolocation_scratchpad_logs_2x_dumbbell_load_and_isolates_from_today_gym() {
+        let base_ms = 1_799_000_000_000;
+        let state = State::new_in_memory(base_ms);
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            (360.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Today -> Custom Workouts -> + New Workout (scratchpad, never saved)
+        tap(&mut rt, "today_custom_workouts_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkouts);
+        tap(&mut rt, "cw_lib_new_btn", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+
+        // Select No Location and add Dumbbell Bench Press
+        tap(&mut rt, "cw_loc_none", 0.3);
+        assert_eq!(rt.state.cw_draft.location, CustomWorkoutLocation::NoLocation);
+        rt.state.cw_draft_name = TextEdit::new("Hotel Freeform");
+        rt.state.cw_add_exercise("db-bench-press", base_ms, &mut Tx::default());
+        rt.frame(0.4);
+        assert_eq!(rt.state.cw_draft.blocks.len(), 1);
+        // Set explicit 110 lb total (55 lb each hand)
+        rt.state.cw_draft.blocks[0].slots[0].target_weight_lb = Some(110.0);
+        rt.frame(0.5);
+
+        // Start scratchpad without saving template
+        assert!(rt.state.custom_workouts.is_empty());
+        tap(&mut rt, "cw_start_btn", 0.6);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(rt.state.custom_workouts.is_empty(), "scratchpad must not force-save a template");
+        let active = rt.state.active.as_ref().expect("active workout");
+        assert_eq!(active.location_id, anyset_domain::UNCONSTRAINED_LOCATION_ID);
+        assert_eq!(active.custom_workout_name.as_deref(), Some("Hotel Freeform"));
+        assert_eq!(active.input_weight_lb, 55.0);
+        assert_eq!(active.max_display_weight_lb, None, "NoLocation must have no MAX weight cap");
+
+        // Log set at 55 lb each -> MUST persist 110.0 lb total (not 55.0!)
+        rt.state.log_current_set(base_ms + 2_000, &mut Tx::default());
+        let logged_ws = rt
+            .state
+            .active
+            .as_ref()
+            .unwrap()
+            .all_session_sets
+            .first()
+            .expect("logged set");
+        assert_eq!(
+            logged_ws.actual_weight_lb,
+            Some(110.0),
+            "55 lb per-hand dumbbell in NoLocation must store 110 lb total"
+        );
+
+        // Pause to Today, verify Today's active_location_id wasn't overwritten, resume -> still unconstrained!
+        let today_loc = rt.state.active_location_id.clone();
+        assert_ne!(today_loc, anyset_domain::UNCONSTRAINED_LOCATION_ID);
+        rt.state.return_to_today_keeping_session(base_ms + 3_000, &mut Tx::default());
+        assert_eq!(rt.state.screen, Screen::Today);
+        assert_eq!(rt.state.active_location_id, today_loc);
+        rt.state.resume_active_workout(base_ms + 4_000, &mut Tx::default());
+        assert_eq!(rt.state.active_location_id, today_loc);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().max_display_weight_lb,
+            None,
+            "resuming NoLocation workout must not inherit Today's gym caps"
+        );
+
+        // Step weight freely above Home Gym's 55 lb cap
+        rt.state.inc_weight(&mut Tx::default());
+        assert_eq!(rt.state.active.as_ref().unwrap().input_weight_lb, 60.0);
+
+        // Edit the first logged set to 60 lb each -> MUST store 120.0 lb total
+        let set_id = rt.state.active.as_ref().unwrap().all_session_sets[0].id.clone();
+        rt.state.open_edit_logged_set(0, set_id, &mut Tx::default());
+        assert_eq!(rt.state.edit_set_max_lb, None);
+        rt.state.inc_edit_set_weight(&mut Tx::default());
+        assert_eq!(rt.state.edit_set_weight_lb, 60.0);
+        rt.state.save_edited_logged_set(base_ms + 5_000, &mut Tx::default());
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().all_session_sets[0].actual_weight_lb,
+            Some(120.0),
+            "edited 60 lb/hand set in NoLocation must store 120 lb total"
+        );
+
+        // Swaps in NoLocation search across the full catalog (never empty)
+        let swaps = rt.state.swap_candidates(0, 0);
+        assert!(!swaps.is_empty(), "NoLocation swaps must return catalog candidates");
+
+        // Finalize -> Summary -> Save as Custom Workout -> History persists custom session name
+        let sid = rt.state.active.as_ref().unwrap().session_id.clone();
+        rt.state.finalize_workout(base_ms + 10_000, &mut Tx::default());
+        assert_eq!(rt.state.screen, Screen::Summary);
+        let (sess, _, _) = rt.state.store.get_session_detail(&sid).unwrap().unwrap();
+        assert_eq!(sess.name.as_deref(), Some("Hotel Freeform"));
+        assert_eq!(sess.chosen_split, SplitKind::Custom);
+        assert_eq!(sess.location_id, anyset_domain::UNCONSTRAINED_LOCATION_ID);
+
+        rt.frame(1.0);
+        tap(&mut rt, "summary_save_custom_btn", 1.1);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+        assert!(rt.state.cw_save_draft(base_ms + 11_000, &mut Tx::default()));
+        assert_eq!(rt.state.custom_workouts.len(), 1);
+        assert_eq!(rt.state.custom_workouts[0].name, "Hotel Freeform");
+        assert_eq!(rt.state.custom_workouts[0].location, CustomWorkoutLocation::NoLocation);
+    }
+
+    #[test]
+    fn custom_workout_template_crud_superset_emom_deleted_gym_and_openset_roundtrip() {
+        let base_ms = 1_799_100_000_000;
+        let state = State::new_in_memory(base_ms);
+        let mut rt = Runtime::new(
+            state,
+            view::view,
+            (360.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // 1. Customize Today's Plan -> dirty discard guard -> Keep Editing -> Save Template
+        rt.wheel(180.0, 400.0, -300.0);
+        rt.frame(0.05);
+        tap(&mut rt, "today_customize_plan_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+        assert!(!rt.state.cw_draft.blocks.is_empty());
+        tap(&mut rt, "overlay_close_btn", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::ConfirmDiscardCustomDraft);
+        tap(&mut rt, "cw_discard_keep_btn", 0.3);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+
+        // 2. Configure block 0 into Superset, add partner, verify single-slot conditioning guard
+        rt.state.cw_draft.blocks.truncate(1);
+        rt.state.cw_draft.blocks[0].slots[0].exercise_id = "db-bench-press".into();
+        let partner_id = rt
+            .state
+            .catalog
+            .all()
+            .find(|e| e.id != "db-bench-press" && e.category == ExerciseCategory::Strength)
+            .expect("second strength exercise")
+            .id
+            .clone();
+        rt.state.cw_set_block_mode(0, ExecutionMode::Superset, &mut Tx::default());
+        rt.state.cw_add_superset_partner(0, &partner_id, &mut Tx::default());
+        assert_eq!(rt.state.cw_draft.blocks[0].slots.len(), 2);
+
+        // Switching 2-slot Superset directly to EMOM must be rejected until split
+        rt.state.cw_set_block_mode(0, ExecutionMode::Emom, &mut Tx::default());
+        assert_eq!(rt.state.cw_draft.blocks[0].execution_mode, ExecutionMode::Superset);
+        assert!(rt.state.cw_feedback.is_some());
+
+        // Split superset -> 2 blocks, set block 1 to 10m EMOM
+        rt.state.cw_split_superset(0, &mut Tx::default());
+        assert_eq!(rt.state.cw_draft.blocks.len(), 2);
+        rt.state.cw_set_block_mode(1, ExecutionMode::Emom, &mut Tx::default());
+        assert_eq!(rt.state.cw_draft.blocks[1].sets, 10);
+        assert_eq!(rt.state.cw_draft.blocks[1].block_time_cap_sec, Some(600));
+
+        // 3. Save, Duplicate, Export OpenSet v1 JSON, Import via SAVE TO CUSTOM WORKOUTS
+        rt.state.cw_draft_name = TextEdit::new("Garage Hybrid");
+        assert!(rt.state.cw_save_draft(base_ms, &mut Tx::default()));
+        let saved_id = rt.state.custom_workouts[0].id.clone();
+
+        rt.state.export_custom_workout_openset(&saved_id, "cw_export_0", &mut Tx::default());
+        let exported_json = rt
+            .state
+            .last_openset_export
+            .clone()
+            .expect("exported openset json");
+        rt.state.openset_import_input = TextEdit::new(exported_json);
+        rt.state.import_openset_to_custom_workout(base_ms + 1_000, &mut Tx::default());
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+        assert_ne!(rt.state.cw_draft.id, saved_id);
+        assert_eq!(rt.state.cw_draft.blocks.len(), 2);
+        assert_eq!(rt.state.cw_draft.blocks[1].execution_mode, ExecutionMode::Emom);
+        assert_eq!(rt.state.cw_draft.blocks[1].sets, 10);
+
+        // 4. Deleted pinned gym blocks launch cleanly with explicit feedback
+        let mut pinned = rt.state.custom_workouts[0].clone();
+        pinned.location = CustomWorkoutLocation::FixedLocation {
+            location_id: "loc-deleted-gym".into(),
+        };
+        rt.state.store.upsert_custom_workout(&pinned).unwrap();
+        rt.state.custom_workouts = rt.state.store.list_custom_workouts().unwrap();
+        rt.state.start_custom_workout_by_id(&saved_id, base_ms + 2_000, &mut Tx::default());
+        assert!(rt.state.active.is_none(), "deleted pinned gym must block starting");
+        assert!(
+            rt.state
+                .cw_feedback
+                .as_deref()
+                .is_some_and(|m| m.contains("Gym deleted"))
+        );
+
+        // 5. Switch back to ActiveLocation -> start succeeds and local last_used_at queues ZERO sync ops
+        pinned.location = CustomWorkoutLocation::ActiveLocation;
+        pinned.updated_at += 1;
+        rt.state.store.upsert_custom_workout(&pinned).unwrap();
+        rt.state.custom_workouts = rt.state.store.list_custom_workouts().unwrap();
+        let outbox_before = rt.state.store.pending_outbox(500).unwrap().len();
+        rt.state.start_custom_workout_by_id(&saved_id, base_ms + 3_000, &mut Tx::default());
+        assert!(rt.state.active.is_some());
+        let launched = rt.state.store.get_custom_workout(&saved_id).unwrap().unwrap();
+        assert!(launched.last_used_at.is_some());
+        // Session + 2 blocks = 3 sync ops, zero extra custom_workout upsert from last_used_at!
+        let new_ops = rt.state.store.pending_outbox(500).unwrap();
+        let extra_cw_ops = new_ops[outbox_before..]
+            .iter()
+            .filter(|o| o.entity_type == "custom_workout")
+            .count();
+        assert_eq!(extra_cw_ops, 0, "touching last_used_at must not queue a custom_workout sync op");
     }
 }

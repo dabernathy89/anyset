@@ -267,14 +267,14 @@ pub fn build_sync_request(
 }
 
 /// Commits a server `/sync` response atomically into `LocalStore`:
-/// marks sent outbox ops as synced and projects all remote `new_ops` idempotently.
+/// marks sent outbox ops as synced, projects all remote `new_ops` idempotently,
+/// and advances `last_seq` inside a single SQLite transaction.
 pub fn commit_sync_response(
     store: &mut LocalStore,
     sent_op_ids: &[String],
     resp: &SyncResponse,
 ) -> Result<ApplyRemoteResult, StorageError> {
-    store.mark_outbox_synced(sent_op_ids, resp.latest_seq)?;
-    store.apply_remote_ops(&resp.new_ops, resp.latest_seq)
+    store.commit_sync_batch(sent_op_ids, &resp.new_ops, resp.latest_seq)
 }
 
 #[cfg(test)]

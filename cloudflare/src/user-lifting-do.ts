@@ -61,6 +61,7 @@ export class UserLiftingDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS workout_sessions (
         id TEXT PRIMARY KEY,
         location_id TEXT NOT NULL,
+        name TEXT,
         started_at INTEGER NOT NULL,
         ended_at INTEGER,
         target_duration_min INTEGER NOT NULL,
@@ -126,10 +127,31 @@ export class UserLiftingDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS custom_workouts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_exercises (
+        id TEXT PRIMARY KEY,
+        spec_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_workout_sets_block ON workout_sets(block_id);
       CREATE INDEX IF NOT EXISTS idx_workout_sets_exercise ON workout_sets(exercise_id);
       CREATE INDEX IF NOT EXISTS idx_exercise_blocks_session ON exercise_blocks(session_id);
+      CREATE INDEX IF NOT EXISTS idx_custom_workouts_updated ON custom_workouts(updated_at DESC);
     `);
+
+    const sessionCols = sql
+      .exec<{ name: string }>("PRAGMA table_info(workout_sessions)")
+      .toArray();
+    if (!sessionCols.some((c) => c.name === "name")) {
+      sql.exec("ALTER TABLE workout_sessions ADD COLUMN name TEXT");
+    }
   }
 
   /**
@@ -192,10 +214,15 @@ export class UserLiftingDO extends DurableObject<Env> {
         created_at: row.created_at,
       }));
 
+      // When a pull hits the 500-op page cap, report the last seq actually included in
+      // this page rather than global MAX(seq) so the client paginates without skipping ops.
+      const pageLatestSeq =
+        newOps.length === 500 ? newOps[newOps.length - 1]!.seq : (maxRow.latest ?? 0);
+
       return {
         accepted_count: accepted,
         deduped_count: deduped,
-        latest_seq: maxRow.latest ?? 0,
+        latest_seq: pageLatestSeq,
         new_ops: newOps,
       };
     });
@@ -227,6 +254,12 @@ export class UserLiftingDO extends DurableObject<Env> {
         .toArray(),
       workout_sets: sql
         .exec("SELECT * FROM workout_sets ORDER BY block_id, set_index")
+        .toArray(),
+      custom_workouts: sql
+        .exec("SELECT * FROM custom_workouts ORDER BY updated_at DESC")
+        .toArray(),
+      custom_exercises: sql
+        .exec("SELECT * FROM custom_exercises ORDER BY updated_at ASC, id ASC")
         .toArray(),
     };
   }
@@ -308,10 +341,11 @@ export class UserLiftingDO extends DurableObject<Env> {
       }
       sql.exec(
         `INSERT OR REPLACE INTO workout_sessions
-         (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, location_id, name, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         String(p.id),
         String(p.location_id),
+        p.name != null ? String(p.name) : null,
         Number(p.started_at ?? op.created_at),
         p.ended_at != null ? Number(p.ended_at) : null,
         Number(p.target_duration_min ?? 45),
@@ -385,6 +419,57 @@ export class UserLiftingDO extends DurableObject<Env> {
         numOrNull(p.actual_rpe),
         numOrNull(p.actual_rest_sec),
         numOrNull(p.completed_at),
+      );
+      return;
+    }
+
+    if (op.entity_type === "custom_workout") {
+      if (op.action === "delete") {
+        sql.exec("DELETE FROM custom_workouts WHERE id = ?", String(p.id));
+        return;
+      }
+      const id = String(p.id);
+      const name = String(p.name ?? "Custom Workout");
+      const updatedAt = Number(p.updated_at ?? op.created_at);
+      const payloadJson =
+        typeof p.payload_json === "string" ? p.payload_json : op.payload_json;
+      sql.exec(
+        `INSERT INTO custom_workouts (id, name, payload_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= custom_workouts.updated_at`,
+        id,
+        name,
+        payloadJson,
+        updatedAt,
+      );
+      return;
+    }
+
+    if (op.entity_type === "custom_exercise") {
+      if (op.action === "delete") {
+        sql.exec("DELETE FROM custom_exercises WHERE id = ?", String(p.id));
+        return;
+      }
+      const id = String(p.id);
+      const updatedAt = Number(p.updated_at ?? op.created_at);
+      const specJson =
+        typeof p.spec_json === "string"
+          ? p.spec_json
+          : JSON.stringify(p.spec ?? p);
+      sql.exec(
+        `INSERT INTO custom_exercises (id, spec_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           spec_json = excluded.spec_json,
+           updated_at = excluded.updated_at
+         WHERE excluded.updated_at >= custom_exercises.updated_at`,
+        id,
+        specJson,
+        updatedAt,
       );
     }
   }

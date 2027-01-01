@@ -36,11 +36,11 @@ use crate::theme::{
 use crate::ui::equipment::{category_filter_grid, equipment_search_bar};
 
 #[derive(Clone, Copy)]
-struct SafeInsets {
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
+pub(crate) struct SafeInsets {
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+    pub(crate) left: f32,
 }
 
 pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
@@ -97,6 +97,23 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         }
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
         Overlay::ImportHistory { step } => Some(import_history_sheet(s, *step, now_ms, insets)),
+        Overlay::CustomWorkouts => Some(crate::ui::custom_workouts::custom_workouts_sheet(
+            s, now_ms, insets,
+        )),
+        Overlay::CustomWorkoutBuilder => Some(
+            crate::ui::custom_workouts::custom_workout_builder_sheet(s, now_ms, insets),
+        ),
+        Overlay::CustomBlockEditor { block_idx } => Some(
+            crate::ui::custom_workouts::custom_block_editor_sheet(s, *block_idx, now_ms, insets),
+        ),
+        Overlay::ConfirmDeleteCustomWorkout { workout_id } => Some(
+            crate::ui::custom_workouts::confirm_delete_custom_workout_sheet(
+                s, workout_id, now_ms, insets,
+            ),
+        ),
+        Overlay::ConfirmDiscardCustomDraft => Some(
+            crate::ui::custom_workouts::confirm_discard_custom_draft_sheet(insets),
+        ),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
@@ -131,11 +148,16 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
 }
 
 /// Edge-to-edge full-screen sheet respecting Android status bar, gesture bar, and IME keyboard.
-fn modal_shell(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
+pub(crate) fn modal_shell(
+    key: &'static str,
+    title: impl Into<String>,
+    insets: SafeInsets,
+    content: El,
+) -> El {
     modal_shell_with_close_label(key, title, "Close", insets, content)
 }
 
-fn modal_shell_with_close_label(
+pub(crate) fn modal_shell_with_close_label(
     key: &'static str,
     title: impl Into<String>,
     close_label: &'static str,
@@ -1855,10 +1877,8 @@ fn add_exercise_picker_sheet(
     scale: f32,
     insets: SafeInsets,
 ) -> El {
-    let loc_name = s
-        .active_location()
-        .map(|l| l.name.as_str())
-        .unwrap_or("Home Gym");
+    let (target_loc_name, target_eq) = s.add_exercise_target_equipment(target);
+    let loc_name = target_loc_name.as_deref().unwrap_or("No Location");
     let candidates = s.filtered_add_exercise_candidates(40);
     let has_query = !s.add_exercise_search.text.is_empty();
 
@@ -1904,20 +1924,36 @@ fn add_exercise_picker_sheet(
         );
     }
 
-    let avail_toggle = keycap(
-        "add_ex_avail_toggle",
-        format!(
-            "Available at {loc_name}: {}",
-            if s.add_exercise_available_only { "ON" } else { "OFF" }
-        ),
-        s.add_exercise_available_only,
-        44.0,
-    )
-    .w_full()
-    .on_press(|st: &mut State, tx: &mut Tx| {
-        st.add_exercise_available_only = !st.add_exercise_available_only;
-        tx.haptic(rune::Haptic::Selection);
-    });
+    let avail_toggle = if target_eq.is_some() {
+        keycap(
+            "add_ex_avail_toggle",
+            format!(
+                "Available at {loc_name}: {}",
+                if s.add_exercise_available_only { "ON" } else { "OFF" }
+            ),
+            s.add_exercise_available_only,
+            44.0,
+        )
+        .w_full()
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.add_exercise_available_only = !st.add_exercise_available_only;
+            tx.haptic(rune::Haptic::Selection);
+        })
+    } else {
+        el().key("add_ex_noloc_note")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .child(
+                text("NO LOCATION · SHOWING ALL EXERCISES (UNCONSTRAINED)")
+                    .font(mono(11.0, 600.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            )
+    };
 
     let cat_specs: [(Option<ExerciseCategory>, &'static str, &'static str); 4] = [
         (None, "add_ex_cat_all", "All"),
@@ -2122,12 +2158,18 @@ fn add_exercise_picker_sheet(
     }
 
     let title = match target {
-        AddExerciseTarget::TodayPlan => "Add Exercise",
-        AddExerciseTarget::ActiveWorkout => "Add Exercise",
+        AddExerciseTarget::TodayPlan
+        | AddExerciseTarget::ActiveWorkout
+        | AddExerciseTarget::CustomBuilder => "Add Exercise",
+        AddExerciseTarget::CustomBuilderSupersetPartner(_) => "Add Superset Partner",
+        AddExerciseTarget::CustomBuilderReplaceSlot(_, _) => "Replace Exercise",
     };
     let close_label = match target {
         AddExerciseTarget::TodayPlan => "Close",
-        AddExerciseTarget::ActiveWorkout => "Back",
+        AddExerciseTarget::ActiveWorkout
+        | AddExerciseTarget::CustomBuilder
+        | AddExerciseTarget::CustomBuilderSupersetPartner(_)
+        | AddExerciseTarget::CustomBuilderReplaceSlot(_, _) => "Back",
     };
     modal_shell_with_header_actions(
         "add_exercise_picker_sheet",
@@ -6163,12 +6205,11 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 );
             } else {
                 for sess in &sessions {
-                    let loc_name = s
-                        .locations
-                        .iter()
-                        .find(|l| l.id == sess.location_id)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or(&sess.location_id);
+                    let loc_name = s.location_display_name(&sess.location_id);
+                    let sess_title = sess
+                        .name
+                        .as_deref()
+                        .unwrap_or_else(|| split_label(sess.chosen_split));
                     let age = format_relative_age(sess.started_at, now_sec);
                     let dur_min = match sess.ended_at {
                         Some(end) if end > sess.started_at => ((end - sess.started_at) / 60).max(1),
@@ -6178,7 +6219,7 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                     let sid_tap = sess.id.clone();
 
                     let title_row = row().w_full().gap(8.0).items_center().child(
-                        text(split_label(sess.chosen_split))
+                        text(sess_title)
                             .font(sans(15.0, 700.0))
                             .color(Color::srgb(TEXT_PRIMARY))
                             .grow(1.0)
@@ -6190,10 +6231,7 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                         row()
                             .key(format!("history_sess_{}", sess.id))
                             .role("button")
-                            .label(format!(
-                                "Open {} session from {age}",
-                                split_label(sess.chosen_split)
-                            ))
+                            .label(format!("Open {sess_title} session from {age}"))
                             .focusable(true)
                             .w_full()
                             .min_h(68.0)
@@ -6507,12 +6545,11 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
         );
     };
 
-    let loc_name = s
-        .locations
-        .iter()
-        .find(|l| l.id == sess.location_id)
-        .map(|l| l.name.as_str())
-        .unwrap_or(&sess.location_id);
+    let loc_name = s.location_display_name(&sess.location_id);
+    let sess_title = sess
+        .name
+        .as_deref()
+        .unwrap_or_else(|| split_label(sess.chosen_split));
     let age = format_relative_age(sess.started_at, now_sec);
     let date_str = format_utc_date(sess.started_at);
     let dur_label = match sess.ended_at {
@@ -6874,6 +6911,19 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
     }
 
     footer = footer
+        .child({
+            let sid_save = session_id.to_string();
+            keycap(
+                "session_save_custom_btn",
+                "SAVE AS CUSTOM WORKOUT",
+                false,
+                48.0,
+            )
+            .w_full()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.open_custom_builder_from_session(&sid_save, now_ms, tx);
+            })
+        })
         .child(
             keycap(
                 "session_share_openset_btn",
@@ -6926,7 +6976,7 @@ fn session_detail_sheet(s: &State, session_id: &str, now_ms: i64, insets: SafeIn
 
     modal_shell_with_close_label(
         "session_detail_sheet",
-        split_label(sess.chosen_split),
+        sess_title,
         "Back",
         insets,
         body,
@@ -8355,11 +8405,24 @@ fn import_openset_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         );
     }
 
-    body = body.child(
-        primary_cta("openset_import_start_btn", "IMPORT & START WORKOUT", false).on_press(
-            move |st: &mut State, tx: &mut Tx| st.import_and_start_openset(now_ms, tx),
-        ),
-    );
+    body = body
+        .child(
+            keycap(
+                "openset_import_save_custom_btn",
+                "SAVE TO CUSTOM WORKOUTS",
+                false,
+                52.0,
+            )
+            .w_full()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.import_openset_to_custom_workout(now_ms, tx);
+            }),
+        )
+        .child(
+            primary_cta("openset_import_start_btn", "IMPORT & START WORKOUT", false).on_press(
+                move |st: &mut State, tx: &mut Tx| st.import_and_start_openset(now_ms, tx),
+            ),
+        );
 
     modal_shell("import_openset_sheet", "Import OpenSet v1", insets, body)
 }

@@ -2,22 +2,28 @@
 //! RIR/RPE double progression, equipment weight-cap adaptation ladder,
 //! and similar-exercise swap ranking.
 
+pub mod custom;
 pub mod planner;
 pub mod prescription;
 pub mod recovery;
 
+pub use custom::{
+    CustomPlanRequest, custom_workout_from_planned, custom_workout_from_session,
+    materialize_custom_workout, prescribe_unconstrained_for_history,
+};
 pub use planner::{
     BlockRole, HARD_SESSION_MUSCLE_CAP, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate,
     WarmupMobilityDrill, assign_pre_set_warmups, build_reason_summary,
-    compute_slot_pre_set_warmups, effective_session_muscle_cap, estimate_pre_set_warmup_min,
-    exercise_available, per_session_muscle_cap, plan_workout, prescribe_for_history,
-    rank_similar_swaps, recommend_split,
+    compute_slot_pre_set_warmups, effective_session_muscle_cap, estimate_block_min,
+    estimate_pre_set_warmup_min, exercise_available, per_session_muscle_cap, plan_workout,
+    prescribe_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained, recommend_split,
 };
 pub use prescription::{
     HIGH_REP_TEMPO_MIN_REPS, PrescribedExercise, TempoPhases, WarmupRampSet,
     automatic_tempo_for_exercise, calculate_feeler_warmup, calculate_warmup_ramp,
-    display_to_total_load, format_tempo_cue_readable, parse_tempo_cue, prescribe_exercise,
-    total_to_display_setting,
+    display_to_total_load, display_to_total_load_opt, format_tempo_cue_readable, parse_tempo_cue,
+    prescribe_exercise, prescribe_unconstrained_exercise, total_to_display_setting,
+    total_to_display_setting_opt, unconstrained_warmup_constraint,
 };
 pub use recovery::{
     ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
@@ -2866,6 +2872,10 @@ mod tests {
                 reacclimation_pct: None,
                 progression_cue: None,
                 warmup_sets: Vec::new(),
+                is_location_override: false,
+                missing_equipment: Vec::new(),
+                is_missing_exercise: false,
+                snapped_up_to_min: false,
             }],
             sets: 3,
             rest_between_sets_sec: 120,
@@ -3029,6 +3039,10 @@ mod tests {
             reacclimation_pct: None,
             progression_cue: None,
             warmup_sets: Vec::new(),
+            is_location_override: false,
+            missing_equipment: Vec::new(),
+            is_missing_exercise: false,
+            snapped_up_to_min: false,
         };
 
         let mut blocks = vec![PlannedBlock {
@@ -3057,5 +3071,177 @@ mod tests {
         );
         assert_eq!(blocks[0].exercises[0].warmup_sets.len(), 3);
         assert_eq!(blocks[0].exercises[1].warmup_sets.len(), 3);
+    }
+
+    #[test]
+    fn custom_workout_primary_cap_holds_when_secondary_gear_missing_and_nolocation_is_unconstrained() {
+        use anyset_domain::{
+            CustomWorkout, CustomWorkoutBlock, CustomWorkoutLocation, CustomWorkoutSlot,
+            LoadDisplayMode,
+        };
+
+        let cat = load_real_catalog();
+        let press_id = "db-bench-press";
+        let press = cat.get(press_id).expect("db bench press exists");
+        assert_eq!(press.load_display, LoadDisplayMode::PerHandPair);
+
+        // Verify optional-constraint load math: 55 lb each MUST store 110 lb total without constraint!
+        assert_eq!(
+            display_to_total_load_opt(55.0, LoadDisplayMode::PerHandPair, None),
+            110.0
+        );
+        assert_eq!(
+            total_to_display_setting_opt(110.0, LoadDisplayMode::PerHandPair, None),
+            55.0
+        );
+
+        // Gym with 55 lb dumbbells ONLY (missing adjustable_bench secondary equipment!)
+        let dbs_only = vec![LocationEquipment {
+            location_id: "loc-home".into(),
+            equipment_id: "dumbbell_pair".into(),
+            available: true,
+            constraint: EquipmentConstraint::FreeWeight {
+                per_hand: true,
+                min_lb: 5.0,
+                max_lb: 55.0,
+                increment_lb: 5.0,
+                discrete_lb: None,
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 0,
+        }];
+
+        // Explicit 140 lb total (70 lb/hand) x 8 reps target + missing exercise + 10m EMOM
+        let cw = CustomWorkout {
+            id: "cw-test".into(),
+            name: "Garage Test".into(),
+            notes: None,
+            location: CustomWorkoutLocation::ActiveLocation,
+            include_warmup: true,
+            include_stretch: false,
+            blocks: vec![
+                CustomWorkoutBlock {
+                    id: "b1".into(),
+                    execution_mode: ExecutionMode::Sequential,
+                    group_label: None,
+                    slots: vec![CustomWorkoutSlot {
+                        exercise_id: press_id.into(),
+                        target_weight_lb: Some(140.0), // 70 lb each
+                        target_reps_min: Some(8),
+                        target_reps_max: Some(8),
+                        target_rir: Some(2.0),
+                    }],
+                    sets: 3,
+                    rest_between_sets_sec: 120,
+                    block_time_cap_sec: None,
+                    work_interval_sec: None,
+                    intra_set_rest_sec: None,
+                    tempo_cue: None,
+                },
+                CustomWorkoutBlock {
+                    id: "b2".into(),
+                    execution_mode: ExecutionMode::Sequential,
+                    group_label: None,
+                    slots: vec![CustomWorkoutSlot {
+                        exercise_id: "deleted-custom-ex-99".into(),
+                        target_weight_lb: None,
+                        target_reps_min: None,
+                        target_reps_max: None,
+                        target_rir: None,
+                    }],
+                    sets: 3,
+                    rest_between_sets_sec: 90,
+                    block_time_cap_sec: None,
+                    work_interval_sec: None,
+                    intra_set_rest_sec: None,
+                    tempo_cue: None,
+                },
+                CustomWorkoutBlock {
+                    id: "b3".into(),
+                    execution_mode: ExecutionMode::Emom,
+                    group_label: None,
+                    slots: vec![CustomWorkoutSlot {
+                        exercise_id: press_id.into(),
+                        target_weight_lb: None,
+                        target_reps_min: None,
+                        target_reps_max: None,
+                        target_rir: None,
+                    }],
+                    sets: 3,
+                    rest_between_sets_sec: 0,
+                    block_time_cap_sec: Some(600), // 10 min EMOM -> 10 rounds!
+                    work_interval_sec: None,
+                    intra_set_rest_sec: None,
+                    tempo_cue: None,
+                },
+            ],
+            created_at: 1000,
+            updated_at: 1000,
+            last_used_at: None,
+        };
+
+        // 1. Bound gym (55 lb DBs, no bench): primary DB cap STILL enforced + reps expanded + missing bench badged
+        let bound_plan = materialize_custom_workout(
+            &cat,
+            &CustomPlanRequest {
+                workout: &cw,
+                location_equipment: Some(&dbs_only),
+                history: &[],
+                recommended_split: SplitKind::Upper,
+                default_target_rir: 2.0,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
+                show_high_rep_tempo_cues: false,
+                bypass_reacclimation: false,
+                unconstrained_step_lb: 5.0,
+                now_epoch_sec: 2000,
+            },
+        );
+        assert_eq!(bound_plan.chosen_split, SplitKind::Custom);
+        assert_eq!(bound_plan.blocks.len(), 3);
+        let p0 = &bound_plan.blocks[0].exercises[0];
+        assert_eq!(p0.display_setting_lb, 55.0, "primary DB cap must hold even if bench is missing");
+        assert_eq!(p0.total_load_lb, 110.0);
+        assert!(p0.cap_adaptation.is_some(), "70 lb target capped at 55 lb must adapt reps");
+        assert!(p0.reps_max > 8, "explicit 8-rep target must expand under cap, got {}", p0.reps_max);
+        assert!(p0.is_location_override);
+        assert!(!p0.missing_equipment.is_empty());
+
+        // Missing exercise slot is preserved, never dropped
+        assert!(bound_plan.blocks[1].exercises[0].is_missing_exercise);
+
+        // EMOM derives rounds from 600s cap -> 10 rounds, ~10.5 min
+        assert_eq!(bound_plan.blocks[2].sets, 10);
+        assert!((estimate_block_min(&bound_plan.blocks[2]) - 10.5).abs() < 0.01);
+
+        // 2. NoLocation mode: exact 70 lb/hand (140 lb total) x 8, no cap, warm-up ramp still built!
+        let free_plan = materialize_custom_workout(
+            &cat,
+            &CustomPlanRequest {
+                workout: &cw,
+                location_equipment: None,
+                history: &[],
+                recommended_split: SplitKind::Upper,
+                default_target_rir: 2.0,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
+                show_high_rep_tempo_cues: false,
+                bypass_reacclimation: false,
+                unconstrained_step_lb: 5.0,
+                now_epoch_sec: 2000,
+            },
+        );
+        let f0 = &free_plan.blocks[0].exercises[0];
+        assert_eq!(f0.display_setting_lb, 70.0);
+        assert_eq!(f0.total_load_lb, 140.0);
+        assert_eq!((f0.reps_min, f0.reps_max), (8, 8));
+        assert!(f0.cap_adaptation.is_none());
+        assert!(!f0.is_location_override);
+        assert!(!free_plan.warmup_ramp.is_empty(), "NoLocation warm-up ramp should still be generated");
+
+        // Unconstrained swaps return candidates without needing location equipment
+        let swaps = rank_similar_swaps_unconstrained(&cat, press, &[], 2.0, &HashMap::new(), 2000, false, 5);
+        assert!(!swaps.is_empty());
     }
 }

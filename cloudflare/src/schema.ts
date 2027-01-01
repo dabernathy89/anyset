@@ -6,7 +6,9 @@ export type EntityType =
   | "muscle_target"
   | "workout_session"
   | "exercise_block"
-  | "workout_set";
+  | "workout_set"
+  | "custom_workout"
+  | "custom_exercise";
 
 export type OpAction = "upsert" | "delete";
 
@@ -60,6 +62,8 @@ export interface SnapshotResponse {
   workout_sessions: SqlRow[];
   exercise_blocks: SqlRow[];
   workout_sets: SqlRow[];
+  custom_workouts: SqlRow[];
+  custom_exercises: SqlRow[];
 }
 
 export interface ScanFrameInput {

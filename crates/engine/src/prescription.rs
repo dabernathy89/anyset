@@ -32,6 +32,18 @@ pub struct PrescribedExercise {
     /// Pre-set warm-up sets assigned to this lift when per-lift warm-ups are enabled.
     #[serde(default)]
     pub warmup_sets: Vec<WarmupRampSet>,
+    /// True when running at a bound location that is missing one or more required pieces of gear.
+    #[serde(default)]
+    pub is_location_override: bool,
+    /// Canonical equipment IDs required by this exercise that are unavailable at the bound location.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_equipment: Vec<String>,
+    /// True when `exercise_id` could not be resolved in the catalog (e.g., deleted custom exercise).
+    #[serde(default)]
+    pub is_missing_exercise: bool,
+    /// True when an explicit load target was below the equipment's minimum and snapped upward.
+    #[serde(default)]
+    pub snapped_up_to_min: bool,
 }
 
 /// Minimum target rep floor (`reps_min`) that qualifies a set as high-rep for automatic tempo cues.
@@ -215,6 +227,141 @@ pub fn total_to_display_setting(
     }
 }
 
+/// Converts a display setting into canonical total load even when no location `EquipmentConstraint`
+/// is present (e.g., `NoLocation` workouts or missing-primary-equipment overrides).
+/// Guarantees paired dumbbells (`PerHandPair`) still log `2×` total load instead of half weight.
+pub fn display_to_total_load_opt(
+    display_setting_lb: f32,
+    display_mode: LoadDisplayMode,
+    constraint: Option<&EquipmentConstraint>,
+) -> f32 {
+    match constraint {
+        Some(c) => display_to_total_load(display_setting_lb, display_mode, c),
+        None => match display_mode {
+            LoadDisplayMode::PerHandPair => display_setting_lb * 2.0,
+            _ => display_setting_lb,
+        },
+    }
+}
+
+/// Converts canonical total load into a display setting when no location `EquipmentConstraint`
+/// is present (`NoLocation` workouts or missing-primary-equipment overrides).
+pub fn total_to_display_setting_opt(
+    total_load_lb: f32,
+    display_mode: LoadDisplayMode,
+    constraint: Option<&EquipmentConstraint>,
+) -> f32 {
+    match constraint {
+        Some(c) => total_to_display_setting(total_load_lb, display_mode, c),
+        None => match display_mode {
+            LoadDisplayMode::PerHandPair => total_load_lb / 2.0,
+            _ => total_load_lb,
+        },
+    }
+}
+
+/// Synthetic unconstrained constraint used for warm-up ramps in `NoLocation` / override slots.
+pub fn unconstrained_warmup_constraint(
+    display_mode: LoadDisplayMode,
+    step_lb: f32,
+) -> EquipmentConstraint {
+    let inc = if step_lb.is_finite() && step_lb > 0.0 {
+        step_lb
+    } else {
+        5.0
+    };
+    EquipmentConstraint::FreeWeight {
+        per_hand: display_mode == LoadDisplayMode::PerHandPair,
+        min_lb: inc,
+        max_lb: 1000.0,
+        increment_lb: inc,
+        discrete_lb: None,
+    }
+}
+
+/// Unconstrained prescription for `NoLocation` workouts or custom slots whose primary equipment
+/// is absent from the bound gym. Computes uncapped working load from `e1rm_total_lb` rounded cleanly
+/// to `step_lb` (5 lb per hand for paired DBs / 5 lb total by default), with zero weight caps.
+pub fn prescribe_unconstrained_exercise(
+    exercise: &ExerciseSpec,
+    e1rm_total_lb: f32,
+    target_rir: f32,
+    step_lb: f32,
+) -> PrescribedExercise {
+    let is_unweighted = exercise.is_bodyweight
+        || exercise.primary_equipment == "none"
+        || exercise.primary_equipment.is_empty()
+        || matches!(
+            exercise.primary_equipment.as_str(),
+            "pullup_bar"
+                | "dip_bars"
+                | "gym_rings"
+                | "plyo_box"
+                | "treadmill"
+                | "rower"
+                | "ski_erg"
+                | "air_bike"
+                | "jump_rope"
+                | "ab_wheel"
+        );
+    if is_unweighted || e1rm_total_lb <= 0.0 {
+        return PrescribedExercise {
+            exercise_id: exercise.id.clone(),
+            display_setting_lb: 0.0,
+            total_load_lb: 0.0,
+            reps_min: exercise.default_rep_min,
+            reps_max: exercise.default_rep_max,
+            target_rir,
+            cap_adaptation: None,
+            use_myo_reps: false,
+            suggested_band_boost_lb: None,
+            tempo_cue: automatic_tempo_for_exercise(exercise, exercise.default_rep_min),
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
+            warmup_sets: Vec::new(),
+            is_location_override: false,
+            missing_equipment: Vec::new(),
+            is_missing_exercise: false,
+            snapped_up_to_min: false,
+        };
+    }
+
+    let step = if step_lb.is_finite() && step_lb > 0.0 {
+        step_lb
+    } else {
+        5.0
+    };
+    let mid_reps = (exercise.default_rep_min as f32 + exercise.default_rep_max as f32) / 2.0;
+    let uncapped_total = target_load_from_e1rm(e1rm_total_lb, mid_reps, target_rir);
+    let uncapped_display = total_to_display_setting_opt(uncapped_total, exercise.load_display, None);
+    let rounded_display = ((uncapped_display / step).round() * step).max(step);
+    let actual_total = display_to_total_load_opt(rounded_display, exercise.load_display, None);
+
+    PrescribedExercise {
+        exercise_id: exercise.id.clone(),
+        display_setting_lb: rounded_display,
+        total_load_lb: actual_total,
+        reps_min: exercise.default_rep_min,
+        reps_max: exercise.default_rep_max,
+        target_rir,
+        cap_adaptation: None,
+        use_myo_reps: false,
+        suggested_band_boost_lb: None,
+        tempo_cue: automatic_tempo_for_exercise(exercise, exercise.default_rep_min),
+        working_e1rm_lb: None,
+        all_time_pr_lb: None,
+        reacclimation_pct: None,
+        progression_cue: None,
+        warmup_sets: Vec::new(),
+        is_location_override: false,
+        missing_equipment: Vec::new(),
+        is_missing_exercise: false,
+        snapped_up_to_min: false,
+    }
+}
+
 /// Prescribes load, rep range, and any weight-cap adaptation for `exercise` given
 /// the lifter's current RIR-normalized `e1rm_total_lb` and the location's equipment.
 pub fn prescribe_exercise(
@@ -246,6 +393,10 @@ pub fn prescribe_exercise(
             reacclimation_pct: None,
             progression_cue: None,
             warmup_sets: Vec::new(),
+            is_location_override: false,
+            missing_equipment: Vec::new(),
+            is_missing_exercise: false,
+            snapped_up_to_min: false,
         };
     };
 
@@ -275,6 +426,10 @@ pub fn prescribe_exercise(
             reacclimation_pct: None,
             progression_cue: None,
             warmup_sets: Vec::new(),
+            is_location_override: false,
+            missing_equipment: Vec::new(),
+            is_missing_exercise: false,
+            snapped_up_to_min: false,
         };
     }
 
@@ -299,6 +454,10 @@ pub fn prescribe_exercise(
             reacclimation_pct: None,
             progression_cue: None,
             warmup_sets: Vec::new(),
+            is_location_override: false,
+            missing_equipment: Vec::new(),
+            is_missing_exercise: false,
+            snapped_up_to_min: false,
         };
     }
 
@@ -374,6 +533,10 @@ pub fn prescribe_exercise(
         reacclimation_pct: None,
         progression_cue: None,
         warmup_sets: Vec::new(),
+        is_location_override: false,
+        missing_equipment: Vec::new(),
+        is_missing_exercise: false,
+        snapped_up_to_min: false,
     }
 }
 

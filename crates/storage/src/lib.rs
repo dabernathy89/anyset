@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyset_domain::{
-    CapAdaptation, EquipmentConstraint, ExerciseBlock, ExercisePreference, ExerciseSpec,
-    ExecutionMode, Location, LocationEquipment, MuscleGroup, MuscleTarget, SetKind, SplitKind,
-    SyncOp, WorkoutSession, WorkoutSet,
+    CapAdaptation, CustomWorkout, EquipmentConstraint, ExerciseBlock, ExercisePreference,
+    ExerciseSpec, ExecutionMode, Location, LocationEquipment, MuscleGroup, MuscleTarget, SetKind,
+    SplitKind, SyncOp, WorkoutSession, WorkoutSet,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
@@ -104,6 +104,7 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS workout_sessions (
                 id TEXT PRIMARY KEY,
                 location_id TEXT NOT NULL,
+                name TEXT,
                 started_at INTEGER NOT NULL,
                 ended_at INTEGER,
                 target_duration_min INTEGER NOT NULL,
@@ -186,6 +187,14 @@ impl LocalStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS custom_workouts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+
             CREATE TABLE IF NOT EXISTS active_workout_checkpoint (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 session_id TEXT NOT NULL,
@@ -204,8 +213,29 @@ impl LocalStore {
             CREATE INDEX IF NOT EXISTS idx_sets_block ON workout_sets(block_id);
             CREATE INDEX IF NOT EXISTS idx_sets_exercise ON workout_sets(exercise_id);
             CREATE INDEX IF NOT EXISTS idx_sets_completed ON workout_sets(completed_at);
+            CREATE INDEX IF NOT EXISTS idx_custom_workouts_updated ON custom_workouts(updated_at DESC);
             "#,
         )?;
+        self.ensure_column_exists("workout_sessions", "name", "TEXT")?;
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        &self,
+        table: &str,
+        column: &str,
+        col_type: &str,
+    ) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|res| res.is_ok_and(|name| name == column));
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -213,19 +243,48 @@ impl LocalStore {
         &mut self,
         spec: &ExerciseSpec,
         now: i64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<SyncOp, StorageError> {
         let spec_json = serde_json::to_string(spec)?;
-        self.conn.execute(
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "id": spec.id,
+            "spec_json": spec_json,
+            "updated_at": now,
+        }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "custom_exercise",
+            "upsert",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO custom_exercises (id, spec_json, updated_at) VALUES (?1, ?2, ?3)",
             params![spec.id, spec_json, now],
         )?;
-        Ok(())
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
     }
 
-    pub fn delete_custom_exercise(&mut self, id: &str) -> Result<(), StorageError> {
-        self.conn
-            .execute("DELETE FROM custom_exercises WHERE id = ?1", params![id])?;
-        Ok(())
+    pub fn delete_custom_exercise(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(&serde_json::json!({ "id": id }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "custom_exercise",
+            "delete",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM custom_exercises WHERE id = ?1", params![id])?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
     }
 
     pub fn list_custom_exercises(&self) -> Result<Vec<ExerciseSpec>, StorageError> {
@@ -240,6 +299,114 @@ impl LocalStore {
             out.push(spec);
         }
         Ok(out)
+    }
+
+    /// Saves a custom workout template locally and enqueues an idempotent sync op.
+    /// Preserves any existing local `last_used_at` timestamp (which is intentionally local-only).
+    pub fn upsert_custom_workout(
+        &mut self,
+        workout: &CustomWorkout,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(workout)?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "custom_workout",
+            "upsert",
+            payload_json.clone(),
+            workout.updated_at,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO custom_workouts (id, name, payload_json, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at,
+               last_used_at = COALESCE(excluded.last_used_at, custom_workouts.last_used_at)",
+            params![
+                workout.id,
+                workout.name,
+                payload_json,
+                workout.updated_at,
+                workout.last_used_at,
+            ],
+        )?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    /// Updates ONLY the local `last_used_at` column without queuing a sync op, so running a
+    /// template on one device never overwrites a template edit made on another device.
+    pub fn touch_custom_workout_last_used_local(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE custom_workouts SET last_used_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_custom_workout(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<SyncOp, StorageError> {
+        let payload_json = serde_json::to_string(&serde_json::json!({ "id": id }))?;
+        let op = SyncOp::new(
+            &self.client_id,
+            "custom_workout",
+            "delete",
+            payload_json,
+            now,
+        );
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM custom_workouts WHERE id = ?1", params![id])?;
+        insert_outbox(&tx, &op)?;
+        tx.commit()?;
+        Ok(op)
+    }
+
+    pub fn list_custom_workouts(&self) -> Result<Vec<CustomWorkout>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json, last_used_at
+             FROM custom_workouts
+             ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (raw, last_used_at) = r?;
+            let mut cw: CustomWorkout = serde_json::from_str(&raw)?;
+            cw.last_used_at = last_used_at;
+            out.push(cw);
+        }
+        Ok(out)
+    }
+
+    pub fn get_custom_workout(&self, id: &str) -> Result<Option<CustomWorkout>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT payload_json, last_used_at FROM custom_workouts WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((raw, last_used_at)) => {
+                let mut cw: CustomWorkout = serde_json::from_str(&raw)?;
+                cw.last_used_at = last_used_at;
+                Ok(Some(cw))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_location(&mut self, loc: &Location) -> Result<SyncOp, StorageError> {
@@ -474,11 +641,12 @@ impl LocalStore {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO workout_sessions
-             (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             (id, location_id, name, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 session.id,
                 session.location_id,
+                session.name,
                 session.started_at,
                 session.ended_at,
                 session.target_duration_min,
@@ -643,8 +811,8 @@ impl LocalStore {
         {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO workout_sessions
-                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 (id, location_id, name, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for session in sessions {
                 let rec_split = enum_to_snake(&session.recommended_split)?;
@@ -652,6 +820,7 @@ impl LocalStore {
                 stmt.execute(params![
                     session.id,
                     session.location_id,
+                    session.name,
                     session.started_at,
                     session.ended_at,
                     session.target_duration_min,
@@ -744,18 +913,21 @@ impl LocalStore {
         Ok((inserted_sets, skipped_duplicates))
     }
 
-    /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
-    /// into local SQLite without re-enqueuing them into `local_outbox`.
-    ///
-    /// Upserts for a workout row whose delete is still waiting in the outbox are skipped. The server
-    /// will order that delete after every op pulled here, so applying them would only bring the row
-    /// back until the next sync.
-    pub fn apply_remote_ops(
+    /// Atomically marks `sent_op_ids` as synced, applies remote `ops` idempotently, and advances
+    /// `last_seq` inside a single SQLite transaction so a failure never skips unseen remote ops.
+    pub fn commit_sync_batch(
         &mut self,
+        sent_op_ids: &[String],
         ops: &[SyncOp],
         latest_seq: i64,
     ) -> Result<ApplyRemoteResult, StorageError> {
         let tx = self.conn.transaction()?;
+        for id in sent_op_ids {
+            tx.execute(
+                "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
+                params![id],
+            )?;
+        }
         let mut applied_count = 0usize;
         let mut deduped_count = 0usize;
         let pending_deletes = pending_workout_deletes(&tx)?;
@@ -783,8 +955,7 @@ impl LocalStore {
             let superseded = op.action != "delete"
                 && workout_row_key(&op.entity_type, &op.payload_json)?
                     .is_some_and(|key| pending_deletes.contains(&key));
-            if !superseded {
-                project_remote_op(&tx, op)?;
+            if !superseded && project_remote_op(&tx, op)? {
                 applied_count += 1;
             }
 
@@ -816,6 +987,20 @@ impl LocalStore {
             deduped_count,
             latest_seq: next_seq,
         })
+    }
+
+    /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
+    /// into local SQLite without re-enqueuing them into `local_outbox`.
+    ///
+    /// Upserts for a workout row whose delete is still waiting in the outbox are skipped. The server
+    /// will order that delete after every op pulled here, so applying them would only bring the row
+    /// back until the next sync.
+    pub fn apply_remote_ops(
+        &mut self,
+        ops: &[SyncOp],
+        latest_seq: i64,
+    ) -> Result<ApplyRemoteResult, StorageError> {
+        self.commit_sync_batch(&[], ops, latest_seq)
     }
 
     pub fn list_locations(&self) -> Result<Vec<Location>, StorageError> {
@@ -908,7 +1093,7 @@ impl LocalStore {
 
     pub fn list_workout_sessions(&self) -> Result<Vec<WorkoutSession>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status
+            "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status, name
              FROM workout_sessions
              ORDER BY started_at DESC",
         )?;
@@ -1078,30 +1263,11 @@ impl LocalStore {
         let session = self
             .conn
             .query_row(
-                "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status
+                "SELECT id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status, name
                  FROM workout_sessions
                  WHERE id = ?1",
                 params![session_id],
-                |row| {
-                    let rec: String = row.get(5)?;
-                    let chosen: String = row.get(6)?;
-                    Ok(WorkoutSession {
-                        id: row.get(0)?,
-                        location_id: row.get(1)?,
-                        started_at: row.get(2)?,
-                        ended_at: row.get(3)?,
-                        target_duration_min: row.get(4)?,
-                        recommended_split: serde_json::from_str(&format!("\"{rec}\""))
-                            .unwrap_or(SplitKind::FullBody),
-                        chosen_split: serde_json::from_str(&format!("\"{chosen}\""))
-                            .unwrap_or(SplitKind::FullBody),
-                        include_warmup: row.get::<_, i64>(7)? != 0,
-                        include_plyo: row.get::<_, i64>(8)? != 0,
-                        include_cardio: row.get::<_, i64>(9)? != 0,
-                        include_stretch: row.get::<_, i64>(10)? != 0,
-                        status: row.get(11)?,
-                    })
-                },
+                map_workout_session_row,
             )
             .optional()?;
 
@@ -1344,6 +1510,7 @@ fn map_workout_session_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSession, ru
     Ok(WorkoutSession {
         id: row.get(0)?,
         location_id: row.get(1)?,
+        name: row.get(12)?,
         started_at: row.get(2)?,
         ended_at: row.get(3)?,
         target_duration_min: row.get(4)?,
@@ -1390,7 +1557,7 @@ fn map_workout_set_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSet, rusqlite::
     })
 }
 
-fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), StorageError> {
+fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool, StorageError> {
     let p: serde_json::Value = serde_json::from_str(&op.payload_json)?;
     let req_str = |k: &str| -> Result<String, StorageError> {
         p.get(k)
@@ -1407,7 +1574,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
             let id = req_str("id")?;
             if op.action == "delete" {
                 tx.execute("DELETE FROM locations WHERE id = ?1", params![id])?;
-                return Ok(());
+                return Ok(true);
             }
             tx.execute(
                 "INSERT OR REPLACE INTO locations (id, name, kind, is_default, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1428,7 +1595,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                     "DELETE FROM location_equipment WHERE location_id = ?1 AND equipment_id = ?2",
                     params![location_id, equipment_id],
                 )?;
-                return Ok(());
+                return Ok(true);
             }
             let constraint_json = match p.get("constraint_json").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(),
@@ -1464,7 +1631,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                     "DELETE FROM muscle_targets WHERE muscle_id = ?1",
                     params![muscle_id],
                 )?;
-                return Ok(());
+                return Ok(true);
             }
             tx.execute(
                 "INSERT OR REPLACE INTO muscle_targets
@@ -1484,7 +1651,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
             let id = req_str("id")?;
             if op.action == "delete" {
                 tx.execute("DELETE FROM workout_sessions WHERE id = ?1", params![id])?;
-                return Ok(());
+                return Ok(true);
             }
             let rec = p
                 .get("recommended_split")
@@ -1496,11 +1663,12 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                 .unwrap_or(rec);
             tx.execute(
                 "INSERT OR REPLACE INTO workout_sessions
-                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 (id, location_id, name, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     id,
                     req_str("location_id")?,
+                    p.get("name").and_then(|v| v.as_str()),
                     p.get("started_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at),
                     p.get("ended_at").and_then(|v| v.as_i64()),
                     p.get("target_duration_min").and_then(|v| v.as_i64()).unwrap_or(45),
@@ -1518,7 +1686,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
             let id = req_str("id")?;
             if op.action == "delete" {
                 tx.execute("DELETE FROM exercise_blocks WHERE id = ?1", params![id])?;
-                return Ok(());
+                return Ok(true);
             }
             let cap_json = match p.get("cap_adaptation_json").and_then(|v| v.as_str()) {
                 Some(s) => Some(s.to_string()),
@@ -1553,7 +1721,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
             let id = req_str("id")?;
             if op.action == "delete" {
                 tx.execute("DELETE FROM workout_sets WHERE id = ?1", params![id])?;
-                return Ok(());
+                return Ok(true);
             }
             tx.execute(
                 "INSERT OR REPLACE INTO workout_sets
@@ -1586,14 +1754,67 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), 
                 ],
             )?;
         }
-        other => {
-            return Err(StorageError::InvalidPayload {
-                entity_type: other.to_string(),
-                reason: "unknown entity_type".into(),
-            });
+        "custom_workout" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM custom_workouts WHERE id = ?1", params![id])?;
+                return Ok(true);
+            }
+            let payload_json = match p.get("payload_json").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => op.payload_json.clone(),
+            };
+            let cw: CustomWorkout = serde_json::from_str(&payload_json)?;
+            let updated_at = p
+                .get("updated_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(cw.updated_at.max(op.created_at));
+            tx.execute(
+                "INSERT INTO custom_workouts (id, name, payload_json, updated_at, last_used_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   payload_json = excluded.payload_json,
+                   updated_at = excluded.updated_at
+                 WHERE excluded.updated_at >= custom_workouts.updated_at",
+                params![id, cw.name, payload_json, updated_at],
+            )?;
+        }
+        "custom_exercise" => {
+            let id = req_str("id")?;
+            if op.action == "delete" {
+                tx.execute("DELETE FROM custom_exercises WHERE id = ?1", params![id])?;
+                return Ok(true);
+            }
+            let spec_json = match p.get("spec_json").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => match p.get("spec") {
+                    Some(v) => serde_json::to_string(v)?,
+                    None => op.payload_json.clone(),
+                },
+            };
+            let _validated: ExerciseSpec = serde_json::from_str(&spec_json)?;
+            let updated_at = p
+                .get("updated_at")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(op.created_at);
+            tx.execute(
+                "INSERT INTO custom_exercises (id, spec_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                   spec_json = excluded.spec_json,
+                   updated_at = excluded.updated_at
+                 WHERE excluded.updated_at >= custom_exercises.updated_at",
+                params![id, spec_json, updated_at],
+            )?;
+        }
+        _ => {
+            // Forward-compatibility: skip unknown future entity types rather than failing the
+            // entire batch and blocking unrelated workout/location ops.
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Workout tables whose rows can be deleted by `id`.
@@ -1652,7 +1873,11 @@ fn workout_row_key(
 ) -> Result<Option<(String, String)>, StorageError> {
     if !matches!(
         entity_type,
-        "workout_session" | "exercise_block" | "workout_set"
+        "workout_session"
+            | "exercise_block"
+            | "workout_set"
+            | "custom_workout"
+            | "custom_exercise"
     ) {
         return Ok(None);
     }
@@ -1829,6 +2054,7 @@ mod tests {
                 &WorkoutSession {
                     id: "sess-1".into(),
                     location_id: "loc-home".into(),
+                    name: None,
                     started_at: 2010,
                     ended_at: None,
                     target_duration_min: 45,
@@ -1958,6 +2184,7 @@ mod tests {
         let sess = WorkoutSession {
             id: "sess-old".into(),
             location_id: "loc-comm".into(),
+            name: None,
             started_at: 1_000,
             ended_at: Some(3_000),
             target_duration_min: 45,
@@ -2145,6 +2372,7 @@ mod tests {
         let mk_sess = |id: &str, started_at: i64| WorkoutSession {
             id: id.into(),
             location_id: "loc-home".into(),
+            name: None,
             started_at,
             ended_at: Some(started_at + 2400),
             target_duration_min: 45,
@@ -2249,6 +2477,7 @@ mod tests {
                 &WorkoutSession {
                     id: sid.into(),
                     location_id: "loc-home".into(),
+                    name: None,
                     started_at: ts,
                     ended_at: Some(ts + 2400),
                     target_duration_min: 45,
@@ -2636,8 +2865,136 @@ mod tests {
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].name, "Pendulum Squat v2");
 
-        store.delete_custom_exercise("custom-pendulum-squat").unwrap();
+        store.delete_custom_exercise("custom-pendulum-squat", 300).unwrap();
         assert!(store.list_custom_exercises().unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_workouts_and_custom_exercises_sync_with_lww_local_last_used_and_unknown_entity_skip() {
+        use anyset_domain::{
+            CustomWorkoutBlock, CustomWorkoutLocation, CustomWorkoutSlot,
+        };
+
+        let mut phone = LocalStore::open_in_memory("phone-1").unwrap();
+        let mut tablet = LocalStore::open_in_memory("tablet-1").unwrap();
+
+        let cw = CustomWorkout {
+            id: "cw-upper-a".into(),
+            name: "Garage Upper A".into(),
+            notes: Some("Fast session".into()),
+            location: CustomWorkoutLocation::ActiveLocation,
+            include_warmup: true,
+            include_stretch: false,
+            blocks: vec![CustomWorkoutBlock {
+                id: "cwb-1".into(),
+                execution_mode: ExecutionMode::Sequential,
+                group_label: None,
+                slots: vec![CustomWorkoutSlot {
+                    exercise_id: "db-bench-press".into(),
+                    target_weight_lb: Some(110.0),
+                    target_reps_min: Some(8),
+                    target_reps_max: Some(12),
+                    target_rir: Some(2.0),
+                }],
+                sets: 3,
+                rest_between_sets_sec: 120,
+                block_time_cap_sec: None,
+                work_interval_sec: None,
+                intra_set_rest_sec: None,
+                tempo_cue: None,
+            }],
+            created_at: 1000,
+            updated_at: 1000,
+            last_used_at: None,
+        };
+
+        phone.upsert_custom_workout(&cw).unwrap();
+        // Touching last_used_at stays strictly local (no extra outbox op).
+        phone.touch_custom_workout_last_used_local("cw-upper-a", 1500).unwrap();
+        assert_eq!(phone.pending_outbox(50).unwrap().len(), 1);
+        assert_eq!(
+            phone.get_custom_workout("cw-upper-a").unwrap().unwrap().last_used_at,
+            Some(1500)
+        );
+
+        let ops = phone.pending_outbox(50).unwrap();
+        // Include an unknown future entity type in the same batch — must be skipped, not fail!
+        let mut batch = ops.clone();
+        batch.push(SyncOp::new(
+            "future-client",
+            "future_entity_v9",
+            "upsert",
+            r#"{"id":"x"}"#.into(),
+            1600,
+        ));
+
+        let res = tablet.commit_sync_batch(&[], &batch, 10).unwrap();
+        assert_eq!(res.applied_count, 1);
+        assert_eq!(res.latest_seq, 10);
+        let synced = tablet.get_custom_workout("cw-upper-a").unwrap().unwrap();
+        assert_eq!(synced.name, "Garage Upper A");
+        assert_eq!(synced.last_used_at, None);
+
+        // Touch local last_used_at on tablet, then apply a newer remote edit -> local last_used_at preserved.
+        tablet.touch_custom_workout_last_used_local("cw-upper-a", 1800).unwrap();
+        let mut newer = cw.clone();
+        newer.name = "Garage Upper A v2".into();
+        newer.updated_at = 2000;
+        let newer_op = phone.upsert_custom_workout(&newer).unwrap();
+        tablet.apply_remote_ops(&[newer_op], 11).unwrap();
+        let after_update = tablet.get_custom_workout("cw-upper-a").unwrap().unwrap();
+        assert_eq!(after_update.name, "Garage Upper A v2");
+        assert_eq!(after_update.last_used_at, Some(1800));
+
+        // Stale remote op (older updated_at) must not overwrite newer edit.
+        let stale_op = SyncOp::new(
+            "old-device",
+            "custom_workout",
+            "upsert",
+            serde_json::to_string(&cw).unwrap(),
+            1000,
+        );
+        tablet.apply_remote_ops(&[stale_op], 12).unwrap();
+        assert_eq!(
+            tablet.get_custom_workout("cw-upper-a").unwrap().unwrap().name,
+            "Garage Upper A v2"
+        );
+
+        // Pending local delete must not be resurrected by an incoming remote upsert.
+        tablet.delete_custom_workout("cw-upper-a", 2500).unwrap();
+        let concurrent_upsert = SyncOp::new(
+            "phone-1",
+            "custom_workout",
+            "upsert",
+            serde_json::to_string(&newer).unwrap(),
+            2100,
+        );
+        tablet.apply_remote_ops(&[concurrent_upsert], 13).unwrap();
+        assert!(tablet.get_custom_workout("cw-upper-a").unwrap().is_none());
+    }
+
+    #[test]
+    fn commit_sync_batch_rolls_back_last_seq_on_malformed_op() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+        let loc = Location {
+            id: "loc-1".into(),
+            name: "Home".into(),
+            kind: "home".into(),
+            is_default: true,
+            updated_at: 100,
+        };
+        let sent = store.upsert_location(&loc).unwrap();
+        let bad_op = SyncOp::new(
+            "other",
+            "location",
+            "upsert",
+            r#"{"missing_id":true}"#.into(),
+            101,
+        );
+        assert!(store.commit_sync_batch(&[sent.op_id.clone()], &[bad_op], 99).is_err());
+        // Neither last_seq nor outbox synced flag may advance on error.
+        assert_eq!(store.last_synced_seq().unwrap(), 0);
+        assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
     }
 
     #[test]
@@ -2646,6 +3003,7 @@ mod tests {
         let sess = WorkoutSession {
             id: "imp-os-sess-1".into(),
             location_id: "loc-home".into(),
+            name: Some("Imported Upper".into()),
             started_at: 1_795_000_000,
             ended_at: Some(1_795_002_700),
             target_duration_min: 45,
