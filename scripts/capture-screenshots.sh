@@ -45,4 +45,14 @@ capture info today-info
 capture equipment equipment
 capture swap workout "$TMP_DIR/swap.json"
 
+# Resume: start a workout and log a set, then reopen the app on the same database.
+RESUME_DB="$TMP_DIR/resume.sqlite"
+cat > "$TMP_DIR/discard.json" <<'EOF'
+[{"t": 0.1, "type": "tap", "key": "today_discard_active_btn"}]
+EOF
+snap() { ANYSET_DB_PATH="$RESUME_DB" "$BIN" "$@" --settle --scale 2; }
+snap --scene workout --script "$TMP_DIR/rest.json" --snap "$TMP_DIR/before-close.png"
+snap --scene today --snap "$OUT_DIR/resume.png"
+snap --scene today --script "$TMP_DIR/discard.json" --snap "$OUT_DIR/discard.png"
+
 ls -lh "$OUT_DIR"/*.png

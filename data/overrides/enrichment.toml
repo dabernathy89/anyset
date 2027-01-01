@@ -1,94 +1,580 @@
-# Curated enrichment overrides keyed by RepDB exercise slug.
-# Attaches cap-escalation chains, required support stations (bench/rack),
-# and custom programming parameters on top of RepDB Free Tier.
+# Curated enrichment overrides keyed by verified RepDB exercise slug.
+#
+# Priority 1 (Issue #19): Exactly 94 mainstream strength lifts carry
+# `auto_pick_tier = "mainstream"`. Automatic workout selection draws ONLY from
+# these mainstream lifts (plus user-Favorited lifts and opt-in Advanced moves).
+# All remaining RepDB entries stay 100% available through Swap and Search.
+
+# ── Horizontal Push (16) ─────────────────────────────────────────────────────
+
+[exercises."bench-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench", "power_rack"]
+default_sets = 4
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 150
+fatigue_cost = 1.25
+warmup_eligible = true
+
+[exercises."incline-bench-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench", "power_rack"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 150
+fatigue_cost = 1.2
+warmup_eligible = true
 
 [exercises."db-bench-press"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 cap_escalation_chain = ["incline-db-press", "single-arm-dumbbell-bench-press", "banded-push-up"]
 default_sets = 4
 default_rep_min = 8
 default_rep_max = 12
 default_rest_sec = 120
+fatigue_cost = 1.1
 warmup_eligible = true
 
 [exercises."incline-db-press"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 cap_escalation_chain = ["single-arm-dumbbell-bench-press", "banded-push-up"]
 default_sets = 4
 default_rep_min = 8
 default_rep_max = 12
 default_rest_sec = 120
+fatigue_cost = 1.05
 warmup_eligible = true
 
 [exercises."dumbbell-floor-press"]
+auto_pick_tier = "mainstream"
 cap_escalation_chain = ["single-arm-dumbbell-bench-press", "banded-push-up"]
 default_sets = 4
 default_rep_min = 8
 default_rep_max = 12
 default_rest_sec = 120
+fatigue_cost = 1.0
 warmup_eligible = true
 
 [exercises."single-arm-dumbbell-bench-press"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 load_display = "single_implement"
 default_sets = 4
 default_rep_min = 8
 default_rep_max = 12
 default_rest_sec = 90
+fatigue_cost = 0.95
+
+[exercises."close-grip-bench-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench", "power_rack"]
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 120
+fatigue_cost = 1.15
+warmup_eligible = true
+
+[exercises."decline-bench-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+cap_escalation_chain = ["single-arm-dumbbell-bench-press"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.05
+
+[exercises."chest-press-machine"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.95
+
+[exercises."cable-fly"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."db-fly"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."incline-dumbbell-fly"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."pec-deck"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."dips"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.1
+
+[exercises."assisted-dips"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.9
+
+[exercises."banded-push-up"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 0.85
+
+# ── Vertical Push (7) ────────────────────────────────────────────────────────
+
+[exercises."seated-barbell-overhead-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench", "power_rack"]
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 120
+fatigue_cost = 1.15
+warmup_eligible = true
 
 [exercises."seated-db-press"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 cap_escalation_chain = ["arnold-press"]
 default_sets = 3
 default_rep_min = 8
 default_rep_max = 10
 default_rest_sec = 90
+fatigue_cost = 0.95
+warmup_eligible = true
+
+[exercises."dumbbell-shoulder-press"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["arnold-press", "seated-db-press"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 1.0
+warmup_eligible = true
+
+[exercises."arnold-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.9
+
+[exercises."landmine-press"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.95
+
+[exercises."push-press"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["power_rack"]
+default_sets = 3
+default_rep_min = 5
+default_rep_max = 8
+default_rest_sec = 150
+fatigue_cost = 1.25
+warmup_eligible = true
+
+[exercises."banded-overhead-press"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 0.8
+
+# ── Horizontal Pull (11) ─────────────────────────────────────────────────────
+
+[exercises."barbell-row"]
+auto_pick_tier = "mainstream"
+default_sets = 4
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 120
+fatigue_cost = 1.2
+warmup_eligible = true
+
+[exercises."pendlay-row"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 8
+default_rest_sec = 120
+fatigue_cost = 1.2
+warmup_eligible = true
+
+[exercises."t-bar-row"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.15
+warmup_eligible = true
+
+[exercises."bent-over-db-row"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["chest-supported-db-row", "single-arm-db-row"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 1.05
 warmup_eligible = true
 
 [exercises."chest-supported-db-row"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 cap_escalation_chain = ["single-arm-db-row"]
 default_sets = 3
 default_rep_min = 10
 default_rep_max = 12
 default_rest_sec = 90
+fatigue_cost = 0.9
 
 [exercises."single-arm-db-row"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
 load_display = "single_implement"
 default_sets = 3
 default_rep_min = 8
 default_rep_max = 12
 default_rest_sec = 90
+fatigue_cost = 0.95
 
-[exercises."bulgarian-split-squat"]
-extra_equipment = ["adjustable_bench"]
+[exercises."seated-cable-row"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.95
+
+[exercises."cable-bent-over-row"]
+auto_pick_tier = "mainstream"
 default_sets = 3
 default_rep_min = 10
 default_rep_max = 12
-default_rest_sec = 120
-fatigue_cost = 1.25
-warmup_eligible = true
+default_rest_sec = 90
+fatigue_cost = 0.9
 
-[exercises."dumbbell-romanian-deadlift"]
-cap_escalation_chain = ["one-arm-single-leg-dumbbell-romanian-deadlift"]
-default_sets = 4
+[exercises."chest-supported-machine-row"]
+auto_pick_tier = "mainstream"
+default_sets = 3
 default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.85
+
+[exercises."inverted-row"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["power_rack"]
+default_sets = 3
+default_rep_min = 8
 default_rep_max = 15
 default_rest_sec = 90
-fatigue_cost = 1.2
-warmup_eligible = true
+fatigue_cost = 0.85
 
-[exercises."db-goblet-squat"]
-load_display = "single_implement"
-cap_escalation_chain = ["bulgarian-split-squat"]
+[exercises."banded-standing-row"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.7
+
+# ── Vertical Pull (8) ────────────────────────────────────────────────────────
+
+[exercises."pull-up"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["chin-ups"]
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 120
+fatigue_cost = 1.05
+
+[exercises."chin-ups"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 120
+fatigue_cost = 1.05
+
+[exercises."lat-pulldown"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["close-grip-lat-pulldown"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.95
+
+[exercises."close-grip-lat-pulldown"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.9
+
+[exercises."v-bar-lat-pulldown"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.9
+
+[exercises."assisted-pull-ups"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.9
+
+[exercises."band-assisted-pull-ups"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["pullup_bar"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 0.85
+
+[exercises."straight-arm-pulldown"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+# ── Delts / Traps (7) ────────────────────────────────────────────────────────
+
+[exercises."lateral-raise"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["cable-lateral-raise"]
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."cable-lateral-raise"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 18
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."face-pull"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."dumbbell-reverse-fly"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."cable-reverse-fly"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."machine-reverse-fly"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."db-shrug"]
+auto_pick_tier = "mainstream"
 default_sets = 3
 default_rep_min = 10
 default_rep_max = 15
-default_rest_sec = 90
-warmup_eligible = true
+default_rest_sec = 60
+fatigue_cost = 0.7
+
+# ── Biceps / Triceps (14) ────────────────────────────────────────────────────
+
+[exercises."barbell-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."ez-bar-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."bicep-curl"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["incline-db-curl", "hammer-curl"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."hammer-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."incline-db-curl"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."cable-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."preacher-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 14
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."db-preacher-curl"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 14
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."tricep-pushdown"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["cable-overhead-tricep-extension"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."v-bar-tricep-pushdown"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."cable-overhead-tricep-extension"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."skull-crusher"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 75
+fatigue_cost = 0.7
+
+[exercises."db-skull-crusher"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."overhead-tricep-extension"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+# ── Quads / Squat (12) ───────────────────────────────────────────────────────
 
 [exercises."squat"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["power_rack"]
 default_sets = 3
 default_rep_min = 6
@@ -97,15 +583,268 @@ default_rest_sec = 180
 fatigue_cost = 1.35
 warmup_eligible = true
 
-[exercises."incline-db-curl"]
+[exercises."front-squat"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["power_rack"]
+default_sets = 3
+default_rep_min = 6
+default_rep_max = 10
+default_rest_sec = 150
+fatigue_cost = 1.3
+warmup_eligible = true
+
+[exercises."db-goblet-squat"]
+auto_pick_tier = "mainstream"
+load_display = "single_implement"
+cap_escalation_chain = ["bulgarian-split-squat"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 1.0
+warmup_eligible = true
+
+[exercises."bulgarian-split-squat"]
+auto_pick_tier = "mainstream"
 extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.25
+warmup_eligible = true
+
+[exercises."leg-press"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.15
+warmup_eligible = true
+
+[exercises."hack-squat"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.2
+warmup_eligible = true
+
+[exercises."leg-extension"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."smith-machine-squat"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.1
+warmup_eligible = true
+
+[exercises."db-lunge"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["bulgarian-split-squat"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 1.05
+
+[exercises."walking-lunge"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 14
+default_rest_sec = 90
+fatigue_cost = 1.0
+
+[exercises."dumbbell-split-squat"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["bulgarian-split-squat"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 1.1
+
+[exercises."barbell-reverse-lunge"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["power_rack"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.2
+
+# ── Hinge / Hamstrings / Glutes (12) ─────────────────────────────────────────
+
+[exercises."deadlift"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 5
+default_rep_max = 8
+default_rest_sec = 180
+fatigue_cost = 1.4
+warmup_eligible = true
+
+[exercises."romanian-deadlift"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.25
+warmup_eligible = true
+
+[exercises."dumbbell-romanian-deadlift"]
+auto_pick_tier = "mainstream"
+cap_escalation_chain = ["one-arm-single-leg-dumbbell-romanian-deadlift"]
+default_sets = 4
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 1.2
+warmup_eligible = true
+
+[exercises."one-arm-single-leg-dumbbell-romanian-deadlift"]
+auto_pick_tier = "mainstream"
+load_display = "single_implement"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 90
+fatigue_cost = 1.0
+
+[exercises."sumo-deadlift"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 5
+default_rep_max = 8
+default_rest_sec = 180
+fatigue_cost = 1.35
+warmup_eligible = true
+
+[exercises."leg-curl"]
+auto_pick_tier = "mainstream"
 default_sets = 3
 default_rep_min = 10
 default_rep_max = 15
 default_rest_sec = 60
+fatigue_cost = 0.65
 
-[exercises."lateral-raise"]
+[exercises."seated-leg-curl"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.65
+
+[exercises."hip-thrust"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 120
+fatigue_cost = 1.15
+warmup_eligible = true
+
+[exercises."dumbbell-hip-thrust"]
+auto_pick_tier = "mainstream"
+extra_equipment = ["adjustable_bench"]
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 90
+fatigue_cost = 1.0
+
+[exercises."back-extension"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.75
+
+[exercises."kettlebell-swing"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 75
+fatigue_cost = 0.95
+
+[exercises."cable-pull-through"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 75
+fatigue_cost = 0.85
+
+# ── Calves / Core (7) ────────────────────────────────────────────────────────
+
+[exercises."standing-calf-raise"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.5
+
+[exercises."seated-calf-raise"]
+auto_pick_tier = "mainstream"
 default_sets = 3
 default_rep_min = 12
 default_rep_max = 20
 default_rest_sec = 60
+fatigue_cost = 0.5
+
+[exercises."dumbbell-calf-raise"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 20
+default_rest_sec = 60
+fatigue_cost = 0.5
+
+[exercises."machine-calf-raise"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.5
+
+[exercises."hanging-leg-raise"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 10
+default_rep_max = 15
+default_rest_sec = 60
+fatigue_cost = 0.6
+
+[exercises."cable-crunch"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 12
+default_rep_max = 18
+default_rest_sec = 60
+fatigue_cost = 0.55
+
+[exercises."ab-wheel-rollout"]
+auto_pick_tier = "mainstream"
+default_sets = 3
+default_rep_min = 8
+default_rep_max = 12
+default_rest_sec = 75
+fatigue_cost = 0.75

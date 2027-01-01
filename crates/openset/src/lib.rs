@@ -1,9 +1,18 @@
 //! Lossless OpenSet v1 JSON (https://openset.dev) import/export adapter
-//! covering both progressive-overload strength blocks and cardio/conditioning sessions.
+//! covering both progressive-overload strength blocks, cardio/conditioning sessions,
+//! and multi-session workout history bundles.
+
+pub mod history;
 
 use anyset_domain::{ExerciseBlock, ExecutionMode, SetKind, WorkoutSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use history::{
+    BuiltHistoryImportBatch, ExerciseMatch, HistoryImportPreview, ParsedOpenSetHistory,
+    build_history_import_batch, classify_exercise_ref, parse_openset_history_json,
+    resolve_exercise_mappings,
+};
 
 #[derive(Debug, Error)]
 pub enum OpenSetError {
@@ -20,6 +29,10 @@ pub struct OpenSetWorkoutDoc {
     pub doc_type: String,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
     pub blocks: Vec<OpenSetBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_anyset_location_id: Option<String>,
@@ -63,6 +76,8 @@ pub struct OpenSetEntry {
     pub watts: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calories: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
 }
 
 pub fn execution_mode_to_openset(mode: ExecutionMode) -> &'static str {
@@ -140,6 +155,7 @@ pub fn export_workout(
                         pace_sec_per_km: pace,
                         watts: s.actual_watts,
                         calories: s.actual_calories,
+                        completed_at: s.completed_at.map(history::format_iso_utc),
                     }
                 })
                 .collect();
@@ -156,11 +172,24 @@ pub fn export_workout(
         })
         .collect();
 
+    let started_at = sets
+        .iter()
+        .filter_map(|s| s.completed_at)
+        .min()
+        .map(history::format_iso_utc);
+    let ended_at = sets
+        .iter()
+        .filter_map(|s| s.completed_at)
+        .max()
+        .map(history::format_iso_utc);
+
     OpenSetWorkoutDoc {
         openset_version: "1.0".into(),
         doc_type: "workout".into(),
         id: session_id.into(),
         name: name.into(),
+        started_at,
+        ended_at,
         blocks: os_blocks,
         x_anyset_location_id: location_id.map(str::to_string),
     }
@@ -221,7 +250,10 @@ pub fn import_workout_json(raw: &str) -> Result<(Vec<ExerciseBlock>, Vec<Workout
                 actual_calories: s.calories,
                 actual_rpe: s.rpe,
                 actual_rest_sec: None,
-                completed_at: None,
+                completed_at: s
+                    .completed_at
+                    .as_deref()
+                    .and_then(history::parse_iso_or_epoch_str),
             });
         }
     }
@@ -335,5 +367,116 @@ mod tests {
         assert_eq!(re_sets.len(), 2);
         assert_eq!(re_sets[1].actual_distance_m, Some(50.0));
         assert_eq!(re_sets[1].actual_weight_lb, Some(335.0));
+    }
+
+    #[test]
+    fn round_trips_emom_amrap_caps_and_erg_watts_calories() {
+        let blocks = vec![
+            ExerciseBlock {
+                id: "blk-emom".into(),
+                session_id: "sess-cond".into(),
+                block_order: 0,
+                execution_mode: ExecutionMode::Emom,
+                group_label: Some("EMOM".into()),
+                group_slot: None,
+                transition_sec: None,
+                planned_exercise_id: "burpees".into(),
+                cap_adaptation: None,
+                tempo_cue: None,
+                burst_target_count: None,
+                block_time_cap_sec: Some(180),
+                rest_between_sets_sec: 0,
+                intra_set_rest_sec: None,
+            },
+            ExerciseBlock {
+                id: "blk-amrap".into(),
+                session_id: "sess-cond".into(),
+                block_order: 1,
+                execution_mode: ExecutionMode::Amrap,
+                group_label: Some("AMRAP".into()),
+                group_slot: None,
+                transition_sec: None,
+                planned_exercise_id: "rowing-machine".into(),
+                cap_adaptation: None,
+                tempo_cue: None,
+                burst_target_count: None,
+                block_time_cap_sec: Some(600),
+                rest_between_sets_sec: 0,
+                intra_set_rest_sec: None,
+            },
+        ];
+
+        let sets = vec![
+            WorkoutSet {
+                id: "s-emom-1".into(),
+                block_id: "blk-emom".into(),
+                exercise_id: "burpees".into(),
+                set_index: 0,
+                set_kind: SetKind::Station,
+                target_weight_lb: None,
+                target_reps_min: None,
+                target_reps_max: None,
+                target_rir: None,
+                actual_weight_lb: None,
+                actual_reps: None,
+                actual_rir: None,
+                target_distance_m: None,
+                target_duration_sec: Some(45.0),
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: Some(42.0),
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: Some(8.0),
+                actual_rest_sec: None,
+                completed_at: Some(2000),
+            },
+            WorkoutSet {
+                id: "s-erg-1".into(),
+                block_id: "blk-amrap".into(),
+                exercise_id: "rowing-machine".into(),
+                set_index: 0,
+                set_kind: SetKind::Station,
+                target_weight_lb: None,
+                target_reps_min: None,
+                target_reps_max: None,
+                target_rir: None,
+                actual_weight_lb: None,
+                actual_reps: None,
+                actual_rir: None,
+                target_distance_m: Some(1000.0),
+                target_duration_sec: Some(240.0),
+                target_pace_sec_per_km: None,
+                actual_distance_m: Some(1000.0),
+                actual_duration_sec: Some(235.0),
+                actual_pace_sec_per_km: Some(235.0),
+                actual_watts: Some(215.0),
+                actual_calories: Some(58.0),
+                actual_rpe: Some(8.5),
+                actual_rest_sec: None,
+                completed_at: Some(2400),
+            },
+        ];
+
+        let doc = export_workout("sess-cond", "EMOM + Erg AMRAP", Some("loc-gym"), &blocks, &sets);
+        assert_eq!(doc.blocks[0].execution_mode, "EMOM");
+        assert_eq!(doc.blocks[0].time_cap_sec, Some(180));
+        assert_eq!(doc.blocks[1].execution_mode, "AMRAP");
+        assert_eq!(doc.blocks[1].time_cap_sec, Some(600));
+        assert!(doc.blocks[1].sets[0].dimensions.contains(&"watts".to_string()));
+        assert!(doc.blocks[1].sets[0].dimensions.contains(&"calories".to_string()));
+        assert_eq!(doc.blocks[1].sets[0].watts, Some(215.0));
+        assert_eq!(doc.blocks[1].sets[0].calories, Some(58.0));
+
+        let json = serde_json::to_string_pretty(&doc).unwrap();
+        let (re_blocks, re_sets) = import_workout_json(&json).unwrap();
+        assert_eq!(re_blocks[0].execution_mode, ExecutionMode::Emom);
+        assert_eq!(re_blocks[0].block_time_cap_sec, Some(180));
+        assert_eq!(re_blocks[1].execution_mode, ExecutionMode::Amrap);
+        assert_eq!(re_blocks[1].block_time_cap_sec, Some(600));
+        assert_eq!(re_sets[1].actual_distance_m, Some(1000.0));
+        assert_eq!(re_sets[1].actual_watts, Some(215.0));
+        assert_eq!(re_sets[1].actual_calories, Some(58.0));
     }
 }

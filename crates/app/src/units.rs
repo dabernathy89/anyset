@@ -109,6 +109,38 @@ impl UnitPrefs {
         format_weight_with_unit(lb, self.weight)
     }
 
+    pub fn format_e1rm(&self, e1rm_lb: f32) -> String {
+        match self.weight {
+            WeightUnit::Lb => format!("{} lb", e1rm_lb.round().max(0.0) as i32),
+            WeightUnit::Kg => format_weight_with_unit(e1rm_lb.max(0.0), WeightUnit::Kg),
+        }
+    }
+
+    pub fn format_delta(&self, delta_lb: f32) -> String {
+        match self.weight {
+            WeightUnit::Lb => {
+                let r = delta_lb.round() as i32;
+                if r == 0 {
+                    "0 lb".into()
+                } else if r > 0 {
+                    format!("+{r} lb")
+                } else {
+                    format!("\u{2212}{} lb", -r)
+                }
+            }
+            WeightUnit::Kg => {
+                let kg = ((delta_lb / LB_PER_KG) * 2.0).round() / 2.0;
+                if kg.abs() < 0.05 {
+                    "0 kg".into()
+                } else if kg > 0.0 {
+                    format!("+{} kg", format_clean_num(kg))
+                } else {
+                    format!("\u{2212}{} kg", format_clean_num(-kg))
+                }
+            }
+        }
+    }
+
     pub fn display_weight(&self, lb: f32) -> f32 {
         display_weight(lb, self.weight)
     }
