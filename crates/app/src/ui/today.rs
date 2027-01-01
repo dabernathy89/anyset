@@ -5,13 +5,14 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    Overlay, State, execution_mode_badge, format_finish_clock, format_lb, is_conditioning_mode,
-    short_unit_label, split_label,
+    Overlay, State, WorkoutPhase, execution_mode_badge, format_finish_clock, format_lb,
+    format_mmss, format_relative_age, is_conditioning_mode, short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
-    ICON_SWAP, KEYCAP_LIP, ORANGE_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, SUPERSET_VIOLET,
-    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, mono, recovery_gauge, sans,
+    ICON_SWAP, KEYCAP_LIP, ORANGE_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_FATIGUED,
+    SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
+    primary_cta, recovery_gauge, sans,
 };
 
 const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
@@ -83,23 +84,24 @@ fn duration_keycap(mins: u16, active: bool) -> El {
 
 pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
-    let next_min_ms = ((now_ms / 60_000) + 1) * 60_000;
-    cx.wake_at_unix(next_min_ms);
+    if s.active.is_some() {
+        let next_sec_ms = ((now_ms / 1000) + 1) * 1000;
+        cx.wake_at_unix(next_sec_ms);
+    } else {
+        let next_min_ms = ((now_ms / 60_000) + 1) * 60_000;
+        cx.wake_at_unix(next_min_ms);
+    }
     let offset_sec = s.platform.local_utc_offset_sec(now_ms / 1000);
     let finish_hhmm = format_finish_clock(now_ms, s.plan.estimated_duration_min, offset_sec);
-
     let loc_name = s
         .active_location()
         .map(|l| l.name.as_str())
         .unwrap_or("Home Gym");
     let eq_count = s.available_equipment_count();
 
-    let pending = s.pending_outbox_count();
     let sync_label = match &s.sync_status {
         crate::app::SyncStatus::Syncing => "Sync…".to_string(),
-        crate::app::SyncStatus::Synced { .. } if pending == 0 => "Sync ✓".to_string(),
-        _ if pending > 0 => format!("Sync ({pending})"),
-        _ => "Sync".to_string(),
+        _ => "Settings".to_string(),
     };
 
     let top_bar = row()
@@ -141,7 +143,9 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let is_overridden = s.plan.chosen_split != s.plan.recommended_split;
-    let rec_tag = if is_overridden {
+    let rec_tag = if s.active.is_some() {
+        "NEXT WORKOUT".to_string()
+    } else if is_overridden {
         format!(
             "OVERRIDE · REC: {}",
             split_label(s.plan.recommended_split).to_uppercase()
@@ -211,6 +215,66 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .color(Color::srgb(TEXT_SECONDARY))
                 .wrap(),
         );
+
+    // Shown when returning after 15+ days off, while loads are reduced for re-entry
+    let reacclimation_banner = s
+        .plan
+        .reacclimation_notice
+        .filter(|_| !s.reacclimation_dismissed)
+        .map(|notice| {
+            col()
+                .key("today_reacclimation_banner")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            text(format!("RE-ACCLIMATION · {} DAYS OFF", notice.days_inactive))
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(SOLAR_YELLOW))
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} days since last session · Working loads scaled −{}% for re-entry",
+                                notice.days_inactive, notice.load_reduction_pct
+                            ))
+                            .font(sans(13.0, 400.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            keycap("reacclimation_keep_btn", "Keep Re-Entry", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(|st: &mut State, tx: &mut Tx| {
+                                    st.keep_reentry_loads(tx);
+                                }),
+                        )
+                        .child(
+                            keycap("reacclimation_full_load_btn", "Use Full Load", false, 48.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(8.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.use_full_load_reacclimation(now_ms, tx);
+                                }),
+                        ),
+                )
+        });
 
     // Compact 4-row muscle recovery gauges
     let gauge_muscles = [
@@ -301,24 +365,32 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 }
             } else if ex.display_setting_lb > 0.0 {
                 format!(
-                    "{}×{}-{} @ {} {unit}",
+                    "{}×{}-{} @ {} {unit} · {} RIR",
                     block.sets,
                     ex.reps_min,
                     ex.reps_max,
-                    format_lb(ex.display_setting_lb)
+                    format_lb(ex.display_setting_lb),
+                    format_lb(ex.target_rir)
                 )
             } else {
-                format!("{}×{}-{} reps", block.sets, ex.reps_min, ex.reps_max)
+                format!(
+                    "{}×{}-{} reps · {} RIR",
+                    block.sets,
+                    ex.reps_min,
+                    ex.reps_max,
+                    format_lb(ex.target_rir)
+                )
             };
             let cap_note = if is_conditioning_mode(block.execution_mode) {
                 None
             } else {
                 ex.cap_adaptation.as_ref().map(|c| {
                     format!(
-                        "Capped at {} — {}-{} reps",
+                        "Capped at {} — {}-{} reps · {} RIR",
                         format_lb(c.capped_setting_lb),
                         c.adapted_reps.0,
-                        c.adapted_reps.1
+                        c.adapted_reps.1,
+                        format_lb(ex.target_rir)
                     )
                 })
             };
@@ -375,7 +447,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                 st.open_planned_exercise_info(b_idx, s_idx, tx);
                             }),
                         )
-                        .child(
+                        .children(s.active.is_none().then(|| {
                             icon_keycap(
                                 format!("today_swap_{b_idx}_{s_idx}"),
                                 &ICON_SWAP,
@@ -389,12 +461,37 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                     slot_idx: s_idx,
                                 };
                                 tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                            }),
-                        ),
+                            })
+                        })),
                 );
             card = card.child(row_el);
         }
         plan_rows = plan_rows.child(card);
+    }
+
+    if let Some(cap_note) = &s.plan.volume_cap_note {
+        plan_rows = plan_rows.child(
+            col()
+                .key("today_volume_cap_note")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("VOLUME CAP")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    text(cap_note.clone())
+                        .font(mono(11.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
     }
 
     // Optional session blocks budgeted inside target duration (Warm-up, Plyo, Cardio, Stretch)
@@ -530,74 +627,249 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
+    // Active workout banner (when paused on Today or recovered on cold launch)
+    let active_banner_and_cta: Option<(El, String)> = s.active.as_ref().map(|active| {
+        let elapsed_sec = ((now_ms - active.started_at_ms) / 1000).max(0);
+        let logged_count = active.all_session_sets.len();
+        let sets_word = if logged_count == 1 { "set" } else { "sets" };
+        let cur_blk = (active.block_idx + 1).min(active.blocks.len().max(1));
+        let total_blk = active.blocks.len().max(1);
+
+        let stale = active.is_stale(now_ms);
+        let phase_badge: Option<(String, u32)> = match active.phase {
+            _ if stale => None,
+            WorkoutPhase::LongRest => {
+                let rest_elapsed = ((now_ms - active.rest_started_at_ms) / 1000) as i32;
+                let rem_sec = active.rest_duration_sec - rest_elapsed;
+                if rem_sec < 0 {
+                    Some((
+                        format!("OVER +{}", format_mmss((-rem_sec) as i64)),
+                        TEXT_PRIMARY,
+                    ))
+                } else {
+                    Some((format!("REST {}", format_mmss(rem_sec as i64)), SIGNAL_TEAL))
+                }
+            }
+            WorkoutPhase::ShortPause => {
+                let rest_elapsed = ((now_ms - active.rest_started_at_ms) / 1000) as i32;
+                let rem_sec = (active.rest_duration_sec - rest_elapsed).max(0);
+                Some((format!("PAUSE {rem_sec}s"), SOLAR_YELLOW))
+            }
+            WorkoutPhase::ActiveSet => None,
+        };
+
+        let status_note: Option<String> = if stale {
+            Some(format!(
+                "Last active: {}",
+                format_relative_age(active.last_activity_ms() / 1000, now_ms / 1000)
+            ))
+        } else if s.active_recovered {
+            Some("Recovered after restart · Your logged sets are safe".to_string())
+        } else {
+            None
+        };
+
+        let mut line1 = row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(if stale {
+                    "UNFINISHED WORKOUT".to_string()
+                } else {
+                    format!("WORKOUT IN PROGRESS · {}", format_mmss(elapsed_sec))
+                })
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(SAFETY_ORANGE))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            );
+        if let Some((badge_text, badge_color)) = &phase_badge {
+            line1 = line1.child(
+                text(badge_text.clone())
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(*badge_color)),
+            );
+        }
+
+        let mut banner = col()
+            .key("today_resume_banner")
+            .w_full()
+            .px(12.0)
+            .py(12.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+            .child(line1)
+            .child(
+                text(format!(
+                    "{} · Block {cur_blk} of {total_blk} · {logged_count} {sets_word} logged",
+                    split_label(active.split_kind)
+                ))
+                .font(sans(15.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .wrap(),
+            );
+
+        if let Some(note) = status_note {
+            banner = banner.child(
+                text(note)
+                    .font(mono(11.0, 500.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            );
+        }
+
+        let actions = row()
+            .w_full()
+            .gap(8.0)
+            .pt(2.0)
+            .child(
+                keycap("today_finish_active_btn", "Finish / Save", false, 48.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.finalize_workout(now_ms, tx);
+                    }),
+            )
+            .child(
+                el().key("today_discard_active_btn")
+                    .role("button")
+                    .label("Discard active workout")
+                    .focusable(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(48.0)
+                    .px(12.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_KEYCAP))
+                    .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                    .center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.request_discard_active_workout(now_ms, tx);
+                    })
+                    .child(
+                        text("Discard")
+                            .font(sans(14.0, 700.0))
+                            .color(Color::srgb(STATE_FATIGUED)),
+                    ),
+            );
+        banner = banner.child(actions);
+
+        let cta_label = match phase_badge {
+            _ if stale => "RESUME WORKOUT".to_string(),
+            Some((badge, _)) => format!("RESUME  —  {badge}"),
+            None => format!("RESUME WORKOUT  —  {}", format_mmss(elapsed_sec)),
+        };
+        (banner, cta_label)
+    });
+
     // Scrollable middle region
-    let scroll_body = col()
+    let mut scroll_body = col()
         .key("today_scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(10.0)
-        .scroll(ScrollSpec::default())
-        .child(hero_header)
-        .child(gauges)
+        .scroll(ScrollSpec::default());
+
+    let mut resume_cta_label: Option<String> = None;
+    if let Some((banner, cta)) = active_banner_and_cta {
+        scroll_body = scroll_body.child(banner);
+        resume_cta_label = Some(cta);
+    }
+
+    scroll_body = scroll_body.child(hero_header.key("today_hero_header"));
+    // The re-entry choice is about starting a workout, so it waits until none is running.
+    if let Some(banner) = reacclimation_banner.filter(|_| s.active.is_none()) {
+        scroll_body = scroll_body.child(banner);
+    }
+    scroll_body = scroll_body
+        .child(gauges.key("today_gauges"))
         .child(
-            text("TODAY'S PLAN")
+            text(if s.active.is_some() { "NEXT PLAN" } else { "TODAY'S PLAN" })
+                .key("today_plan_heading")
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
-        .child(plan_rows)
-        .child(toggles)
+        .child(plan_rows.key("today_plan_rows"))
+        .child(toggles.key("today_toggles"));
+
+    if s.active.is_some() {
+        scroll_body = scroll_body.child(
+            text("Changes here apply to your next workout, not the one in progress.")
+                .key("today_active_preview_note")
+                .font(mono(11.0, 500.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    }
+
+    scroll_body = scroll_body
         .child(
             text("OVERRIDE SPLIT")
+                .key("today_override_heading")
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
-        .child(split_section)
+        .child(split_section.key("today_split_section"))
         .child(
             text("TIME BUDGET")
+                .key("today_time_budget_heading")
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
-        .child(dur_row)
+        .child(dur_row.key("today_dur_row"))
         .child(
             text("Exercise data by RepDB (repdb.co)")
+                .key("today_repdb_attribution")
                 .font(mono(11.0, 400.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         );
 
-    let has_blocks = !s.plan.blocks.is_empty();
-    let cta_label = if has_blocks {
-        format!(
-            "START {} — DONE BY {finish_hhmm}",
-            split_label(s.plan.chosen_split).to_uppercase()
-        )
+    let start_btn = if let Some(cta_label) = resume_cta_label {
+        primary_cta("resume_workout_btn", cta_label, false)
+            .on_press(move |st: &mut State, tx: &mut Tx| st.resume_active_workout(now_ms, tx))
+    } else if s.plan.blocks.is_empty() && s.plan.volume_cap_note.is_some() {
+        primary_cta("start_workout_btn", "WEEKLY TARGETS MET", true)
+            .on_press(move |st: &mut State, tx: &mut Tx| st.start_workout(now_ms, tx))
     } else {
-        "OPEN EQUIPMENT".to_string()
+        let has_blocks = !s.plan.blocks.is_empty();
+        let cta_label = if has_blocks {
+            format!(
+                "START {} — DONE BY {finish_hhmm}",
+                split_label(s.plan.chosen_split).to_uppercase()
+            )
+        } else {
+            "OPEN EQUIPMENT".to_string()
+        };
+        el().key("start_workout_btn")
+            .role("button")
+            .label(cta_label.clone())
+            .focusable(true)
+            .w_full()
+            .h(70.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(Color::srgb(SAFETY_ORANGE))
+            .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(ORANGE_LIP))
+            .center()
+            .child(
+                text(cta_label)
+                    .font(mono(14.0, 700.0))
+                    .color(Color::srgb(BG_CANVAS)),
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                if st.plan.blocks.is_empty() {
+                    st.open_equipment_manager(tx);
+                } else {
+                    st.start_workout(now_ms, tx);
+                }
+            })
     };
-    let start_btn = el()
-        .key("start_workout_btn")
-        .role("button")
-        .label(cta_label.clone())
-        .focusable(true)
-        .w_full()
-        .h(70.0)
-        .px(10.0)
-        .radius(8.0)
-        .fill(Color::srgb(SAFETY_ORANGE))
-        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(ORANGE_LIP))
-        .center()
-        .child(
-            text(cta_label)
-                .font(mono(14.0, 700.0))
-                .color(Color::srgb(BG_CANVAS)),
-        )
-        .on_press(move |st: &mut State, tx: &mut Tx| {
-            if st.plan.blocks.is_empty() {
-                st.open_equipment_manager(tx);
-            } else {
-                st.start_workout(now_ms, tx);
-            }
-        });
 
     col()
         .key("today_screen")

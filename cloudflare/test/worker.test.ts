@@ -8,7 +8,7 @@ import {
   type DecisionsRunner,
 } from "../src/gemini-decisions";
 import { createWorkerHandler } from "../src/index";
-import type { SnapshotResponse, SyncResponse } from "../src/schema";
+import type { SnapshotResponse, SyncOpRpc, SyncResponse } from "../src/schema";
 
 describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
   it("responds to /health", async () => {
@@ -155,6 +155,51 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
     expect(snap.workout_sets).toHaveLength(2);
     expect(snap.workout_sets[0]?.exercise_id).toBe("db-bench-press");
     expect(snap.workout_sets[1]?.exercise_id).toBe("dumbbell-floor-press");
+  });
+
+  it("removes a deleted session's rows and relays the deletes to other devices", async () => {
+    const stub = env.USER_LIFTING_DO.getByName("user-delete-session");
+    const op = (entity_type: SyncOpRpc["entity_type"], action: SyncOpRpc["action"], payload: object) => ({
+      op_id: crypto.randomUUID(),
+      client_id: "phone",
+      entity_type,
+      action,
+      created_at: 1000,
+      payload_json: JSON.stringify(payload),
+    });
+
+    await stub.syncOps({
+      client_id: "phone",
+      last_seq: 0,
+      ops: [
+        op("workout_session", "upsert", { id: "sess-1", location_id: "loc-1" }),
+        op("exercise_block", "upsert", {
+          id: "blk-1",
+          session_id: "sess-1",
+          planned_exercise_id: "db-bench-press",
+        }),
+        op("workout_set", "upsert", {
+          id: "set-1",
+          block_id: "blk-1",
+          exercise_id: "db-bench-press",
+        }),
+      ],
+    });
+    // The ops LocalStore::delete_workout_session queues, in order
+    const deletes = [
+      op("workout_set", "delete", { id: "set-1" }),
+      op("exercise_block", "delete", { id: "blk-1" }),
+      op("workout_session", "delete", { id: "sess-1" }),
+    ];
+    await stub.syncOps({ client_id: "phone", last_seq: 3, ops: deletes });
+
+    const snap = await stub.getSnapshot();
+    expect(snap.workout_sessions).toHaveLength(0);
+    expect(snap.exercise_blocks).toHaveLength(0);
+    expect(snap.workout_sets).toHaveLength(0);
+
+    const tablet = await stub.syncOps({ client_id: "tablet", last_seq: 3, ops: [] });
+    expect(tablet.new_ops.map((o) => o.op_id)).toEqual(deletes.map((o) => o.op_id));
   });
 
   it("isolates Durable Object instances per user", async () => {
