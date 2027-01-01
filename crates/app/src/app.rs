@@ -8735,6 +8735,57 @@ mod tests {
         assert_eq!(rt.state.overlay, Overlay::Lookahead);
         assert!(rt.find("la_swap_0").is_some());
 
+        // If a superset block exists in the queue, both A1 (slot 0) and A2 (slot 1) have independent Info + Swap buttons
+        if let Some(ss_idx) = rt
+            .state
+            .active
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .position(|b| b.slots.len() > 1)
+        {
+            assert!(rt.find(&format!("la_info_{ss_idx}_0")).is_some());
+            assert!(rt.find(&format!("la_swap_{ss_idx}_0")).is_some());
+            assert!(rt.find(&format!("la_info_{ss_idx}_1")).is_some());
+            assert!(rt.find(&format!("la_swap_{ss_idx}_1")).is_some());
+
+            // Scroll the Lookahead queue slightly if A2 is near the bottom edge
+            for step in 0..4 {
+                if let Some((_, y)) = rt.find(&format!("la_info_{ss_idx}_1")) {
+                    if (380.0..=760.0).contains(&y) {
+                        break;
+                    }
+                }
+                rt.wheel(206.0, 560.0, -200.0);
+                rt.frame(0.372 + step as f64 * 0.004);
+            }
+            tap(&mut rt, &format!("la_info_{ss_idx}_1"), 0.39);
+            assert!(matches!(
+                rt.state.overlay,
+                Overlay::Info {
+                    block_idx: Some(b),
+                    slot_idx: Some(1),
+                    return_to: InfoReturn::Lookahead,
+                    ..
+                } if b == ss_idx
+            ));
+            tap(&mut rt, "overlay_close_btn", 0.395);
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
+
+            tap(&mut rt, &format!("la_swap_{ss_idx}_1"), 0.398);
+            assert_eq!(
+                rt.state.overlay,
+                Overlay::Swap {
+                    block_idx: ss_idx,
+                    slot_idx: 1,
+                }
+            );
+            tap(&mut rt, "overlay_close_btn", 0.399);
+            tap(&mut rt, "up_next_dock", 0.3995);
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        }
+
         // Close Lookahead -> active set still shows updated total_rounds
         tap(&mut rt, "overlay_close_btn", 0.4);
         assert_eq!(rt.state.overlay, Overlay::None);

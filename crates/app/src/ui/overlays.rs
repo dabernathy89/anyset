@@ -282,6 +282,7 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             )
         };
 
+        let is_multi_slot = blk.slots.len() > 1;
         let mut row_card = col()
             .key(format!("lookahead_blk_{idx}"))
             .w_full()
@@ -299,8 +300,118 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 } else {
                     BORDER_HAIRLINE
                 }),
-            )
-            .child(
+            );
+
+        if is_multi_slot {
+            let group_tag = blk
+                .group_label
+                .as_deref()
+                .map(|g| format!("SUPERSET {g}"))
+                .unwrap_or_else(|| "SUPERSET".to_string());
+            row_card = row_card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(group_tag)
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(SUPERSET_VIOLET)),
+                    )
+                    .child(
+                        text(status)
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(if is_cur {
+                                SAFETY_ORANGE
+                            } else {
+                                TEXT_SECONDARY
+                            })),
+                    ),
+            );
+
+            for (s_idx, sl) in blk.slots.iter().enumerate() {
+                let slot_ex_id = sl.exercise_id.clone();
+                let slot_name = names
+                    .get(s_idx)
+                    .cloned()
+                    .unwrap_or_else(|| sl.exercise_id.clone());
+                let slot_badge = blk
+                    .group_label
+                    .as_deref()
+                    .map(|g| format!("{g}{}", s_idx + 1))
+                    .unwrap_or_else(|| format!("{}", s_idx + 1));
+
+                let mut slot_row = row()
+                    .key(format!("lookahead_blk_{idx}_slot_{s_idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(slot_badge)
+                                    .font(mono(10.0, 700.0))
+                                    .color(Color::srgb(SUPERSET_VIOLET)),
+                            )
+                            .child(
+                                text(slot_name.clone())
+                                    .font(sans(14.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            ),
+                    );
+
+                if !blk.completed {
+                    slot_row = slot_row.child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                icon_keycap(
+                                    format!("la_info_{idx}_{s_idx}"),
+                                    &ICON_INFO,
+                                    format!("Info for {slot_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.open_exercise_info(
+                                        slot_ex_id.clone(),
+                                        Some(idx),
+                                        Some(s_idx),
+                                        InfoReturn::Lookahead,
+                                        tx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                icon_keycap(
+                                    format!("la_swap_{idx}_{s_idx}"),
+                                    &ICON_SWAP,
+                                    format!("Swap {slot_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.overlay = Overlay::Swap {
+                                        block_idx: idx,
+                                        slot_idx: s_idx,
+                                    };
+                                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                                }),
+                            ),
+                    );
+                }
+
+                row_card = row_card.child(slot_row);
+            }
+        } else {
+            row_card = row_card.child(
                 col()
                     .w_full()
                     .min_w(0.0)
@@ -322,6 +433,7 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                             .wrap(),
                     ),
             );
+        }
 
         if !blk.completed {
             let min_rounds = block_min_rounds(blk);
@@ -383,76 +495,96 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                         })),
                 );
 
-            let first_ex_id = blk
-                .slots
-                .first()
-                .map(|sl| sl.exercise_id.clone())
-                .unwrap_or_default();
-            let first_ex_name = names
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "exercise".to_string());
+            let stepper = row()
+                .gap(6.0)
+                .items_center()
+                .child(dec_btn)
+                .child(
+                    text(format!("{} {unit_word}", blk.total_rounds))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .min_w(54.0)
+                        .align(Align::Center),
+                )
+                .child(inc_btn);
 
-            row_card = row_card.child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .items_center()
-                            .child(dec_btn)
-                            .child(
-                                text(format!("{} {unit_word}", blk.total_rounds))
-                                    .font(mono(13.0, 700.0))
-                                    .color(Color::srgb(TEXT_PRIMARY))
-                                    .min_w(54.0)
-                                    .align(Align::Center),
-                            )
-                            .child(inc_btn),
-                    )
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .items_center()
-                            .child(
-                                icon_keycap(
-                                    format!("la_info_{idx}"),
-                                    &ICON_INFO,
-                                    format!("Info for {first_ex_name}"),
-                                    48.0,
-                                    20.0,
+            if is_multi_slot {
+                row_card = row_card.child(
+                    row()
+                        .w_full()
+                        .pt(6.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(stepper)
+                        .child(
+                            text("SHARED ROUNDS")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+            } else {
+                let first_ex_id = blk
+                    .slots
+                    .first()
+                    .map(|sl| sl.exercise_id.clone())
+                    .unwrap_or_default();
+                let first_ex_name = names
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "exercise".to_string());
+
+                row_card = row_card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(stepper)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    icon_keycap(
+                                        format!("la_info_{idx}"),
+                                        &ICON_INFO,
+                                        format!("Info for {first_ex_name}"),
+                                        48.0,
+                                        20.0,
+                                    )
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.open_exercise_info(
+                                            first_ex_id.clone(),
+                                            Some(idx),
+                                            Some(0),
+                                            InfoReturn::Lookahead,
+                                            tx,
+                                        );
+                                    }),
                                 )
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.open_exercise_info(
-                                        first_ex_id.clone(),
-                                        Some(idx),
-                                        Some(0),
-                                        InfoReturn::Lookahead,
-                                        tx,
-                                    );
-                                }),
-                            )
-                            .child(
-                                icon_keycap(
-                                    format!("la_swap_{idx}"),
-                                    &ICON_SWAP,
-                                    format!("Swap {first_ex_name}"),
-                                    48.0,
-                                    20.0,
-                                )
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.overlay = Overlay::Swap {
-                                        block_idx: idx,
-                                        slot_idx: 0,
-                                    };
-                                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                                }),
-                            ),
-                    ),
-            );
+                                .child(
+                                    icon_keycap(
+                                        format!("la_swap_{idx}"),
+                                        &ICON_SWAP,
+                                        format!("Swap {first_ex_name}"),
+                                        48.0,
+                                        20.0,
+                                    )
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.overlay = Overlay::Swap {
+                                            block_idx: idx,
+                                            slot_idx: 0,
+                                        };
+                                        tx.haptic(rune::Haptic::Impact(
+                                            rune::ImpactStrength::Light,
+                                        ));
+                                    }),
+                                ),
+                        ),
+                );
+            }
         }
         queue = queue.child(row_card);
     }
