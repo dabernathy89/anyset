@@ -21,6 +21,14 @@ pub struct PrescribedExercise {
     pub use_myo_reps: bool,
     pub suggested_band_boost_lb: Option<f32>,
     pub tempo_cue: Option<String>,
+    /// Best recent e1RM (after any detraining re-acclimation factor).
+    pub working_e1rm_lb: Option<f32>,
+    /// All-time best e1RM across full strength history.
+    pub all_time_pr_lb: Option<f32>,
+    /// Percentage reduction applied for detraining re-acclimation (e.g. `5` = `-5%`).
+    pub reacclimation_pct: Option<u8>,
+    /// Human-readable double-progression cue when applicable.
+    pub progression_cue: Option<String>,
 }
 
 /// Formats a 4-digit eccentric-pause-concentric-top tempo code (e.g. `"3-1-1-0"`)
@@ -105,6 +113,10 @@ pub fn prescribe_exercise(
             use_myo_reps: false,
             suggested_band_boost_lb: None,
             tempo_cue: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     };
 
@@ -129,6 +141,10 @@ pub fn prescribe_exercise(
             use_myo_reps: false,
             suggested_band_boost_lb: None,
             tempo_cue: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -148,6 +164,10 @@ pub fn prescribe_exercise(
             use_myo_reps: false,
             suggested_band_boost_lb: None,
             tempo_cue: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -222,6 +242,10 @@ pub fn prescribe_exercise(
         use_myo_reps,
         suggested_band_boost_lb,
         tempo_cue,
+        working_e1rm_lb: None,
+        all_time_pr_lb: None,
+        reacclimation_pct: None,
+        progression_cue: None,
     }
 }
 
