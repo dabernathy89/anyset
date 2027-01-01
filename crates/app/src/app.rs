@@ -2543,32 +2543,6 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_last_logged_reps(&mut self, delta: i16, now_ms: i64, tx: &mut Tx) {
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        let (Some(set_id), Some(b_idx)) = (
-            active.last_logged_set_id.clone(),
-            active.last_logged_block_idx,
-        ) else {
-            return;
-        };
-        let Some(blk) = active.blocks.get_mut(b_idx) else {
-            return;
-        };
-        let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) else {
-            return;
-        };
-        let updated_reps = (row.reps as i16 + delta).clamp(1, 60) as u16;
-        row.reps = updated_reps;
-        let now_sec = now_ms / 1000;
-        if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
-            ws.actual_reps = Some(updated_reps);
-            let _ = self.store.upsert_workout_set(ws, now_sec);
-        }
-        tx.haptic(Haptic::Selection);
-    }
-
     pub fn undo_last_logged_set(&mut self, now_ms: i64, tx: &mut Tx) {
         let undone_opt = {
             let Some(active) = &mut self.active else {
@@ -5563,13 +5537,10 @@ mod tests {
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
         assert_eq!(rt.state.store.list_sets_for_block(&block_id).unwrap().len(), 1);
 
-        // Narrow 360dp bounds check for Long Rest correction row
+        // Narrow 360dp bounds check for Long Rest last-set row (Edit icon only — no inline rep/undo controls)
         for key in [
             "rest_last_set_bar",
             "rest_edit_last_set_btn",
-            "rest_reps_dec",
-            "rest_reps_inc",
-            "rest_undo_set_btn",
             "rir_set_0",
             "rir_set_3",
             "up_next_dock",
@@ -5580,14 +5551,25 @@ mod tests {
                 "{key} overflowed 360x800 viewport: rect={r:?}"
             );
         }
+        assert!(rt.find("rest_reps_dec").is_none());
+        assert!(rt.find("rest_reps_inc").is_none());
+        assert!(rt.find("rest_undo_set_btn").is_none());
 
-        // Increment last set reps during Long Rest -> persisted to SQLite
-        tap(&mut rt, "rest_reps_inc", 0.3);
+        // Tap Edit icon during Long Rest -> opens the same Edit Logged Set bottom sheet, increments reps & saves
+        tap(&mut rt, "rest_edit_last_set_btn", 0.25);
+        assert!(matches!(rt.state.overlay, Overlay::EditLoggedSet { .. }));
+        tap(&mut rt, "edit_set_reps_inc", 0.3);
+        tap(&mut rt, "edit_set_save_btn", 0.35);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
         let sets_after_inc = rt.state.store.list_sets_for_block(&block_id).unwrap();
         assert_eq!(sets_after_inc[0].actual_reps, Some(orig_reps + 1));
 
-        // Undo last logged set -> deletes from SQLite, returns to ActiveSet with inputs restored
-        tap(&mut rt, "rest_undo_set_btn", 0.4);
+        // Open Edit sheet again during Long Rest and tap DELETE SET -> cancels rest and restores ActiveSet inputs
+        tap(&mut rt, "rest_edit_last_set_btn", 0.38);
+        assert!(matches!(rt.state.overlay, Overlay::EditLoggedSet { .. }));
+        tap(&mut rt, "edit_set_delete_btn", 0.42);
+        assert_eq!(rt.state.overlay, Overlay::None);
         assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
         assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 1);
         assert!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.is_empty());

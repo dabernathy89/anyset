@@ -12,8 +12,8 @@ use crate::app::{
     is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
 use crate::theme::{
-    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO, ICON_SWAP, KEYCAP_LIP,
-    SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET,
+    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT, ICON_INFO, ICON_SWAP,
+    KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
     primary_cta, recessed_well, sans, segmented_rail,
 };
@@ -1002,7 +1002,7 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
             .color(Color::srgb(TEXT_SECONDARY)),
         );
 
-    // Quick last-set correction bar (weight edit sheet + rep steppers + instant Undo)
+    // Last logged set summary with a single Edit icon button opening the shared Edit Set sheet
     let last_set_bar = match (
         active.last_logged_set_id.as_ref(),
         active.last_logged_block_idx,
@@ -1015,83 +1015,51 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
             {
                 let edit_set_id = last_row.set_id.clone();
                 let w_str = format_lb(last_row.display_weight_lb);
-                let summary_str = format!("Set {}: {w_str} × {}", last_row.set_number, last_row.reps);
+                let rir_str = format_lb(last_row.rir);
+                let summary_str = format!(
+                    "Set {} · {w_str} × {} · {rir_str} RIR",
+                    last_row.set_number, last_row.reps
+                );
                 row()
                     .key("rest_last_set_bar")
                     .w_full()
-                    .min_h(56.0)
-                    .px(8.0)
+                    .min_h(58.0)
+                    .px(12.0)
                     .py(6.0)
-                    .gap(6.0)
+                    .gap(10.0)
                     .radius(8.0)
                     .fill(Color::srgb(BG_RECESS))
                     .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .justify_between()
                     .items_center()
                     .child(
                         col()
-                            .key("rest_edit_last_set_btn")
-                            .role("button")
-                            .label(format!("Edit {summary_str}"))
-                            .focusable(true)
                             .grow(1.0)
                             .min_w(0.0)
-                            .min_h(48.0)
-                            .px(4.0)
-                            .justify_center()
-                            .gap(1.0)
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                st.open_edit_logged_set(last_b_idx, edit_set_id.clone(), tx);
-                            })
+                            .gap(2.0)
                             .child(
-                                text(summary_str)
+                                text("LAST SET")
+                                    .font(mono(10.0, 700.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                            )
+                            .child(
+                                text(summary_str.clone())
                                     .font(mono(13.0, 700.0))
                                     .color(Color::srgb(TEXT_PRIMARY))
                                     .wrap(),
-                            )
-                            .child(
-                                text("Tap to edit · −/+ reps")
-                                    .font(sans(11.0, 500.0))
-                                    .color(Color::srgb(TEXT_SECONDARY))
-                                    .wrap(),
                             ),
                     )
                     .child(
-                        keycap("rest_reps_dec", "−", false, 48.0)
-                            .w(48.0)
-                            .px(0.0)
-                            .label("Decrease last set reps")
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                st.adjust_last_logged_reps(-1, now_ms, tx);
-                            }),
-                    )
-                    .child(
-                        keycap("rest_reps_inc", "+", false, 48.0)
-                            .w(48.0)
-                            .px(0.0)
-                            .label("Increase last set reps")
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                st.adjust_last_logged_reps(1, now_ms, tx);
-                            }),
-                    )
-                    .child(
-                        el().key("rest_undo_set_btn")
-                            .role("button")
-                            .label("Undo last set")
-                            .focusable(true)
-                            .h(48.0)
-                            .px(12.0)
-                            .radius(6.0)
-                            .fill(Color::srgb(BG_KEYCAP))
-                            .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
-                            .center()
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                st.undo_last_logged_set(now_ms, tx);
-                            })
-                            .child(
-                                text("Undo")
-                                    .font(sans(13.0, 700.0))
-                                    .color(Color::srgb(STATE_FATIGUED)),
-                            ),
+                        icon_keycap(
+                            "rest_edit_last_set_btn",
+                            &ICON_EDIT,
+                            format!("Edit {summary_str}"),
+                            48.0,
+                            20.0,
+                        )
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.open_edit_logged_set(last_b_idx, edit_set_id.clone(), tx);
+                        }),
                     )
             } else {
                 el().h(0.0)
