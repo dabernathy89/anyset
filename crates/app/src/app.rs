@@ -262,7 +262,6 @@ pub enum Overlay {
     },
     AddExercisePicker { target: AddExerciseTarget },
     Lookahead,
-    WorkoutAlerts,
     ConfirmEndWorkout,
     ConfirmDiscardWorkout,
     RirHelp,
@@ -10092,19 +10091,38 @@ mod tests {
         assert!(!rt.state.poll_timers(near_end_ms + 500, &mut Tx::default()));
         assert!(recorder.take_calls().is_empty());
 
-        // 4. Mid-workout alert setting change via Lookahead -> Alerts opens dedicated WorkoutAlerts sheet
+        // 4. Mid-workout alert setting change works via ← Today -> Settings -> Resume without a dedicated Alerts button in Lookahead
         tap(&mut rt, "up_next_dock", 0.4);
         assert_eq!(rt.state.overlay, Overlay::Lookahead);
-        tap(&mut rt, "lookahead_settings_btn", 0.45);
-        assert_eq!(rt.state.overlay, Overlay::WorkoutAlerts);
-        assert!(rt.find("workout_alerts_sheet").is_some());
-        assert!(rt.find("sync_url_input").is_none());
+        assert!(rt.find("lookahead_settings_btn").is_none());
+        tap(&mut rt, "overlay_close_btn", 0.42);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        tap(&mut rt, "workout_back_today_btn", 0.44);
+        assert_eq!(rt.state.screen, Screen::Today);
+        assert_eq!(
+            recorder.take_calls(),
+            vec![RecordedPlatformCall::SetKeepScreenOn(false)]
+        );
+
+        tap(&mut rt, "sync_settings_btn", 0.46);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        rt.wheel(200.0, 400.0, -900.0);
+        rt.frame(0.48);
         tap(&mut rt, "alert_mode_vibe_only", 0.5);
         assert!(matches!(
             recorder.take_calls().as_slice(),
             [RecordedPlatformCall::UpdateTimer(spec)] if spec.alert_mode == RestAlertMode::VibeOnly
         ));
-        tap(&mut rt, "overlay_close_btn", 0.55);
+        tap(&mut rt, "overlay_close_btn", 0.52);
+        tap(&mut rt, "resume_workout_btn", 0.55);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        let resume_calls = recorder.take_calls();
+        assert!(resume_calls.contains(&RecordedPlatformCall::SetKeepScreenOn(true)));
+        assert!(resume_calls.iter().any(|c| matches!(
+            c,
+            RecordedPlatformCall::StartTimer(spec) if spec.alert_mode == RestAlertMode::VibeOnly
+        )));
 
         // 5. Complete block early cancels timer cleanly
         tap(&mut rt, "up_next_dock", 0.6);
@@ -10569,7 +10587,7 @@ mod tests {
     }
 
     #[test]
-    fn lookahead_queue_bottom_sheet_wrapping_and_workout_alerts_layout() {
+    fn lookahead_queue_bottom_sheet_wrapping_and_settings_alerts_layout() {
         let base_ms: i64 = 1_798_500_000_000;
         let env = Env {
             system_dark: true,
@@ -10659,11 +10677,18 @@ mod tests {
             "complete_early_sub overflows button: sub={sub_rect:?}, btn={btn_rect:?}"
         );
 
-        // Tapping Alerts opens the dedicated WorkoutAlerts bottom sheet (NOT Sync & Export)
-        tap(&mut rt, "lookahead_settings_btn", 0.3);
-        assert_eq!(rt.state.overlay, Overlay::WorkoutAlerts);
-        assert!(rt.find("workout_alerts_sheet").is_some());
-        assert!(rt.find("sync_url_input").is_none());
+        // Up Next Queue no longer exposes a dedicated Alerts button; tapping dimmed backdrop dismisses Queue cleanly
+        assert!(rt.find("lookahead_settings_btn").is_none());
+        tap(&mut rt, "sheet_backdrop", 0.3);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // Rest Alerts & Keep Screen On remain accessible mid-workout via ← Today -> Settings and fit a 360dp viewport
+        tap(&mut rt, "workout_back_today_btn", 0.35);
+        assert_eq!(rt.state.screen, Screen::Today);
+        tap(&mut rt, "sync_settings_btn", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        rt.wheel(180.0, 400.0, -1000.0);
+        rt.frame(0.45);
 
         for key in [
             "alert_mode_sound_vibe",
@@ -10678,13 +10703,13 @@ mod tests {
             );
         }
 
-        // Tapping dimmed backdrop dismisses WorkoutAlerts cleanly; re-opening Queue and tapping backdrop dismisses Queue too
-        tap(&mut rt, "sheet_backdrop", 0.4);
-        assert_eq!(rt.state.overlay, Overlay::None);
-        tap(&mut rt, "up_next_dock", 0.5);
-        assert_eq!(rt.state.overlay, Overlay::Lookahead);
-        tap(&mut rt, "sheet_backdrop", 0.6);
-        assert_eq!(rt.state.overlay, Overlay::None);
+        // Toggling Keep Screen On mid-workout in Settings takes effect on Resume
+        tap(&mut rt, "keep_screen_on_toggle", 0.5);
+        assert!(!rt.state.keep_screen_on);
+        tap(&mut rt, "overlay_close_btn", 0.55);
+        tap(&mut rt, "resume_workout_btn", 0.6);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(!rt.state.keep_screen_on);
     }
 
     #[test]
