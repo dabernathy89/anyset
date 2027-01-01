@@ -11866,6 +11866,10 @@ mod tests {
         tap(&mut rt, "start_workout_btn", 0.2);
         assert_eq!(rt.state.screen, Screen::Warmup);
         assert_eq!(rt.state.active.as_ref().unwrap().warmup_drill_idx, 0);
+        assert!(
+            rt.find("warmup_drill_illus_frame").is_some(),
+            "mobility drill screen should render RepDB illustration faceplate"
+        );
 
         // Complete all mobility drills -> automatically transitions to Phase 2 (load ramps)
         for i in 0..drill_count {
@@ -11957,6 +11961,10 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("stretch_side_badge").is_some());
+        assert!(
+            rt.find("stretch_illus_frame").is_some(),
+            "stretch screen should render RepDB illustration faceplate"
+        );
         tap(&mut rt, "stretch_dur_45", 0.1);
         assert_eq!(rt.state.stretch_hold_sec, 45);
         assert_eq!(

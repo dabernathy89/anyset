@@ -12,12 +12,13 @@ use crate::app::{
     ActiveBlock, ActiveWorkout, Overlay, State, WorkoutPhase, execution_mode_badge, format_lb,
     format_mmss, is_conditioning_mode, load_unit_label, short_unit_label, split_label,
 };
+use crate::assets::exercise_fallback_code;
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
     ICON_INFO, ICON_SWAP, ICON_TEMPO_BEAT, ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP,
     KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
-    primary_cta, recessed_well, sans, segmented_rail,
+    primary_cta, recessed_well, sans, segmented_rail, start_peak_faceplate,
 };
 
 fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
@@ -274,6 +275,17 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
 
     if in_mobility {
         let drill = &active.warmup_drills[active.warmup_drill_idx];
+        let scale = cx.env().scale;
+        let drill_spec = s.catalog.get(&drill.exercise_id);
+        let start_img = s
+            .assets
+            .exercise_start_image(drill_spec, &drill.exercise_id, 180.0, scale);
+        let peak_img = s
+            .assets
+            .exercise_peak_image(drill_spec, &drill.exercise_id, 180.0, scale);
+        let fallback_code = exercise_fallback_code(&drill.name);
+        let single_position =
+            peak_img.is_none() && drill_spec.is_some_and(|e| e.image_peak.is_none());
 
         // Compact preview of the next up to 3 remaining warm-up items (drills + ramps)
         let mut upcoming = col().w_full().gap(6.0);
@@ -339,14 +351,68 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
             "START WORKING SETS"
         };
 
-        let mut screen_col = col()
-            .key("warmup_screen")
+        let mut middle = col()
+            .key("warmup_mobility_scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(10.0)
+            .scroll(ScrollSpec::default())
+            .child(start_peak_faceplate(
+                "warmup_drill_illus",
+                &drill.name,
+                start_img.as_ref(),
+                peak_img.as_ref(),
+                &fallback_code,
+                single_position,
+            ))
+            .child(
+                recessed_well().px(16.0).py(16.0).child(
+                    col()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            text(drill.prescription.clone())
+                                .font(mono(28.0, 700.0))
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .wrap(),
+                        )
+                        .child(
+                            text(drill.cue.clone())
+                                .font(sans(14.0, 400.0))
+                                .color(Color::srgb(TEXT_SECONDARY))
+                                .wrap(),
+                        ),
+                ),
+            );
+
+        if preview_count > 0 {
+            middle = middle.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(Color::srgb(BG_SLAB))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        text("UP NEXT IN WARM-UP")
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    )
+                    .child(upcoming),
+            );
+        }
+
+        return col()
+            .key("warmup_mobility_screen")
             .on_escape(move |st: &mut State, tx: &mut Tx| {
                 st.return_to_today_keeping_session(now_ms, tx);
             })
             .w_full()
             .h_full()
-            .gap(12.0)
+            .gap(10.0)
             .fill(Color::srgb(BG_CANVAS))
             .child(session_bar(s, active, now_ms))
             .child(
@@ -380,47 +446,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                     .color(Color::srgb(TEXT_SECONDARY)),
             )
             .child(segmented_rail(current_step_1based, total_steps, SAFETY_ORANGE))
-            .child(
-                recessed_well().px(16.0).py(20.0).child(
-                    col()
-                        .w_full()
-                        .gap(10.0)
-                        .child(
-                            text(drill.prescription.clone())
-                                .font(mono(32.0, 700.0))
-                                .color(Color::srgb(TEXT_PRIMARY))
-                                .wrap(),
-                        )
-                        .child(
-                            text(drill.cue.clone())
-                                .font(sans(14.0, 400.0))
-                                .color(Color::srgb(TEXT_SECONDARY))
-                                .wrap(),
-                        ),
-                ),
-            );
-
-        if preview_count > 0 {
-            screen_col = screen_col.child(
-                col()
-                    .w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .gap(8.0)
-                    .radius(8.0)
-                    .fill(Color::srgb(BG_SLAB))
-                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
-                    .child(
-                        text("UP NEXT IN WARM-UP")
-                            .font(mono(11.0, 700.0))
-                            .color(Color::srgb(TEXT_SECONDARY)),
-                    )
-                    .child(upcoming),
-            );
-        }
-
-        return screen_col
-            .child(el().grow(1.0))
+            .child(middle)
             .child(
                 primary_cta("log_warmup_btn", cta_label, false)
                     .on_press(move |st: &mut State, tx: &mut Tx| st.complete_warmup_step(now_ms, tx)),
@@ -435,7 +461,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         .is_some_and(|sl| sl.reps_min >= 15);
 
     let mut screen_col = col()
-        .key("warmup_screen")
+        .key("warmup_ramp_screen")
         .on_escape(move |st: &mut State, tx: &mut Tx| {
             st.return_to_today_keeping_session(now_ms, tx);
         })
@@ -1722,6 +1748,7 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
 
 pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
+    let scale = cx.env().scale;
     schedule_second_tick(cx, now_ms);
     let Some(active) = &s.active else {
         return el();
@@ -1733,6 +1760,10 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         .unwrap_or("stretch");
     let spec = s.catalog.get(stretch_id);
     let name = spec.map(|e| e.name.as_str()).unwrap_or(stretch_id);
+    let start_img = s.assets.exercise_start_image(spec, stretch_id, 180.0, scale);
+    let peak_img = s.assets.exercise_peak_image(spec, stretch_id, 180.0, scale);
+    let fallback_code = exercise_fallback_code(name);
+    let single_position = peak_img.is_none() && spec.is_some_and(|e| e.image_peak.is_none());
     let is_unilateral = spec.is_some_and(|e| e.is_unilateral);
     let hold_sec = s.stretch_hold_sec;
     let cue = spec
@@ -1743,9 +1774,9 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
     let started = active.stretch_started_at_ms.unwrap_or(now_ms);
     let rem = (hold_sec - ((now_ms - started) / 1000) as i32).max(0);
 
-    let mut well_inner = col().w_full().gap(10.0).child(
+    let mut well_inner = col().w_full().gap(8.0).child(
         text(format!("0:{rem:02}"))
-            .font(mono(76.0, 700.0))
+            .font(mono(64.0, 700.0))
             .color(Color::srgb(TEXT_PRIMARY)),
     );
     if is_unilateral {
@@ -1825,6 +1856,23 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         "FINISH WORKOUT"
     };
 
+    let stretch_middle = col()
+        .key("stretch_scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(start_peak_faceplate(
+            "stretch_illus",
+            name,
+            start_img.as_ref(),
+            peak_img.as_ref(),
+            &fallback_code,
+            single_position,
+        ))
+        .child(recessed_well().px(16.0).py(16.0).child(well_inner));
+
     col()
         .key("stretch_screen")
         .on_escape(move |st: &mut State, tx: &mut Tx| {
@@ -1832,7 +1880,7 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         })
         .w_full()
         .h_full()
-        .gap(12.0)
+        .gap(10.0)
         .fill(Color::srgb(BG_CANVAS))
         .child(session_bar(s, active, now_ms))
         .child(
@@ -1857,7 +1905,7 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(
             text(name)
-                .font(sans(24.0, 700.0))
+                .font(sans(22.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY))
                 .wrap(),
         )
@@ -1866,8 +1914,7 @@ pub fn stretch_screen(s: &State, cx: &mut Cx<State>) -> El {
             active.stretch_ids.len().max(1),
             TEXT_PRIMARY,
         ))
-        .child(recessed_well().px(16.0).py(20.0).child(well_inner))
-        .child(el().grow(1.0))
+        .child(stretch_middle)
         .child(ctrl_row_1)
         .child(ctrl_row_2)
         .child(
