@@ -20,10 +20,11 @@ use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
     BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_RESET, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
-    STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate,
-    e1rm_bar_sparkline, header_keycap, keycap, mono, primary_cta, readiness_color, readiness_pips,
-    recovery_gauge, sans, start_peak_faceplate, thumbnail_faceplate,
+    ICON_CHEVRON_RIGHT, ICON_INFO, ICON_RESET, ICON_SWAP, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW,
+    STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bone_faceplate, e1rm_bar_sparkline, header_keycap, icon_keycap, keycap, mono, primary_cta,
+    readiness_color, readiness_pips, recovery_gauge, sans, start_peak_faceplate,
+    thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -382,6 +383,16 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                         })),
                 );
 
+            let first_ex_id = blk
+                .slots
+                .first()
+                .map(|sl| sl.exercise_id.clone())
+                .unwrap_or_default();
+            let first_ex_name = names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "exercise".to_string());
+
             row_card = row_card.child(
                 row()
                     .w_full()
@@ -397,21 +408,49 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                 text(format!("{} {unit_word}", blk.total_rounds))
                                     .font(mono(13.0, 700.0))
                                     .color(Color::srgb(TEXT_PRIMARY))
-                                    .min_w(58.0)
+                                    .min_w(54.0)
                                     .align(Align::Center),
                             )
                             .child(inc_btn),
                     )
                     .child(
-                        keycap(format!("la_swap_{idx}"), "Swap", false, 48.0).on_press(
-                            move |st: &mut State, tx: &mut Tx| {
-                                st.overlay = Overlay::Swap {
-                                    block_idx: idx,
-                                    slot_idx: 0,
-                                };
-                                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                            },
-                        ),
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                icon_keycap(
+                                    format!("la_info_{idx}"),
+                                    &ICON_INFO,
+                                    format!("Info for {first_ex_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.open_exercise_info(
+                                        first_ex_id.clone(),
+                                        Some(idx),
+                                        Some(0),
+                                        InfoReturn::Lookahead,
+                                        tx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                icon_keycap(
+                                    format!("la_swap_{idx}"),
+                                    &ICON_SWAP,
+                                    format!("Swap {first_ex_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.overlay = Overlay::Swap {
+                                        block_idx: idx,
+                                        slot_idx: 0,
+                                    };
+                                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                                }),
+                            ),
                     ),
             );
         }

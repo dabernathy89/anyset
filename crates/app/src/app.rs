@@ -126,6 +126,7 @@ pub enum MuscleSheetTab {
 pub enum InfoReturn {
     None,
     History,
+    Lookahead,
     Swap { block_idx: usize, slot_idx: usize },
 }
 
@@ -4038,6 +4039,7 @@ impl State {
             Overlay::Info { return_to, .. } => match return_to {
                 InfoReturn::None => Overlay::None,
                 InfoReturn::History => Overlay::History,
+                InfoReturn::Lookahead => Overlay::Lookahead,
                 InfoReturn::Swap {
                     block_idx,
                     slot_idx,
@@ -8717,6 +8719,21 @@ mod tests {
         tap(&mut rt, "la_sets_inc_0", 0.3);
         let after_inc = rt.state.active.as_ref().unwrap().blocks[0].total_rounds;
         assert_eq!(after_inc, initial_rounds + 1);
+
+        // Info icon button opens Exercise Info and returns to Lookahead on Back
+        tap(&mut rt, "la_info_0", 0.34);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                block_idx: Some(0),
+                slot_idx: Some(0),
+                return_to: InfoReturn::Lookahead,
+                ..
+            }
+        ));
+        tap(&mut rt, "overlay_close_btn", 0.37);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        assert!(rt.find("la_swap_0").is_some());
 
         // Close Lookahead -> active set still shows updated total_rounds
         tap(&mut rt, "overlay_close_btn", 0.4);
