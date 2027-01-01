@@ -277,8 +277,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 )
         });
 
-    // Tappable recovery gauge slab -> full 18-muscle + systemic readiness sheet
-    let systemic_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
+    // Tappable recovery gauge slab -> muscle readiness & targets sheet
+    let combined_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
     let gauge_muscles = [
         ("Chest", MuscleGroup::Chest),
         ("Back / Lats", MuscleGroup::Lats),
@@ -289,7 +289,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .key("today_recovery_card")
         .role("button")
         .label(format!(
-            "Inspect all 18 muscles and systemic readiness, {systemic_pct} percent"
+            "Configure muscle recovery and targets, combined {combined_pct} percent"
         ))
         .focusable(true)
         .w_full()
@@ -328,7 +328,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .justify_between()
             .items_center()
             .child(
-                text(format!("All 18 muscles · Systemic {systemic_pct}%"))
+                text(format!("Combined {combined_pct}%"))
                     .font(mono(11.0, 600.0))
                     .color(Color::srgb(TEXT_SECONDARY))
                     .grow(1.0)
@@ -336,7 +336,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                     .wrap(),
             )
             .child(
-                text("Inspect ›")
+                text("Configure ›")
                     .font(mono(11.0, 700.0))
                     .color(Color::srgb(SAFETY_ORANGE)),
             ),

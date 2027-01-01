@@ -2316,10 +2316,10 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 )
                 .child(
                     text({
-                        let spec_n = s.specialized_muscles().len();
-                        let sys_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
+                        let priority_n = s.specialized_muscles().len();
+                        let combined_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
                         format!(
-                            "Systemic {sys_pct}% · {spec_n} of {MAX_SPECIALIZED_MUSCLES} specialized"
+                            "Combined {combined_pct}% · {priority_n} of {MAX_SPECIALIZED_MUSCLES} priority"
                         )
                     })
                     .font(mono(12.0, 600.0))
@@ -2329,7 +2329,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 .child(
                     keycap(
                         "settings_muscle_targets_btn",
-                        "Muscle Targets & Specialization →",
+                        "Muscle Targets & Priority →",
                         false,
                         48.0,
                     )
@@ -3971,8 +3971,8 @@ fn muscle_readiness_sheet(
     insets: SafeInsets,
 ) -> El {
     let specialized = s.specialized_muscles();
-    let spec_summary = if specialized.is_empty() {
-        format!("Specialization: 0 of {MAX_SPECIALIZED_MUSCLES} active")
+    let priority_summary = if specialized.is_empty() {
+        format!("Priority: 0 of {MAX_SPECIALIZED_MUSCLES} active")
     } else {
         let names = specialized
             .iter()
@@ -3980,7 +3980,7 @@ fn muscle_readiness_sheet(
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "Specialization: {} of {MAX_SPECIALIZED_MUSCLES} active · {names}",
+            "Priority: {} of {MAX_SPECIALIZED_MUSCLES} active · {names}",
             specialized.len()
         )
     };
@@ -4005,7 +4005,7 @@ fn muscle_readiness_sheet(
         .child(
             keycap(
                 "muscle_tab_targets",
-                "Targets & Spec",
+                "Targets & Priority",
                 tab == MuscleSheetTab::Targets,
                 48.0,
             )
@@ -4017,9 +4017,7 @@ fn muscle_readiness_sheet(
             }),
         );
 
-    let sys_ready = s.recovery.systemic_readiness;
-    let sys_word = readiness_status_word(sys_ready);
-    let sys_col = readiness_color(sys_ready);
+    let combined_ready = s.recovery.systemic_readiness;
 
     let summary_strip = col()
         .key("muscle_systemic_summary")
@@ -4030,26 +4028,12 @@ fn muscle_readiness_sheet(
         .radius(6.0)
         .fill(Color::srgb(BG_RECESS))
         .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
-        .child(recovery_gauge("Systemic / CNS", sys_ready))
+        .child(recovery_gauge("Combined", combined_ready))
         .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(spec_summary)
-                        .font(mono(11.0, 600.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    text(sys_word.to_uppercase())
-                        .font(mono(11.0, 700.0))
-                        .color(Color::srgb(sys_col)),
-                ),
+            text(priority_summary)
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
         );
 
     let mut scroll = col()
@@ -4071,7 +4055,7 @@ fn muscle_readiness_sheet(
                 .gap(8.0)
                 .child(
                     text(format!(
-                        "Specialize up to {MAX_SPECIALIZED_MUSCLES} muscles (1.4× priority). Changes rebuild Today immediately."
+                        "Prioritize up to {MAX_SPECIALIZED_MUSCLES} muscles (1.4× weight in planning). Changes rebuild Today immediately."
                     ))
                     .font(sans(13.0, 400.0))
                     .color(Color::srgb(TEXT_SECONDARY))
@@ -4125,7 +4109,7 @@ fn muscle_readiness_sheet(
                                 .fill(Color::srgb(BG_KEYCAP_PRESSED))
                                 .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
                                 .child(
-                                    text("SPEC")
+                                    text("PRIORITY")
                                         .font(mono(10.0, 700.0))
                                         .color(Color::srgb(SAFETY_ORANGE)),
                                 ),
@@ -4182,9 +4166,9 @@ fn muscle_readiness_sheet(
                 }
                 MuscleSheetTab::Targets => {
                     let spec_label = if is_spec {
-                        "Specialized 1.4×"
+                        "Priority 1.4×"
                     } else {
-                        "Specialize"
+                        "Prioritize"
                     };
                     let at_cap = !is_spec && specialized.len() >= MAX_SPECIALIZED_MUSCLES;
                     let spec_btn = el()
@@ -4193,9 +4177,9 @@ fn muscle_readiness_sheet(
                         .label(format!(
                             "{} {label}",
                             if is_spec {
-                                "Remove specialization for"
+                                "Remove priority for"
                             } else {
-                                "Specialize"
+                                "Prioritize"
                             }
                         ))
                         .focusable(true)

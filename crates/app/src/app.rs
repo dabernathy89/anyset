@@ -1717,7 +1717,7 @@ impl State {
             self.muscle_editor_note = None;
         } else if self.specialized_muscles().len() >= MAX_SPECIALIZED_MUSCLES {
             self.muscle_editor_note =
-                Some("Max 3 specialization muscles — turn one off first.".into());
+                Some("Max 3 priority muscles — turn one off first.".into());
             tx.haptic(Haptic::Notify(HapticOutcome::Warning));
             return;
         } else {
