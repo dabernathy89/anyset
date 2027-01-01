@@ -75,7 +75,24 @@ source scripts/android-env.sh
 rune android build --release --manifest-path crates/app/Cargo.toml --abi arm64-v8a
 ```
 
-### 4. Production Android releases in GitHub Actions
+### 4. Run on the iOS Simulator
+
+You need macOS with Xcode, its iOS platform, and the Rust targets for iOS:
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+# Boot a Simulator device, then build, install, and launch the app
+xcrun simctl boot "iPhone 17"
+open -a Simulator
+scripts/ios-build.sh --install
+```
+
+`scripts/ios-build.sh` runs the iOS bundler from the pinned Rune revision and passes extra flags through to it. Add `--release` for an optimized build. Run `scripts/fetch-repdb.sh` first to bundle the full exercise catalog and illustrations.
+
+On iOS, a finished rest timer vibrates while the app is open. Completion sounds and background timer notifications are Android only for now.
+
+### 5. Production Android releases in GitHub Actions
 
 [`.github/workflows/android-release.yml`](.github/workflows/android-release.yml) runs a `--release --compact` build and signs the APK with an empty `ANYSET_DEFAULT_API_URL` so you configure your own server URL on the device.
 
