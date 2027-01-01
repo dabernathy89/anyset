@@ -226,7 +226,6 @@ pub fn default_equipment_item(
                         min_lb: Some(10.0),
                         max_lb: Some(25.0),
                         color_tag: None,
-                        count: 1,
                     },
                     BandSpec {
                         id: format!("band-{}", uuid::Uuid::now_v7()),
@@ -234,7 +233,6 @@ pub fn default_equipment_item(
                         min_lb: Some(25.0),
                         max_lb: Some(50.0),
                         color_tag: None,
-                        count: 1,
                     },
                 ],
                 allow_stacking: true,
@@ -415,7 +413,6 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
                         min_lb: Some(10.0),
                         max_lb: Some(25.0),
                         color_tag: Some("Red".into()),
-                        count: 1,
                     },
                     BandSpec {
                         id: "band-35".into(),
@@ -423,7 +420,6 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
                         min_lb: Some(25.0),
                         max_lb: Some(50.0),
                         color_tag: None,
-                        count: 1,
                     },
                     BandSpec {
                         id: "band-55".into(),
@@ -431,7 +427,6 @@ pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
                         min_lb: Some(40.0),
                         max_lb: Some(75.0),
                         color_tag: None,
-                        count: 1,
                     },
                 ],
                 allow_stacking: true,

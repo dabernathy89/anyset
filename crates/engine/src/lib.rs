@@ -92,12 +92,18 @@ mod tests {
                 constraint: EquipmentConstraint::ResistanceBands {
                     bands: vec![
                         BandSpec {
-                            id: "b1".into(),
+                            id: "b1a".into(),
                             effective_lb: 15.0,
                             min_lb: None,
                             max_lb: None,
                             color_tag: Some("red".into()),
-                            count: 2,
+                        },
+                        BandSpec {
+                            id: "b1b".into(),
+                            effective_lb: 15.0,
+                            min_lb: None,
+                            max_lb: None,
+                            color_tag: Some("red".into()),
                         },
                         BandSpec {
                             id: "b2".into(),
@@ -105,7 +111,6 @@ mod tests {
                             min_lb: Some(25.0),
                             max_lb: Some(50.0),
                             color_tag: None,
-                            count: 1,
                         },
                     ],
                     allow_stacking: true,
@@ -931,6 +936,204 @@ mod tests {
             "dip {} not in valid settings",
             p_dip.display_setting_lb
         );
+    }
+
+    #[test]
+    fn plate_pairs_inventory_computes_exact_achievable_barbell_loads() {
+        use anyset_domain::{
+            ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern, MuscleContribution,
+        };
+
+        let bb = ExerciseSpec {
+            id: "bb-bench".into(),
+            name: "Barbell Bench".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::HorizontalPush,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::TotalLoad,
+            primary_equipment: "olympic_barbell".into(),
+            extra_equipment: vec![],
+            muscles: vec![MuscleContribution {
+                muscle: MuscleGroup::Chest,
+                weight: 1.0,
+            }],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 120,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+        let cat = ExerciseCatalog::from_specs(vec![bb.clone()]);
+        let constraint = EquipmentConstraint::PlateLoaded {
+            bar_weight_lb: 45.0,
+            max_total_lb: Some(405.0),
+            smallest_plate_pair_lb: 5.0,
+            plate_pairs: Some(vec![(45.0, 1), (10.0, 1)]),
+        };
+        assert_eq!(
+            constraint.available_settings_lb(),
+            vec![45.0, 65.0, 135.0, 155.0]
+        );
+        let eq = vec![LocationEquipment {
+            location_id: "loc".into(),
+            equipment_id: "olympic_barbell".into(),
+            available: true,
+            constraint: constraint.clone(),
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1,
+        }];
+
+        // Target between 65 and 135 snaps strictly to 65
+        let p_mid = prescribe_exercise(&cat, &bb, &eq, 160.0, 2.0);
+        assert_eq!(p_mid.display_setting_lb, 65.0);
+        assert!(p_mid.cap_adaptation.is_some());
+
+        // Heavy e1RM caps strictly at max achievable inventory load (155 lb, NOT 405 lb)
+        let p_heavy = prescribe_exercise(&cat, &bb, &eq, 280.0, 2.0);
+        assert_eq!(p_heavy.display_setting_lb, 155.0);
+        assert!(p_heavy.cap_adaptation.is_some());
+    }
+
+    #[test]
+    fn discrete_weight_list_and_station_added_weight_cap_respected_by_planner() {
+        use anyset_domain::{
+            ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern, MuscleContribution,
+        };
+
+        let kb = ExerciseSpec {
+            id: "kb-press".into(),
+            name: "KB Press".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::VerticalPush,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::SingleImplement,
+            primary_equipment: "kettlebells".into(),
+            extra_equipment: vec![],
+            muscles: vec![MuscleContribution {
+                muscle: MuscleGroup::FrontDelts,
+                weight: 1.0,
+            }],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 0.9,
+            warmup_eligible: false,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+        let pullup = ExerciseSpec {
+            id: "weighted-pullup".into(),
+            name: "Weighted Pull-Up".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::VerticalPull,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: true,
+            load_display: LoadDisplayMode::BodyweightPlus,
+            primary_equipment: "pullup_bar".into(),
+            extra_equipment: vec![],
+            muscles: vec![MuscleContribution {
+                muscle: MuscleGroup::Lats,
+                weight: 1.0,
+            }],
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 6,
+            default_rep_max: 10,
+            default_rest_sec: 120,
+            fatigue_cost: 1.0,
+            warmup_eligible: false,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+        let cat = ExerciseCatalog::from_specs(vec![kb.clone(), pullup.clone()]);
+
+        let eq = vec![
+            LocationEquipment {
+                location_id: "loc".into(),
+                equipment_id: "kettlebells".into(),
+                available: true,
+                constraint: EquipmentConstraint::FreeWeight {
+                    per_hand: false,
+                    min_lb: 15.0,
+                    max_lb: 53.0,
+                    increment_lb: 5.0,
+                    discrete_lb: Some(vec![15.0, 25.0, 35.0, 53.0]),
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+            LocationEquipment {
+                location_id: "loc".into(),
+                equipment_id: "pullup_bar".into(),
+                available: true,
+                constraint: EquipmentConstraint::Station {
+                    supports_added_weight: true,
+                    max_added_weight_lb: Some(45.0),
+                    added_weight_increment_lb: Some(5.0),
+                },
+                custom_photo_uri: None,
+                notes: None,
+                updated_at: 1,
+            },
+        ];
+
+        let p_kb = prescribe_exercise(&cat, &kb, &eq, 68.0, 2.0);
+        assert!(
+            [15.0, 25.0, 35.0, 53.0]
+                .iter()
+                .any(|&w| (w - p_kb.display_setting_lb).abs() < 1e-3),
+            "kb load {} not in discrete list",
+            p_kb.display_setting_lb
+        );
+
+        let p_pu = prescribe_exercise(&cat, &pullup, &eq, 120.0, 2.0);
+        assert!(
+            p_pu.display_setting_lb <= 45.0 + 1e-3,
+            "weighted pull-up load {} exceeded station cap 45 lb",
+            p_pu.display_setting_lb
+        );
+        assert_eq!(p_pu.display_setting_lb, 45.0);
+        assert!(p_pu.cap_adaptation.is_some());
+
+        // Disabling added weight prescribes 0 lb (bodyweight only)
+        let bw_eq = vec![LocationEquipment {
+            location_id: "loc".into(),
+            equipment_id: "pullup_bar".into(),
+            available: true,
+            constraint: EquipmentConstraint::Station {
+                supports_added_weight: false,
+                max_added_weight_lb: Some(45.0),
+                added_weight_increment_lb: Some(5.0),
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1,
+        }];
+        let p_bw = prescribe_exercise(&cat, &pullup, &bw_eq, 120.0, 2.0);
+        assert_eq!(p_bw.display_setting_lb, 0.0);
+        assert!(p_bw.cap_adaptation.is_none());
     }
 
     #[test]

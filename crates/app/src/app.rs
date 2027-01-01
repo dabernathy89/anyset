@@ -154,6 +154,9 @@ pub enum Overlay {
     LocationPicker,
     NewLocation,
     AddEquipment,
+    EquipmentEditor {
+        equipment_id: String,
+    },
     EditWeightIncrement {
         equipment_id: String,
     },
@@ -382,6 +385,10 @@ pub struct State {
     pub increment_input: TextEdit,
     pub pin_input: TextEdit,
     pub increment_error: Option<String>,
+    pub eq_discrete_input: TextEdit,
+    pub eq_expanded_band_id: Option<String>,
+    pub eq_editor_feedback: Option<String>,
+    pub eq_show_plate_inventory: bool,
     pub muscle_editor_note: Option<String>,
     pub expanded_muscle_targets: HashSet<MuscleGroup>,
     // Clock anchor used when initializing outside a view frame
@@ -743,6 +750,10 @@ impl State {
             increment_input: TextEdit::default(),
             pin_input: TextEdit::default(),
             increment_error: None,
+            eq_discrete_input: TextEdit::default(),
+            eq_expanded_band_id: None,
+            eq_editor_feedback: None,
+            eq_show_plate_inventory: false,
             muscle_editor_note: None,
             expanded_muscle_targets: HashSet::new(),
             now_ms,
@@ -2174,10 +2185,858 @@ impl State {
 
         if updated {
             self.increment_error = None;
-            self.overlay = Overlay::None;
+            self.overlay = Overlay::EquipmentEditor {
+                equipment_id: equipment_id.to_string(),
+            };
             self.recompute_plan(now_ms);
             self.refresh_active_weight_constraints();
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Full-Screen Typed Equipment Editor Actions (Issue #30)
+    // -------------------------------------------------------------------------
+
+    pub fn open_equipment_editor(&mut self, equipment_id: &str, tx: &mut Tx) {
+        if !self
+            .location_equipment
+            .iter()
+            .any(|e| e.equipment_id == equipment_id)
+        {
+            return;
+        }
+        self.eq_discrete_input = TextEdit::default();
+        self.eq_editor_feedback = None;
+        self.eq_show_plate_inventory = false;
+        self.eq_expanded_band_id = None;
+        self.overlay = Overlay::EquipmentEditor {
+            equipment_id: equipment_id.to_string(),
+        };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn adjust_free_weight_min(
+        &mut self,
+        equipment_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight { min_lb, max_lb, .. } = &mut eq.constraint {
+                *min_lb = round2_lb(*min_lb + delta_lb).clamp(0.25, (*max_lb).max(0.25));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_free_weight_mode_range(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight { discrete_lb, .. } = &mut eq.constraint {
+                *discrete_lb = None;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_free_weight_mode_discrete(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight {
+                min_lb,
+                max_lb,
+                increment_lb,
+                discrete_lb,
+                ..
+            } = &mut eq.constraint
+            {
+                let needs_seed = discrete_lb.as_ref().is_none_or(|l| l.is_empty());
+                if needs_seed {
+                    let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                        *increment_lb
+                    } else {
+                        5.0
+                    };
+                    let mut seeded = Vec::new();
+                    let mut w = min_lb.max(0.25);
+                    let hi = max_lb.max(w);
+                    while w <= hi + 1e-3 && seeded.len() < 24 {
+                        seeded.push(round2_lb(w));
+                        w += step;
+                    }
+                    if seeded.is_empty() {
+                        seeded.push(round2_lb(hi));
+                    } else if seeded.last().copied().unwrap_or(0.0) < hi - 1e-3 && seeded.len() < 24
+                    {
+                        seeded.push(round2_lb(hi));
+                    }
+                    *discrete_lb = Some(seeded);
+                }
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn add_free_weight_discrete(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let raw = self.eq_discrete_input.text.trim();
+        let parsed = match raw.parse::<f32>() {
+            Ok(v) if v.is_finite() && (0.25..=500.0).contains(&v) => round2_lb(v),
+            _ => {
+                self.eq_editor_feedback =
+                    Some("Enter a weight between 0.25 and 500 lb.".into());
+                tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+                return;
+            }
+        };
+
+        let now_sec = now_ms / 1000;
+        let mut updated = false;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight {
+                min_lb,
+                max_lb,
+                discrete_lb,
+                ..
+            } = &mut eq.constraint
+            {
+                let list = discrete_lb.get_or_insert_with(Vec::new);
+                if !list.iter().any(|&w| (w - parsed).abs() < 0.01) {
+                    list.push(parsed);
+                    list.sort_by(|a, b| a.total_cmp(b));
+                }
+                if let (Some(&lo), Some(&hi)) = (list.first(), list.last()) {
+                    *min_lb = lo;
+                    *max_lb = hi;
+                }
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+                updated = true;
+            }
+        }
+        if updated {
+            self.eq_discrete_input = TextEdit::default();
+            self.eq_editor_feedback = None;
+            self.recompute_plan(now_ms);
+            self.refresh_active_weight_constraints();
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        }
+    }
+
+    pub fn remove_free_weight_discrete(
+        &mut self,
+        equipment_id: &str,
+        weight_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let mut blocked_last = false;
+        let mut updated = false;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight {
+                min_lb,
+                max_lb,
+                discrete_lb: Some(list),
+                ..
+            } = &mut eq.constraint
+            {
+                if list.len() <= 1 {
+                    blocked_last = true;
+                } else {
+                    list.retain(|&w| (w - weight_lb).abs() >= 0.01);
+                    if let (Some(&lo), Some(&hi)) = (list.first(), list.last()) {
+                        *min_lb = lo;
+                        *max_lb = hi;
+                    }
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                    updated = true;
+                }
+            }
+        }
+        if blocked_last {
+            self.eq_editor_feedback =
+                Some("Keep at least 1 weight or switch to Even Steps.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+        } else if updated {
+            self.eq_editor_feedback = None;
+            self.recompute_plan(now_ms);
+            self.refresh_active_weight_constraints();
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn set_plate_bar_weight(
+        &mut self,
+        equipment_id: &str,
+        bar_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let next_bar = round2_lb(bar_lb).clamp(0.0, 300.0);
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::PlateLoaded {
+                bar_weight_lb,
+                max_total_lb,
+                ..
+            } = &mut eq.constraint
+            {
+                *bar_weight_lb = next_bar;
+                if let Some(max_v) = max_total_lb.as_mut() {
+                    if *max_v < next_bar {
+                        *max_v = next_bar;
+                    }
+                }
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_plate_bar_weight(
+        &mut self,
+        equipment_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let cur = self
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == equipment_id)
+            .and_then(|e| match e.constraint {
+                EquipmentConstraint::PlateLoaded { bar_weight_lb, .. } => Some(bar_weight_lb),
+                _ => None,
+            })
+            .unwrap_or(45.0);
+        self.set_plate_bar_weight(equipment_id, cur + delta_lb, now_ms, tx);
+    }
+
+    pub fn toggle_plate_inventory_visible(&mut self, tx: &mut Tx) {
+        self.eq_show_plate_inventory = !self.eq_show_plate_inventory;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_plate_inventory_enabled(
+        &mut self,
+        equipment_id: &str,
+        enabled: bool,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::PlateLoaded { plate_pairs, .. } = &mut eq.constraint {
+                if enabled {
+                    if plate_pairs.as_ref().is_none_or(|p| p.is_empty()) {
+                        *plate_pairs = Some(vec![
+                            (45.0, 4),
+                            (35.0, 2),
+                            (25.0, 2),
+                            (10.0, 2),
+                            (5.0, 2),
+                            (2.5, 2),
+                        ]);
+                    }
+                } else {
+                    *plate_pairs = None;
+                }
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_plate_pair_count(
+        &mut self,
+        equipment_id: &str,
+        plate_lb: f32,
+        delta: i8,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::PlateLoaded { plate_pairs, .. } = &mut eq.constraint {
+                let list = plate_pairs.get_or_insert_with(Vec::new);
+                if let Some((_, count)) = list.iter_mut().find(|(w, _)| (*w - plate_lb).abs() < 0.01)
+                {
+                    let next = (*count as i16 + delta as i16).clamp(0, 20) as u8;
+                    if next == 0 {
+                        list.retain(|(w, _)| (*w - plate_lb).abs() >= 0.01);
+                    } else {
+                        *count = next;
+                    }
+                } else if delta > 0 {
+                    list.push((round2_lb(plate_lb), (delta as u8).clamp(1, 20)));
+                }
+                list.sort_by(|a, b| b.0.total_cmp(&a.0));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_stack_min(
+        &mut self,
+        equipment_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::SelectorizedStack { min_lb, max_lb, .. } = &mut eq.constraint
+            {
+                *min_lb = round2_lb(*min_lb + delta_lb).clamp(0.0, (*max_lb).max(0.0));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_stack_pulley_ratio(
+        &mut self,
+        equipment_id: &str,
+        ratio: anyset_domain::PulleyRatio,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::SelectorizedStack { pulley_ratio, .. } = &mut eq.constraint
+            {
+                *pulley_ratio = ratio;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_expand_band(&mut self, band_id: &str, tx: &mut Tx) {
+        if self.eq_expanded_band_id.as_deref() == Some(band_id) {
+            self.eq_expanded_band_id = None;
+        } else {
+            self.eq_expanded_band_id = Some(band_id.to_string());
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_band_effective_lb(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    b.effective_lb = round2_lb(b.effective_lb + delta_lb).clamp(2.5, 250.0);
+                    bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_band_stretch_range_mode(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        use_range: bool,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    if use_range {
+                        if b.min_lb.is_none() || b.max_lb.is_none() {
+                            let lo = (b.effective_lb * 0.7).round().max(1.0);
+                            let hi = (b.effective_lb * 1.3).round().max(lo + 5.0);
+                            b.min_lb = Some(lo);
+                            b.max_lb = Some(hi);
+                        }
+                    } else {
+                        b.min_lb = None;
+                        b.max_lb = None;
+                    }
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_band_min_lb(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    let hi = b.max_lb.unwrap_or((b.effective_lb * 1.3).round());
+                    let cur = b.min_lb.unwrap_or((b.effective_lb * 0.7).round());
+                    let next = round2_lb(cur + delta_lb).clamp(1.0, hi.max(1.0));
+                    b.min_lb = Some(next);
+                    b.max_lb = Some(hi.max(next));
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_band_max_lb(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_lb: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    let lo = b.min_lb.unwrap_or((b.effective_lb * 0.7).round().max(1.0));
+                    let cur = b.max_lb.unwrap_or((b.effective_lb * 1.3).round());
+                    let next = round2_lb(cur + delta_lb).clamp(lo, 400.0);
+                    b.min_lb = Some(lo);
+                    b.max_lb = Some(next);
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_band_color_tag(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        color: Option<&'static str>,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    b.color_tag = color.map(|c| c.to_string());
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_band_use_standalone(
+        &mut self,
+        equipment_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { uses, .. } = &mut eq.constraint {
+                uses.standalone = !uses.standalone;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_band_use_assistance(
+        &mut self,
+        equipment_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { uses, .. } = &mut eq.constraint {
+                uses.assistance = !uses.assistance;
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_station_supports_added_weight(
+        &mut self,
+        equipment_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::Station {
+                supports_added_weight,
+                max_added_weight_lb,
+                added_weight_increment_lb,
+            } = &mut eq.constraint
+            {
+                *supports_added_weight = !*supports_added_weight;
+                if *supports_added_weight {
+                    if max_added_weight_lb.is_none() {
+                        *max_added_weight_lb = Some(90.0);
+                    }
+                    if added_weight_increment_lb.is_none() {
+                        *added_weight_increment_lb = Some(5.0);
+                    }
+                }
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn remove_equipment_and_close_editor(
+        &mut self,
+        equipment_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let _ = self
+            .store
+            .delete_location_equipment(&self.active_location_id, equipment_id, now_sec);
+        self.overlay = Overlay::None;
+        self.eq_expanded_band_id = None;
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Computes a concise live `"WHAT THIS CHANGES"` readout using the engine's actual
+    /// `prescribe_exercise` / `available_settings_lb` math for a representative exercise.
+    pub fn equipment_live_preview(&self, eq: &LocationEquipment) -> String {
+        if !eq.available {
+            return "Turned off — exercises using this gear are skipped at this location.".into();
+        }
+        match &eq.constraint {
+            EquipmentConstraint::FreeWeight {
+                per_hand,
+                discrete_lb,
+                ..
+            } => {
+                let preferred_id = match eq.equipment_id.as_str() {
+                    "dumbbell_pair" => Some("db-bench-press"),
+                    "wall_ball" => Some("wall-ball"),
+                    _ => None,
+                };
+                let spec = preferred_id
+                    .and_then(|id| self.catalog.get(id))
+                    .filter(|s| s.primary_equipment == eq.equipment_id)
+                    .or_else(|| {
+                        self.catalog
+                            .all()
+                            .find(|s| s.primary_equipment == eq.equipment_id && s.is_compound)
+                    })
+                    .or_else(|| {
+                        self.catalog
+                            .all()
+                            .find(|s| s.primary_equipment == eq.equipment_id)
+                    });
+
+                let settings = eq.constraint.available_settings_lb();
+                if let Some(ex) = spec {
+                    let e1rm = anyset_engine::best_exercise_e1rm_lb(&ex.id, &self.history)
+                        .unwrap_or(if *per_hand { 165.0 } else { 55.0 });
+                    let p = anyset_engine::prescribe_exercise(
+                        &self.catalog,
+                        ex,
+                        &self.location_equipment,
+                        e1rm,
+                        2.0,
+                    );
+                    let unit = if *per_hand { "lb ea" } else { "lb" };
+                    let suffix = if p.cap_adaptation.is_some() {
+                        " (capped)"
+                    } else if discrete_lb.as_ref().is_some_and(|l| !l.is_empty()) {
+                        " (discrete)"
+                    } else {
+                        ""
+                    };
+                    let name = if ex.id == "db-bench-press" {
+                        "DB Chest Press"
+                    } else {
+                        ex.name.as_str()
+                    };
+                    format!(
+                        "{name} here: {} {unit} × {}–{} reps{suffix}",
+                        format_lb(p.display_setting_lb),
+                        p.reps_min,
+                        p.reps_max
+                    )
+                } else if let (Some(&lo), Some(&hi)) = (settings.first(), settings.last()) {
+                    let unit = if *per_hand { "lb ea" } else { "lb" };
+                    format!("{} weights available: {}–{} {unit}", settings.len(), format_lb(lo), format_lb(hi))
+                } else {
+                    "No weights configured.".into()
+                }
+            }
+            EquipmentConstraint::PlateLoaded {
+                smallest_plate_pair_lb,
+                plate_pairs,
+                ..
+            } => {
+                let ex_label = match eq.equipment_id.as_str() {
+                    "olympic_barbell" => "Barbell Bench",
+                    "ez_curl_bar" => "EZ Curl",
+                    "trap_bar" => "Trap Bar Deadlift",
+                    "leg_press" => "Leg Press",
+                    "sled_turf" => "Sled Push",
+                    _ => equipment_label(&eq.equipment_id),
+                };
+                let settings = eq.constraint.available_settings_lb();
+                let lo = settings.first().copied().unwrap_or(0.0);
+                let hi = settings.last().copied().unwrap_or(lo);
+                if plate_pairs.as_ref().is_some_and(|p| !p.is_empty()) {
+                    format!(
+                        "{ex_label}: {} achievable loads ({}–{} lb) from inventory",
+                        settings.len(),
+                        format_lb(lo),
+                        format_lb(hi)
+                    )
+                } else {
+                    let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0
+                    {
+                        *smallest_plate_pair_lb
+                    } else {
+                        5.0
+                    };
+                    format!(
+                        "{ex_label}: {}–{} lb in {} lb jumps",
+                        format_lb(lo),
+                        format_lb(hi),
+                        format_lb(step)
+                    )
+                }
+            }
+            EquipmentConstraint::SelectorizedStack {
+                min_lb,
+                max_lb,
+                increment_lb,
+                add_on_pin_lb,
+                pulley_ratio,
+            } => {
+                let name = equipment_label(&eq.equipment_id);
+                let pin_note = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
+                    Some(p) => format!(" · +{} pin", format_lb(p)),
+                    None => String::new(),
+                };
+                match pulley_ratio {
+                    anyset_domain::PulleyRatio::TwoToOne => format!(
+                        "{name}: {}–{} lb pin ({}–{} lb felt · 2:1){pin_note}",
+                        format_lb(*min_lb),
+                        format_lb(*max_lb),
+                        format_lb(*min_lb / 2.0),
+                        format_lb(*max_lb / 2.0)
+                    ),
+                    anyset_domain::PulleyRatio::OneToOne => format!(
+                        "{name}: {}–{} lb in {} lb steps{pin_note}",
+                        format_lb(*min_lb),
+                        format_lb(*max_lb),
+                        format_lb(if increment_lb.is_finite() && *increment_lb > 0.0 {
+                            *increment_lb
+                        } else {
+                            10.0
+                        })
+                    ),
+                }
+            }
+            EquipmentConstraint::ResistanceBands { bands, uses, .. } => {
+                if bands.is_empty() {
+                    return "No bands added — band exercises and assistance unavailable.".into();
+                }
+                let settings = eq.constraint.available_settings_lb();
+                if uses.assistance {
+                    let mut desc: Vec<String> = settings
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .map(|w| format_lb(*w))
+                        .collect();
+                    if desc.is_empty() {
+                        desc.push("0".into());
+                    }
+                    format!("Pull-up help: {} lb, then BW", desc.join(", "))
+                } else if uses.cap_boost {
+                    let lo = settings.first().copied().unwrap_or(0.0);
+                    let hi = settings.last().copied().unwrap_or(lo);
+                    format!(
+                        "Cap boost: +{} to +{} lb added to capped DB lifts",
+                        format_lb(lo),
+                        format_lb(hi)
+                    )
+                } else if uses.standalone {
+                    let shown: Vec<String> =
+                        settings.iter().take(5).map(|w| format_lb(*w)).collect();
+                    format!("Band lifts: {} lb available", shown.join(", "))
+                } else {
+                    "No uses enabled — toggle at least one use above.".into()
+                }
+            }
+            EquipmentConstraint::Station {
+                supports_added_weight,
+                max_added_weight_lb,
+                added_weight_increment_lb,
+            } => {
+                if *supports_added_weight {
+                    let label = match eq.equipment_id.as_str() {
+                        "pullup_bar" => "Weighted Pull-Ups",
+                        "dip_station" => "Weighted Dips",
+                        _ => equipment_label(&eq.equipment_id),
+                    };
+                    let max_lb = max_added_weight_lb.unwrap_or(90.0);
+                    let step = added_weight_increment_lb
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(5.0);
+                    format!(
+                        "{label}: BW up to +{} lb ({} lb step)",
+                        format_lb(max_lb),
+                        format_lb(step)
+                    )
+                } else {
+                    "Availability only — exercises using this station are enabled.".into()
+                }
+            }
         }
     }
 
@@ -2202,7 +3061,6 @@ impl State {
                     min_lb: Some((w * 0.7).round()),
                     max_lb: Some((w * 1.3).round()),
                     color_tag: None,
-                    count: 1,
                 });
                 bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
                 eq.available = true;
@@ -2219,13 +3077,16 @@ impl State {
         if let Some(eq) = self
             .location_equipment
             .iter_mut()
-            .find(|e| e.equipment_id == "resistance_bands")
+            .find(|e| matches!(e.constraint, EquipmentConstraint::ResistanceBands { .. }))
         {
             if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
                 bands.retain(|b| b.id != band_id);
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
             }
+        }
+        if self.eq_expanded_band_id.as_deref() == Some(band_id) {
+            self.eq_expanded_band_id = None;
         }
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
@@ -4083,6 +4944,9 @@ impl State {
                     slot_idx: *slot_idx,
                 },
             },
+            Overlay::EditWeightIncrement { equipment_id } => Overlay::EquipmentEditor {
+                equipment_id: equipment_id.clone(),
+            },
             Overlay::AddExercisePicker {
                 target: AddExerciseTarget::ActiveWorkout,
             } => Overlay::Lookahead,
@@ -4391,6 +5255,138 @@ pub fn equipment_label(id: &str) -> &'static str {
         .find(|t| t.id == id)
         .map(|t| t.name)
         .unwrap_or("Equipment")
+}
+
+pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
+    match &eq.constraint {
+        EquipmentConstraint::FreeWeight {
+            per_hand,
+            min_lb,
+            max_lb,
+            increment_lb,
+            discrete_lb,
+        } => {
+            if let Some(list) = discrete_lb.as_ref().filter(|l| !l.is_empty()) {
+                if list.len() <= 4 {
+                    let joined = list
+                        .iter()
+                        .map(|w| format_lb(*w))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    format!("{joined} lb · discrete")
+                } else {
+                    format!(
+                        "{} / {} … {} lb ({})",
+                        format_lb(list[0]),
+                        format_lb(list[1]),
+                        format_lb(list[list.len() - 1]),
+                        list.len()
+                    )
+                }
+            } else {
+                let step = if increment_lb.is_finite() && *increment_lb > 0.0 {
+                    *increment_lb
+                } else {
+                    5.0
+                };
+                if *per_hand {
+                    format!(
+                        "{}–{} lb ea · {} lb step",
+                        format_lb(*min_lb),
+                        format_lb(*max_lb),
+                        format_lb(step)
+                    )
+                } else {
+                    format!(
+                        "{}–{} lb · {} lb step",
+                        format_lb(*min_lb),
+                        format_lb(*max_lb),
+                        format_lb(step)
+                    )
+                }
+            }
+        }
+        EquipmentConstraint::PlateLoaded {
+            bar_weight_lb,
+            max_total_lb,
+            smallest_plate_pair_lb,
+            plate_pairs,
+        } => {
+            let max_lb = max_total_lb.unwrap_or(405.0);
+            if plate_pairs.as_ref().is_some_and(|p| !p.is_empty()) {
+                let count = eq.constraint.available_settings_lb().len();
+                format!(
+                    "Bar {} lb · Max {} lb · {count} loads",
+                    format_lb(*bar_weight_lb),
+                    format_lb(max_lb)
+                )
+            } else {
+                let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
+                    *smallest_plate_pair_lb
+                } else {
+                    5.0
+                };
+                format!(
+                    "Bar {} lb · Max {} lb · {} lb step",
+                    format_lb(*bar_weight_lb),
+                    format_lb(max_lb),
+                    format_lb(step)
+                )
+            }
+        }
+        EquipmentConstraint::SelectorizedStack {
+            min_lb,
+            max_lb,
+            increment_lb,
+            add_on_pin_lb,
+            pulley_ratio,
+        } => {
+            let ratio = match pulley_ratio {
+                anyset_domain::PulleyRatio::OneToOne => "1:1",
+                anyset_domain::PulleyRatio::TwoToOne => "2:1",
+            };
+            let tail = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
+                Some(p) => format!("+{} pin", format_lb(p)),
+                None => format!(
+                    "{} lb step",
+                    format_lb(if increment_lb.is_finite() && *increment_lb > 0.0 {
+                        *increment_lb
+                    } else {
+                        10.0
+                    })
+                ),
+            };
+            format!(
+                "{}–{} lb · {ratio} · {tail}",
+                format_lb(*min_lb),
+                format_lb(*max_lb)
+            )
+        }
+        EquipmentConstraint::ResistanceBands { bands, .. } => {
+            if bands.is_empty() {
+                "No bands added".into()
+            } else {
+                let max_stack = eq.constraint.max_setting_lb().unwrap_or(0.0);
+                let noun = if bands.len() == 1 { "band" } else { "bands" };
+                format!("{} {noun} · Max {} lb", bands.len(), format_lb(max_stack))
+            }
+        }
+        EquipmentConstraint::Station {
+            supports_added_weight,
+            max_added_weight_lb,
+            added_weight_increment_lb,
+        } => {
+            if *supports_added_weight {
+                let max_lb = max_added_weight_lb.unwrap_or(90.0);
+                let step = added_weight_increment_lb
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(5.0);
+                format!("BW to +{} lb · {} lb step", format_lb(max_lb), format_lb(step))
+            } else {
+                "Availability only".into()
+            }
+        }
+    }
 }
 
 pub fn load_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
@@ -4991,6 +5987,89 @@ pub fn start() {
                 }
             }),
             ("equipment", |s| s.screen = Screen::EquipmentManager),
+            ("equipment-editor-discrete", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.screen = Screen::EquipmentManager;
+                if let Some(eq) = s
+                    .location_equipment
+                    .iter_mut()
+                    .find(|e| e.equipment_id == "dumbbell_pair")
+                {
+                    eq.constraint = EquipmentConstraint::FreeWeight {
+                        per_hand: true,
+                        min_lb: 15.0,
+                        max_lb: 53.0,
+                        increment_lb: 5.0,
+                        discrete_lb: Some(vec![15.0, 25.0, 35.0, 53.0]),
+                    };
+                    eq.updated_at = now / 1000;
+                    let _ = s.store.upsert_location_equipment(eq);
+                }
+                s.recompute_plan(now);
+                s.open_equipment_editor("dumbbell_pair", &mut tx);
+            }),
+            ("equipment-editor-barbell", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.select_location(crate::seed::GYM_LOC_ID, now, &mut tx);
+                s.screen = Screen::EquipmentManager;
+                s.open_equipment_editor("olympic_barbell", &mut tx);
+                s.eq_show_plate_inventory = true;
+            }),
+            ("equipment-editor-stack", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.select_location(crate::seed::GYM_LOC_ID, now, &mut tx);
+                s.screen = Screen::EquipmentManager;
+                s.open_equipment_editor("cable_stack", &mut tx);
+            }),
+            ("equipment-editor-bands", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.screen = Screen::EquipmentManager;
+                let first_band_id = s
+                    .location_equipment
+                    .iter()
+                    .find(|e| e.equipment_id == "resistance_bands")
+                    .and_then(|e| match &e.constraint {
+                        EquipmentConstraint::ResistanceBands { bands, .. } => {
+                            bands.first().map(|b| b.id.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some(bid) = first_band_id.as_deref() {
+                    s.set_band_color_tag("resistance_bands", bid, Some("Red"), now, &mut tx);
+                    s.open_equipment_editor("resistance_bands", &mut tx);
+                    s.eq_expanded_band_id = Some(bid.to_string());
+                } else {
+                    s.open_equipment_editor("resistance_bands", &mut tx);
+                }
+            }),
+            ("equipment-editor-bands-uses", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.screen = Screen::EquipmentManager;
+                let first_band_id = s
+                    .location_equipment
+                    .iter()
+                    .find(|e| e.equipment_id == "resistance_bands")
+                    .and_then(|e| match &e.constraint {
+                        EquipmentConstraint::ResistanceBands { bands, .. } => {
+                            bands.first().map(|b| b.id.clone())
+                        }
+                        _ => None,
+                    });
+                if let Some(bid) = first_band_id.as_deref() {
+                    s.set_band_color_tag("resistance_bands", bid, Some("Red"), now, &mut tx);
+                }
+                s.open_equipment_editor("resistance_bands", &mut tx);
+            }),
+            ("equipment-editor-station", |s| {
+                let mut tx = Tx::default();
+                s.screen = Screen::EquipmentManager;
+                s.open_equipment_editor("pullup_bar", &mut tx);
+            }),
             ("workout", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
@@ -5224,8 +6303,15 @@ mod tests {
         tap(&mut rt, "equipment_btn", 0.1);
         assert_eq!(rt.state.screen, Screen::EquipmentManager);
 
-        // Lower Home Gym dumbbell cap from 55 -> 50 lb each
-        tap(&mut rt, "cap_dec_dumbbell_pair", 0.2);
+        // Open Dumbbells typed editor and lower cap from 55 -> 50 lb each
+        tap(&mut rt, "eq_edit_dumbbell_pair", 0.15);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::EquipmentEditor {
+                equipment_id: "dumbbell_pair".into()
+            }
+        );
+        tap(&mut rt, "fw_max_dec", 0.2);
         let db_eq = rt
             .state
             .store
@@ -5235,11 +6321,14 @@ mod tests {
             .find(|e| e.equipment_id == "dumbbell_pair")
             .unwrap();
         assert_eq!(db_eq.constraint.max_setting_lb(), Some(50.0));
+        tap(&mut rt, "eq_editor_done_btn", 0.25);
+        assert_eq!(rt.state.overlay, Overlay::None);
 
-        // Scroll down to Weighted Bands card and add a new 25 lb weighted resistance band
-        rt.wheel(200.0, 500.0, -500.0);
-        rt.frame(0.25);
-        tap(&mut rt, "band_add_btn", 0.3);
+        // Open Weighted Bands typed editor and add a new 25 lb weighted resistance band
+        tap(&mut rt, "eq_edit_resistance_bands", 0.28);
+        rt.wheel(200.0, 500.0, -300.0);
+        rt.frame(0.3);
+        tap(&mut rt, "band_add_btn", 0.35);
         let band_eq = rt
             .state
             .store
@@ -5255,7 +6344,8 @@ mod tests {
             panic!("expected ResistanceBands constraint");
         }
 
-        // Back to Today
+        // Done closes editor; Back returns to Today
+        tap(&mut rt, "eq_editor_done_btn", 0.38);
         tap(&mut rt, "eq_back_btn", 0.4);
         assert_eq!(rt.state.screen, Screen::Today);
     }
@@ -5283,8 +6373,9 @@ mod tests {
         let (dx, _dy) = rt.find("eq_toggle_dumbbell_pair").expect("dumbbell toggle present");
         assert!(dx < 395.0, "dumbbell toggle overflowed right edge: x={dx}");
 
-        // Scroll down to Weighted Bands card; Band Stacking and Cap Boost are independent toggles
-        rt.wheel(200.0, 500.0, -500.0);
+        // Open Weighted Bands typed editor; Stacking and Cap Boost are independent toggles
+        tap(&mut rt, "eq_edit_resistance_bands", 0.12);
+        rt.wheel(200.0, 450.0, -500.0);
         rt.frame(0.15);
         tap(&mut rt, "band_stack_toggle", 0.2);
         let band_after_stack = rt
@@ -5302,7 +6393,9 @@ mod tests {
             panic!("expected bands");
         }
 
-        tap(&mut rt, "band_cap_boost_toggle", 0.3);
+        rt.wheel(200.0, 450.0, -400.0);
+        rt.frame(0.25);
+        tap(&mut rt, "band_use_cap_boost", 0.3);
         let band_after_boost = rt
             .state
             .store
@@ -5315,6 +6408,7 @@ mod tests {
             assert!(!allow_stacking);
             assert!(!uses.cap_boost);
         }
+        tap(&mut rt, "eq_editor_done_btn", 0.35);
 
         // Create a 3rd custom location ("Hotel Gym") with Empty preset
         tap(&mut rt, "eq_new_loc_btn", 0.4);
@@ -5328,7 +6422,7 @@ mod tests {
         assert_eq!(rt.state.active_location().unwrap().name, "Hotel Gym");
         assert_eq!(rt.state.location_equipment.len(), 0);
 
-        // Add Kettlebells via "+ Add Equipment" modal, then remove them
+        // Add Kettlebells via "+ Add Equipment" modal, then remove them from EquipmentEditor
         tap(&mut rt, "eq_empty_add_btn", 0.7);
         assert_eq!(rt.state.overlay, Overlay::AddEquipment);
         tap(&mut rt, "add_eq_btn_kettlebells", 0.8);
@@ -5336,7 +6430,11 @@ mod tests {
         assert_eq!(rt.state.location_equipment.len(), 1);
         assert_eq!(rt.state.location_equipment[0].equipment_id, "kettlebells");
 
-        tap(&mut rt, "eq_remove_kettlebells", 1.0);
+        tap(&mut rt, "eq_edit_kettlebells", 0.95);
+        rt.wheel(200.0, 450.0, -500.0);
+        rt.frame(0.98);
+        tap(&mut rt, "eq_editor_remove_btn", 1.0);
+        assert_eq!(rt.state.overlay, Overlay::None);
         assert_eq!(rt.state.location_equipment.len(), 0);
 
         // Android Back (Key::Escape) dismisses an open modal first, then navigates Equipment -> Today
@@ -7019,6 +8117,15 @@ mod tests {
         tap(&mut rt, "equipment_btn", 0.1);
         assert_eq!(rt.state.screen, Screen::EquipmentManager);
 
+        // Open Dumbbells Typed Equipment Editor
+        tap(&mut rt, "eq_edit_dumbbell_pair", 0.15);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::EquipmentEditor {
+                equipment_id: "dumbbell_pair".into()
+            }
+        );
+
         // Verify all FreeWeight increment chips fit inside a narrow 360dp viewport
         for key in [
             "inc_preset_dumbbell_pair_1",
@@ -7047,7 +8154,7 @@ mod tests {
         assert_eq!(db_after_preset.constraint.weight_increment_lb(), Some(2.5));
 
         // Cap stepper now steps by the configured 2.5 lb increment (55 -> 52.5 -> 55)
-        tap(&mut rt, "cap_dec_dumbbell_pair", 0.25);
+        tap(&mut rt, "fw_max_dec", 0.25);
         let db_after_dec = rt
             .state
             .store
@@ -7057,7 +8164,7 @@ mod tests {
             .find(|e| e.equipment_id == "dumbbell_pair")
             .unwrap();
         assert_eq!(db_after_dec.constraint.max_setting_lb(), Some(52.5));
-        tap(&mut rt, "cap_inc_dumbbell_pair", 0.3);
+        tap(&mut rt, "fw_max_inc", 0.3);
 
         // 2. Custom fractional increment (1.25 lb) via bottom sheet + invalid input validation
         tap(&mut rt, "inc_custom_dumbbell_pair", 0.35);
@@ -7080,11 +8187,16 @@ mod tests {
         assert!(matches!(rt.state.overlay, Overlay::EditWeightIncrement { .. }));
         assert!(rt.state.increment_error.is_some());
 
-        // Valid custom decimal ("1.25") persists to SQLite and closes sheet
+        // Valid custom decimal ("1.25") persists to SQLite and returns cleanly to EquipmentEditor
         rt.state.increment_input = TextEdit::new("1.25");
         rt.frame(0.5);
         tap(&mut rt, "save_increment_btn", 0.55);
-        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::EquipmentEditor {
+                equipment_id: "dumbbell_pair".into()
+            }
+        );
         let db_custom = rt
             .state
             .store
@@ -7094,10 +8206,10 @@ mod tests {
             .find(|e| e.equipment_id == "dumbbell_pair")
             .unwrap();
         assert_eq!(db_custom.constraint.weight_increment_lb(), Some(1.25));
+        tap(&mut rt, "eq_editor_done_btn", 0.58);
 
         // 3. Weighted Station (Pull-Up Bar) custom added-weight increment (1.5 lb) & cap step
-        rt.wheel(180.0, 400.0, -320.0);
-        rt.frame(0.6);
+        tap(&mut rt, "eq_edit_pullup_bar", 0.6);
         tap(&mut rt, "inc_custom_pullup_bar", 0.65);
         assert_eq!(
             rt.state.overlay,
@@ -7108,8 +8220,13 @@ mod tests {
         rt.state.increment_input = TextEdit::new("1.5");
         rt.frame(0.7);
         tap(&mut rt, "save_increment_btn", 0.75);
-        assert_eq!(rt.state.overlay, Overlay::None);
-        tap(&mut rt, "station_inc_pullup_bar", 0.8);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::EquipmentEditor {
+                equipment_id: "pullup_bar".into()
+            }
+        );
+        tap(&mut rt, "station_max_inc", 0.8);
         let pullup_after = rt
             .state
             .store
@@ -7120,14 +8237,16 @@ mod tests {
             .unwrap();
         assert_eq!(pullup_after.constraint.weight_increment_lb(), Some(1.5));
         assert_eq!(pullup_after.constraint.max_setting_lb(), Some(46.5));
+        tap(&mut rt, "eq_editor_done_btn", 0.82);
 
         // 4. Switch to Commercial Gym to test PlateLoaded (Olympic Barbell) & SelectorizedStack (Cable Stack)
         tap(&mut rt, &format!("eq_loc_{GYM_LOC_ID}"), 0.85);
         assert_eq!(rt.state.active_location_id, GYM_LOC_ID);
 
         // PlateLoaded: custom 1.25 lb plate pair (0.625 lb per side micro-plates)
-        rt.wheel(180.0, 400.0, -240.0);
-        rt.frame(0.9);
+        tap(&mut rt, "eq_edit_olympic_barbell", 0.9);
+        rt.wheel(180.0, 400.0, -260.0);
+        rt.frame(0.92);
         tap(&mut rt, "inc_custom_olympic_barbell", 0.95);
         assert_eq!(
             rt.state.overlay,
@@ -7147,16 +8266,18 @@ mod tests {
             .find(|e| e.equipment_id == "olympic_barbell")
             .unwrap();
         assert_eq!(bb_after.constraint.weight_increment_lb(), Some(1.25));
+        tap(&mut rt, "eq_editor_done_btn", 1.08);
 
         // SelectorizedStack: scroll until stack_pin_cable_stack is cleanly inside viewport
+        tap(&mut rt, "eq_edit_cable_stack", 1.1);
         for step_i in 0..8 {
             if let Some((_, y)) = rt.find("stack_pin_cable_stack") {
-                if y >= 150.0 && y <= vh - 40.0 {
+                if y >= 120.0 && y <= vh - 160.0 {
                     break;
                 }
-                let delta = if y > vh - 40.0 { -220.0 } else { 220.0 };
+                let delta = if y > vh - 160.0 { -220.0 } else { 220.0 };
                 rt.wheel(180.0, 400.0, delta);
-                rt.frame(1.1 + step_i as f64 * 0.01);
+                rt.frame(1.12 + step_i as f64 * 0.01);
             }
         }
         tap(&mut rt, "stack_pin_cable_stack", 1.2);
@@ -7170,7 +8291,12 @@ mod tests {
         rt.state.pin_input = TextEdit::new("2.5");
         rt.frame(1.25);
         tap(&mut rt, "save_increment_btn", 1.3);
-        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::EquipmentEditor {
+                equipment_id: "cable_stack".into()
+            }
+        );
         let cable_after = rt
             .state
             .store
@@ -7186,6 +8312,7 @@ mod tests {
         } else {
             panic!("expected SelectorizedStack");
         }
+        tap(&mut rt, "eq_editor_done_btn", 1.31);
 
         // 5. Switch back to Home Gym (1.25 lb DB step), start Push workout, verify workout stepper uses exact 1.25 lb step!
         tap(&mut rt, &format!("eq_loc_{HOME_LOC_ID}"), 1.3);
@@ -7230,6 +8357,227 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn typed_equipment_editors_persist_all_five_variants_and_update_preview() {
+        use crate::seed::GYM_LOC_ID;
+
+        let base_ms: i64 = 1_798_500_000_000;
+        let vw = 360.0f32;
+        let vh = 800.0f32;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::new_in_memory(base_ms), view::view, (vw, vh), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "equipment_btn", 0.05);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+
+        // 1. FreeWeight -> Discrete Weight List, add 53 lb, verify SQLite & preview
+        tap(&mut rt, "eq_edit_dumbbell_pair", 0.1);
+        tap(&mut rt, "fw_mode_discrete", 0.15);
+        assert!(rt.find("eq_live_preview").is_some());
+        rt.wheel(180.0, 400.0, -240.0);
+        rt.frame(0.18);
+        rt.state.eq_discrete_input = TextEdit::new("53");
+        rt.frame(0.2);
+        tap(&mut rt, "fw_discrete_add_btn", 0.25);
+        let db = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .unwrap();
+        if let EquipmentConstraint::FreeWeight { discrete_lb: Some(list), .. } = db.constraint {
+            assert!(list.iter().any(|&w| (w - 53.0).abs() < 0.01));
+        } else {
+            panic!("expected discrete FreeWeight list");
+        }
+        tap(&mut rt, "eq_editor_done_btn", 0.3);
+
+        // 2. PlateLoaded -> bar_preset_35 + toggle plate inventory & increment 45 lb pair
+        tap(&mut rt, &format!("eq_loc_{GYM_LOC_ID}"), 0.35);
+        tap(&mut rt, "eq_edit_olympic_barbell", 0.4);
+        tap(&mut rt, "bar_preset_35", 0.45);
+        rt.wheel(180.0, 400.0, -320.0);
+        rt.frame(0.48);
+        tap(&mut rt, "plate_inv_toggle", 0.5);
+        assert!(rt.state.eq_show_plate_inventory);
+        rt.wheel(180.0, 400.0, -260.0);
+        rt.frame(0.52);
+        tap(&mut rt, "plate_pair_inc_45", 0.55);
+        let bb = rt
+            .state
+            .store
+            .list_location_equipment(GYM_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "olympic_barbell")
+            .unwrap();
+        if let EquipmentConstraint::PlateLoaded {
+            bar_weight_lb,
+            plate_pairs: Some(pairs),
+            ..
+        } = bb.constraint
+        {
+            assert_eq!(bar_weight_lb, 35.0);
+            assert!(pairs.iter().any(|(w, c)| (*w - 45.0).abs() < 0.01 && *c == 5));
+        } else {
+            panic!("expected PlateLoaded with plate_pairs");
+        }
+        tap(&mut rt, "eq_editor_done_btn", 0.6);
+
+        // 3. SelectorizedStack -> min_lb, pin_7_5, pulley_2_1
+        tap(&mut rt, "eq_edit_cable_stack", 0.65);
+        tap(&mut rt, "stack_min_inc", 0.7);
+        for _ in 0..6 {
+            if let Some((_, y)) = rt.find("pin_7_5") {
+                if y >= 120.0 && y <= vh - 160.0 {
+                    break;
+                }
+                rt.wheel(180.0, 400.0, -220.0);
+                rt.frame(0.72);
+            }
+        }
+        tap(&mut rt, "pin_7_5", 0.75);
+        for _ in 0..4 {
+            if let Some((_, y)) = rt.find("pulley_1_1") {
+                if y >= 120.0 && y <= vh - 160.0 {
+                    break;
+                }
+                rt.wheel(180.0, 400.0, -180.0);
+                rt.frame(0.77);
+            }
+        }
+        tap(&mut rt, "pulley_1_1", 0.8);
+        tap(&mut rt, "pulley_2_1", 0.85);
+        let cable = rt
+            .state
+            .store
+            .list_location_equipment(GYM_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "cable_stack")
+            .unwrap();
+        if let EquipmentConstraint::SelectorizedStack {
+            min_lb,
+            add_on_pin_lb,
+            pulley_ratio,
+            ..
+        } = cable.constraint
+        {
+            assert_eq!(min_lb, 20.0);
+            assert_eq!(add_on_pin_lb, Some(7.5));
+            assert_eq!(pulley_ratio, anyset_domain::PulleyRatio::TwoToOne);
+        } else {
+            panic!("expected SelectorizedStack");
+        }
+        tap(&mut rt, "eq_editor_done_btn", 0.9);
+
+        // 4. ResistanceBands -> expand band, edit rating + pair + labeled color + all 3 BandUses
+        tap(&mut rt, &format!("eq_loc_{HOME_LOC_ID}"), 0.95);
+        tap(&mut rt, "eq_edit_resistance_bands", 1.0);
+        let first_band_id = rt
+            .state
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == "resistance_bands")
+            .and_then(|e| match &e.constraint {
+                EquipmentConstraint::ResistanceBands { bands, .. } => {
+                    bands.first().map(|b| b.id.clone())
+                }
+                _ => None,
+            })
+            .expect("seed bands present");
+        tap(&mut rt, &format!("band_expand_{first_band_id}"), 1.05);
+        tap(&mut rt, "band_eff_inc", 1.1);
+        for _ in 0..6 {
+            if let Some((_, y)) = rt.find("band_color_red") {
+                if y >= 120.0 && y <= vh - 160.0 {
+                    break;
+                }
+                rt.wheel(180.0, 400.0, -220.0);
+                rt.frame(1.12);
+            }
+        }
+        tap(&mut rt, "band_color_red", 1.2);
+        for key in ["band_use_standalone", "band_use_assistance", "band_use_cap_boost"] {
+            for _ in 0..8 {
+                if let Some((_, y)) = rt.find(key) {
+                    if y >= 120.0 && y <= vh - 160.0 {
+                        break;
+                    }
+                    rt.wheel(180.0, 400.0, -220.0);
+                    rt.frame(1.25);
+                }
+            }
+            tap(&mut rt, key, 1.3);
+        }
+        let bands_after = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "resistance_bands")
+            .unwrap();
+        if let EquipmentConstraint::ResistanceBands { bands, uses, .. } = bands_after.constraint {
+            let b = bands.iter().find(|b| b.id == first_band_id).unwrap();
+            assert_eq!(b.effective_lb, 20.0);
+            assert_eq!(b.color_tag.as_deref(), Some("Red"));
+            assert!(!uses.standalone);
+            assert!(!uses.assistance);
+            assert!(!uses.cap_boost);
+        } else {
+            panic!("expected ResistanceBands");
+        }
+        tap(&mut rt, "eq_editor_done_btn", 1.35);
+
+        // 5. Station -> toggle supports_added_weight off & back on, adjust max_added_weight_lb
+        tap(&mut rt, "eq_edit_pullup_bar", 1.4);
+        tap(&mut rt, "station_added_toggle", 1.45);
+        let pu_off = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "pullup_bar")
+            .unwrap();
+        if let EquipmentConstraint::Station { supports_added_weight, .. } = pu_off.constraint {
+            assert!(!supports_added_weight);
+        } else {
+            panic!("expected Station");
+        }
+        tap(&mut rt, "station_added_toggle", 1.5);
+        tap(&mut rt, "station_max_inc", 1.55);
+        let pu_on = rt
+            .state
+            .store
+            .list_location_equipment(HOME_LOC_ID)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.equipment_id == "pullup_bar")
+            .unwrap();
+        if let EquipmentConstraint::Station {
+            supports_added_weight,
+            max_added_weight_lb,
+            ..
+        } = pu_on.constraint
+        {
+            assert!(supports_added_weight);
+            assert_eq!(max_added_weight_lb, Some(50.0));
+        } else {
+            panic!("expected Station");
+        }
+        tap(&mut rt, "eq_editor_done_btn", 1.6);
+        assert_eq!(rt.state.overlay, Overlay::None);
     }
 
     #[test]
