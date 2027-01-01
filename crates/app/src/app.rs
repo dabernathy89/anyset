@@ -369,6 +369,9 @@ pub struct State {
     pub reacclimation_dismissed: bool,
     pub bypass_reacclimation: bool,
     pub plan: PlannedWorkout,
+    /// Exercises the user added to Today's plan, in order. `recompute_plan` re-appends them as the
+    /// last blocks of `plan`, so plan rebuilds keep them. Cleared once a workout starts with them.
+    pub added_plan_exercise_ids: Vec<String>,
     // Active workout (when in Warmup / Workout / Stretch / Summary, or paused on Today)
     pub active: Option<ActiveWorkout>,
     pub active_recovered: bool,
@@ -762,6 +765,7 @@ impl State {
             add_exercise_search: TextEdit::default(),
             add_exercise_available_only: true,
             add_exercise_category: None,
+            added_plan_exercise_ids: Vec::new(),
             platform,
             rest_alert_mode,
             keep_screen_on,
@@ -1519,6 +1523,19 @@ impl State {
                 now_epoch_sec: now_sec,
             },
         );
+        for exercise_id in self.added_plan_exercise_ids.clone() {
+            self.append_added_plan_block(&exercise_id, now_sec);
+        }
+    }
+
+    fn append_added_plan_block(&mut self, exercise_id: &str, now_sec: i64) {
+        let Some(block) = self.ad_hoc_block(exercise_id, now_sec) else {
+            return;
+        };
+        let added_min =
+            (((block.sets as f32) * (45.0 + block.rest_between_sets_sec as f32)) / 60.0).ceil() as u16;
+        self.plan.estimated_duration_min = self.plan.estimated_duration_min.saturating_add(added_min);
+        self.plan.blocks.push(block);
     }
 
     pub fn set_exercise_preference(
@@ -1535,6 +1552,9 @@ impl State {
             Some(pref)
         };
         let _ = self.store.set_exercise_preference(exercise_id, next, now_sec);
+        if next == Some(ExercisePreference::Excluded) {
+            self.added_plan_exercise_ids.retain(|id| id != exercise_id);
+        }
         match next {
             Some(p) => {
                 self.exercise_preferences.insert(exercise_id.to_string(), p);
@@ -2492,6 +2512,7 @@ impl State {
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
         self.active = Some(active);
+        self.added_plan_exercise_ids.clear();
         self.active_recovered = false;
         self.overlay = Overlay::None;
         self.screen = if has_warmup { Screen::Warmup } else { Screen::Workout };
@@ -3697,6 +3718,18 @@ impl State {
             if let Some(slot) = pb.exercises.get_mut(slot_idx) {
                 *slot = prescribed;
             }
+            // Added exercises are the plan's last blocks; keep the swapped-in one on rebuild.
+            let first_added = self
+                .plan
+                .blocks
+                .len()
+                .saturating_sub(self.added_plan_exercise_ids.len());
+            if let Some(id) = block_idx
+                .checked_sub(first_added)
+                .and_then(|i| self.added_plan_exercise_ids.get_mut(i))
+            {
+                *id = new_exercise_id.to_string();
+            }
         }
 
         if let Some((session_id, block_id, cap_adaptation, blk_order)) = persist_block_info {
@@ -3803,44 +3836,32 @@ impl State {
         }
     }
 
+    /// Adds or removes planned sets/rounds. Never finishes a block: "Complete early" does that.
     pub fn adjust_active_block_sets(&mut self, block_idx: usize, delta: i8, now_ms: i64, tx: &mut Tx) {
-        let should_finish_current = {
-            let Some(active) = &mut self.active else {
-                return;
-            };
-            let is_cur = block_idx == active.block_idx;
-            let Some(blk) = active.blocks.get_mut(block_idx) else {
-                return;
-            };
-            if blk.completed {
-                return;
-            }
-            let completed_rounds = block_completed_rounds(blk);
-            let min_rounds = completed_rounds.max(1);
-            let new_total = (blk.total_rounds as i16 + delta as i16).clamp(min_rounds as i16, 10) as u8;
-            if new_total == blk.total_rounds {
-                tx.haptic(Haptic::Notify(HapticOutcome::Warning));
-                return;
-            }
-            blk.total_rounds = new_total;
-            if is_cur && blk.current_round > blk.total_rounds {
-                blk.current_round = blk.total_rounds;
-            }
-            if is_cur && completed_rounds >= blk.total_rounds {
-                blk.completed = true;
-                true
-            } else {
-                false
-            }
+        let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.blocks.get_mut(block_idx))
+        else {
+            return;
         };
-
-        if should_finish_current {
-            self.overlay = Overlay::None;
-            self.advance_to_next_block_or_finish(now_ms, tx);
-        } else {
-            self.persist_active_checkpoint(now_ms);
-            tx.haptic(Haptic::Selection);
+        if blk.completed {
+            return;
         }
+        let total = blk.total_rounds;
+        let new_total = if delta < 0 {
+            let floor = block_min_rounds(blk).min(total);
+            total.saturating_add_signed(delta).max(floor)
+        } else {
+            total.saturating_add_signed(delta).min(total.max(10))
+        };
+        if new_total == total {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        blk.total_rounds = new_total;
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
     }
 
     pub fn open_add_exercise_picker(&mut self, target: AddExerciseTarget, tx: &mut Tx) {
@@ -3923,23 +3944,15 @@ impl State {
             .collect()
     }
 
-    pub fn add_exercise_to_session(
-        &mut self,
-        target: AddExerciseTarget,
-        exercise_id: &str,
-        now_ms: i64,
-        tx: &mut Tx,
-    ) {
-        let Some(spec) = self.catalog.get(exercise_id).cloned() else {
-            return;
-        };
+    fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
+        let spec = self.catalog.get(exercise_id)?;
         let prescribed = prescribe_for_history(
             &self.catalog,
-            &spec,
+            spec,
             &self.location_equipment,
             &self.history,
             self.default_target_rir,
-            now_ms / 1000,
+            now_sec,
             self.bypass_reacclimation,
         );
 
@@ -3965,22 +3978,44 @@ impl State {
             * 5)
             .clamp(30, 300);
 
+        Some(PlannedBlock {
+            execution_mode,
+            role,
+            group_label: None,
+            exercises: vec![prescribed],
+            sets,
+            rest_between_sets_sec: rest_sec,
+        })
+    }
+
+    pub fn add_exercise_to_session(
+        &mut self,
+        target: AddExerciseTarget,
+        exercise_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
         match target {
             AddExerciseTarget::TodayPlan => {
-                self.plan.blocks.push(PlannedBlock {
-                    execution_mode,
-                    role,
-                    group_label: None,
-                    exercises: vec![prescribed],
-                    sets,
-                    rest_between_sets_sec: rest_sec,
-                });
-                let added_min = (((sets as f32) * (45.0 + rest_sec as f32)) / 60.0).ceil() as u16;
-                self.plan.estimated_duration_min =
-                    self.plan.estimated_duration_min.saturating_add(added_min);
+                if self.catalog.get(exercise_id).is_none() {
+                    return;
+                }
+                self.added_plan_exercise_ids.push(exercise_id.to_string());
+                self.append_added_plan_block(exercise_id, now_ms / 1000);
                 self.overlay = Overlay::None;
             }
             AddExerciseTarget::ActiveWorkout => {
+                let Some(block) = self.ad_hoc_block(exercise_id, now_ms / 1000) else {
+                    return;
+                };
+                let PlannedBlock {
+                    execution_mode,
+                    role,
+                    exercises,
+                    sets,
+                    rest_between_sets_sec: rest_sec,
+                    ..
+                } = block;
                 if let Some(active) = &mut self.active {
                     let block_id = format!("blk-{}", Uuid::now_v7());
                     let block_order = active.blocks.len() as u16;
@@ -3993,8 +4028,8 @@ impl State {
                         group_label: None,
                         group_slot: None,
                         transition_sec: None,
-                        planned_exercise_id: spec.id.clone(),
-                        cap_adaptation: prescribed.cap_adaptation.clone(),
+                        planned_exercise_id: exercise_id.to_string(),
+                        cap_adaptation: exercises[0].cap_adaptation.clone(),
                         tempo_cue: None,
                         burst_target_count: if execution_mode == ExecutionMode::Cluster {
                             Some(3)
@@ -4016,7 +4051,7 @@ impl State {
                         execution_mode,
                         role,
                         group_label: None,
-                        slots: vec![prescribed],
+                        slots: exercises,
                         total_rounds: sets,
                         current_round: 1,
                         active_slot: 0,
@@ -4174,8 +4209,9 @@ pub fn block_completed_rounds(blk: &ActiveBlock) -> u8 {
     }
 }
 
+/// Fewest rounds an unfinished block can be trimmed to: what's logged plus one still to do.
 pub fn block_min_rounds(blk: &ActiveBlock) -> u8 {
-    block_completed_rounds(blk).max(1)
+    block_completed_rounds(blk).saturating_add(1)
 }
 
 pub fn readiness_status_word(readiness: f32) -> &'static str {
@@ -8815,9 +8851,7 @@ mod tests {
             block_min_rounds(&rt.state.active.as_ref().unwrap().blocks[0]);
         for i in 0..5 {
             tap(&mut rt, "la_sets_dec_0", 1.6 + i as f64 * 0.05);
-            if rt.state.overlay != Overlay::Lookahead {
-                break;
-            }
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
         }
         let blk0 = &rt.state.active.as_ref().unwrap().blocks[0];
         assert!(
@@ -8825,6 +8859,106 @@ mod tests {
             "total_rounds ({}) dropped below logged floor ({expected_floor})",
             blk0.total_rounds
         );
+    }
+
+    #[test]
+    fn removing_sets_never_finishes_an_exercise_or_the_workout() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(base_ms);
+        let mut tx = Tx::default();
+        s.include_warmup = false;
+        s.include_stretch = false;
+        s.recompute_plan(base_ms);
+        s.plan.blocks.retain(|b| b.execution_mode == ExecutionMode::Sequential);
+        s.plan.blocks.truncate(1);
+        s.plan.blocks[0].sets = 3;
+        s.start_workout(base_ms, &mut tx);
+
+        s.log_current_set(base_ms + 5_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        for _ in 0..3 {
+            s.adjust_active_block_sets(0, -1, base_ms + 6_000, &mut tx);
+        }
+        let blk = &s.active.as_ref().unwrap().blocks[0];
+        assert_eq!((blk.total_rounds, blk.completed), (2, false));
+        assert_eq!(s.screen, Screen::Workout);
+
+        // The remaining set can still be logged, and logging it is what finishes the workout.
+        s.skip_rest(base_ms + 7_000, &mut tx);
+        s.log_current_set(base_ms + 20_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().all_session_sets.len(), 2);
+        assert_eq!(s.screen, Screen::Summary);
+
+        // Myo-reps: on the last set's short pause every round is already logged. "−" must neither
+        // finish the block nor raise the total.
+        let mut s = State::new_in_memory(base_ms);
+        s.include_warmup = false;
+        s.include_stretch = false;
+        s.plan.blocks.truncate(1);
+        s.plan.blocks[0].execution_mode = ExecutionMode::Cluster;
+        s.plan.blocks[0].exercises.truncate(1);
+        s.plan.blocks[0].sets = 1;
+        s.start_workout(base_ms, &mut tx);
+        s.log_current_set(base_ms + 5_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
+        s.adjust_active_block_sets(0, -1, base_ms + 6_000, &mut tx);
+        let active = s.active.as_ref().unwrap();
+        assert_eq!((active.blocks[0].total_rounds, active.blocks[0].completed), (1, false));
+        assert_eq!(active.phase, WorkoutPhase::ShortPause);
+    }
+
+    #[test]
+    fn exercises_added_on_today_survive_plan_rebuilds_until_the_workout_starts() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(base_ms);
+        let mut tx = Tx::default();
+        let tail = |s: &State, n: usize| -> Vec<String> {
+            s.plan.blocks[s.plan.blocks.len() - n..]
+                .iter()
+                .map(|b| b.exercises[0].exercise_id.clone())
+                .collect()
+        };
+        let ids: Vec<String> = s
+            .filtered_add_exercise_candidates(4)
+            .iter()
+            .map(|(ex, _)| ex.id.clone())
+            .collect();
+        for id in &ids[..2] {
+            s.add_exercise_to_session(AddExerciseTarget::TodayPlan, id, base_ms, &mut tx);
+        }
+        assert_eq!(tail(&s, 2), ids[..2]);
+
+        s.set_split(SplitKind::Push, base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+        s.set_duration(30, base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+        s.toggle_warmup(base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+
+        // The estimate covers the added blocks after a rebuild, without double counting.
+        let with_added = s.plan.estimated_duration_min;
+        s.recompute_plan(base_ms);
+        assert_eq!(s.plan.estimated_duration_min, with_added);
+        let added = std::mem::take(&mut s.added_plan_exercise_ids);
+        s.recompute_plan(base_ms);
+        assert!(s.plan.estimated_duration_min < with_added);
+        s.added_plan_exercise_ids = added;
+        s.recompute_plan(base_ms);
+
+        // Swapping an added exercise sticks too; excluding one drops it.
+        let last = s.plan.blocks.len() - 1;
+        s.apply_swap(last, 0, &ids[2], base_ms, &mut tx);
+        s.recompute_plan(base_ms);
+        assert_eq!(tail(&s, 2), [ids[0].clone(), ids[2].clone()]);
+        s.set_exercise_preference(&ids[0], ExercisePreference::Excluded, base_ms, &mut tx);
+        assert_eq!(s.added_plan_exercise_ids, [ids[2].clone()]);
+        assert_eq!(tail(&s, 1), [ids[2].clone()]);
+
+        // Starting the workout uses them up, so they don't leak into the next plan.
+        s.start_workout(base_ms, &mut tx);
+        let active = s.active.as_ref().unwrap();
+        assert_eq!(active.blocks.last().unwrap().slots[0].exercise_id, ids[2]);
+        assert!(s.added_plan_exercise_ids.is_empty());
     }
 
     #[test]
