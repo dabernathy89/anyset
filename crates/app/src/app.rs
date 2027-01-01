@@ -49,6 +49,10 @@ use crate::seed::{
     EQUIPMENT_CATALOG, HOME_LOC_ID, LocationPreset, default_equipment_item, ensure_seeded,
     load_catalog,
 };
+pub use crate::units::{
+    DistanceUnit, UnitOverride, UnitPrefs, WeightUnit, display_step_in_unit, format_lb,
+    round2 as round2_lb, step_canonical_lb_by_display_delta, step_in_display_unit, to_canonical_lb,
+};
 use crate::view;
 
 pub const CTA_LOCK_MS: i64 = 600;
@@ -348,6 +352,9 @@ pub struct ActiveBlock {
     /// Per-slot warm-up set progress (only applies on Round 1 before working sets).
     #[serde(default)]
     pub slot_warmup_idx: Vec<usize>,
+    /// Per-slot session-only unit overrides (falls back to global `State::units` when unset).
+    #[serde(default)]
+    pub slot_unit_overrides: Vec<UnitOverride>,
     pub block_time_cap_sec: Option<u32>,
     pub work_interval_sec: Option<u16>,
     pub logged_sets: Vec<LoggedRow>,
@@ -384,6 +391,13 @@ impl ActiveBlock {
                 sl.warmup_sets.len().saturating_sub(done)
             })
             .sum()
+    }
+
+    pub fn slot_unit_override(&self, slot_idx: usize) -> UnitOverride {
+        self.slot_unit_overrides
+            .get(slot_idx)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -528,7 +542,7 @@ pub struct State {
     pub active: Option<ActiveWorkout>,
     pub active_recovered: bool,
     // Equipment manager & custom location scratch inputs
-    pub new_band_lb: u16,
+    pub new_band_lb: f32,
     pub new_location_name: TextEdit,
     pub new_location_preset: LocationPreset,
     pub eq_search: TextEdit,
@@ -587,6 +601,7 @@ pub struct State {
     pub platform: Box<dyn PlatformBridge>,
     pub rest_alert_mode: RestAlertMode,
     pub keep_screen_on: bool,
+    pub units: UnitPrefs,
     pub stretch_hold_sec: i32,
     pub stretch_auto_advance: bool,
     last_keep_screen_on_applied: Option<bool>,
@@ -753,6 +768,22 @@ impl State {
             .flatten()
             .map(|raw| raw.trim() != "0" && !raw.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let weight_unit = store
+            .get_setting("weight_unit")
+            .ok()
+            .flatten()
+            .map(|raw| WeightUnit::from_setting_str(&raw))
+            .unwrap_or_default();
+        let distance_unit = store
+            .get_setting("distance_unit")
+            .ok()
+            .flatten()
+            .map(|raw| DistanceUnit::from_setting_str(&raw))
+            .unwrap_or_default();
+        let units = UnitPrefs {
+            weight: weight_unit,
+            distance: distance_unit,
+        };
         let stretch_hold_sec = store
             .get_setting("stretch_hold_sec")
             .ok()
@@ -965,7 +996,7 @@ impl State {
             plan,
             active: recovered_active,
             active_recovered,
-            new_band_lb: 25,
+            new_band_lb: 25.0,
             new_location_name: TextEdit::default(),
             new_location_preset: LocationPreset::HomeBasics,
             eq_search: TextEdit::default(),
@@ -1018,6 +1049,7 @@ impl State {
             platform,
             rest_alert_mode,
             keep_screen_on,
+            units,
             stretch_hold_sec,
             stretch_auto_advance,
             last_keep_screen_on_applied: None,
@@ -1096,6 +1128,172 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    pub fn set_weight_unit(&mut self, unit: WeightUnit, tx: &mut Tx) {
+        self.units.weight = unit;
+        let _ = self.store.set_setting("weight_unit", unit.as_setting_str());
+        // If increment editor is currently open, refresh inputs to show the active unit cleanly.
+        if let Overlay::EditWeightIncrement { equipment_id } = &self.overlay {
+            let eq_id = equipment_id.clone();
+            if let Some(eq) = self
+                .location_equipment
+                .iter()
+                .find(|e| e.equipment_id == eq_id)
+            {
+                if let Some(step) = eq.constraint.weight_increment_lb() {
+                    self.increment_input = TextEdit::new(format_lb(
+                        crate::units::display_step_in_unit(step, self.units.weight),
+                    ));
+                }
+                if let EquipmentConstraint::SelectorizedStack {
+                    add_on_pin_lb: Some(pin),
+                    ..
+                } = &eq.constraint
+                {
+                    if *pin > 0.0 {
+                        self.pin_input = TextEdit::new(self.units.format_weight_value(*pin));
+                    }
+                }
+                self.increment_error = None;
+            }
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_distance_unit(&mut self, unit: DistanceUnit, tx: &mut Tx) {
+        self.units.distance = unit;
+        let _ = self
+            .store
+            .set_setting("distance_unit", unit.as_setting_str());
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Effective units for a specific `(block_idx, slot_idx)` in the active workout,
+    /// falling back to the global `self.units` when no per-exercise override is set.
+    pub fn effective_units_for_slot(&self, block_idx: usize, slot_idx: usize) -> UnitPrefs {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .map(|b| b.slot_unit_override(slot_idx).resolve(self.units))
+            .unwrap_or(self.units)
+    }
+
+    /// Effective units for the currently active workout block & slot.
+    pub fn active_units(&self) -> UnitPrefs {
+        self.active
+            .as_ref()
+            .and_then(|a| {
+                a.blocks
+                    .get(a.block_idx)
+                    .map(|b| b.slot_unit_override(b.active_slot).resolve(self.units))
+            })
+            .unwrap_or(self.units)
+    }
+
+    /// Effective units for a logged set inside `block_idx`, matching its `exercise_id` slot
+    /// (so superset slots with mixed overrides format each exercise in its own unit).
+    pub fn effective_units_for_logged_set(&self, block_idx: usize, exercise_id: &str) -> UnitPrefs {
+        let Some(blk) = self.active.as_ref().and_then(|a| a.blocks.get(block_idx)) else {
+            return self.units;
+        };
+        let slot_idx = blk
+            .slots
+            .iter()
+            .position(|sl| sl.exercise_id == exercise_id)
+            .unwrap_or(blk.active_slot);
+        blk.slot_unit_override(slot_idx).resolve(self.units)
+    }
+
+    pub fn is_slot_weight_overridden(&self, block_idx: usize, slot_idx: usize) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .is_some_and(|b| b.slot_unit_override(slot_idx).is_weight_overridden(self.units))
+    }
+
+    pub fn is_slot_distance_overridden(&self, block_idx: usize, slot_idx: usize) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .is_some_and(|b| {
+                b.slot_unit_override(slot_idx)
+                    .is_distance_overridden(self.units)
+            })
+    }
+
+    /// Session-only weight unit override for one exercise slot inside the active workout.
+    /// Setting it back to the global unit clears the override cleanly.
+    pub fn set_slot_weight_unit(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        unit: WeightUnit,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let global_weight = self.units.weight;
+        let changed = if let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|a| a.blocks.get_mut(block_idx))
+        {
+            if slot_idx < blk.slots.len() {
+                if blk.slot_unit_overrides.len() < blk.slots.len() {
+                    blk.slot_unit_overrides
+                        .resize(blk.slots.len(), UnitOverride::default());
+                }
+                let desired = (unit != global_weight).then_some(unit);
+                let prev = blk.slot_unit_overrides[slot_idx].weight;
+                blk.slot_unit_overrides[slot_idx].weight = desired;
+                prev != desired
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    /// Session-only distance unit override for one conditioning slot inside the active workout.
+    /// Setting it back to the global unit clears the override cleanly.
+    pub fn set_slot_distance_unit(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        unit: DistanceUnit,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let global_distance = self.units.distance;
+        let changed = if let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|a| a.blocks.get_mut(block_idx))
+        {
+            if slot_idx < blk.slots.len() {
+                if blk.slot_unit_overrides.len() < blk.slots.len() {
+                    blk.slot_unit_overrides
+                        .resize(blk.slots.len(), UnitOverride::default());
+                }
+                let desired = (unit != global_distance).then_some(unit);
+                let prev = blk.slot_unit_overrides[slot_idx].distance;
+                blk.slot_unit_overrides[slot_idx].distance = desired;
+                prev != desired
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
     fn build_timer_spec(&self, now_ms: i64) -> Option<TimerNotificationSpec> {
         let active = self.active.as_ref()?;
         let kind = match active.phase {
@@ -1117,11 +1315,12 @@ impl State {
                     if b.execution_mode == ExecutionMode::Superset {
                         format!("Next: Round {next_round} of {} · {ex_name}", b.total_rounds)
                     } else if active.input_weight_lb > 0.0 {
+                        let next_units = self.effective_units_for_slot(active.block_idx, 0);
                         format!(
                             "Next: Set {next_round} of {} · {ex_name} ({} {})",
                             b.total_rounds,
-                            format_lb(active.input_weight_lb),
-                            short_unit_label(spec)
+                            next_units.format_weight_value(active.input_weight_lb),
+                            next_units.short_unit_label(spec)
                         )
                     } else {
                         format!("Next: Set {next_round} of {} · {ex_name}", b.total_rounds)
@@ -1556,9 +1755,12 @@ impl State {
         }
     }
 
-    pub fn adjust_vision_db_cap(&mut self, delta: f32, tx: &mut Tx) {
+    pub fn adjust_vision_db_cap(&mut self, delta_display: f32, tx: &mut Tx) {
+        let unit = self.units.weight;
         if let VisionScanState::Review { db_cap_lb, .. } = &mut self.vision_state {
-            *db_cap_lb = (*db_cap_lb + delta).clamp(15.0, 150.0);
+            *db_cap_lb =
+                step_canonical_lb_by_display_delta(*db_cap_lb, delta_display, unit)
+                    .clamp(15.0, 150.0);
             tx.haptic(Haptic::Selection);
         }
     }
@@ -1601,7 +1803,10 @@ impl State {
                 if let EquipmentConstraint::FreeWeight { max_lb, .. } = &mut item.constraint {
                     *max_lb = db_cap_lb;
                 }
-                item.notes = Some(format!("Guess from photo ({} lb each)", format_lb(db_cap_lb)));
+                item.notes = Some(format!(
+                    "Guess from photo ({} each)",
+                    self.units.format_weight_with_unit(db_cap_lb)
+                ));
             }
             let _ = self.store.upsert_location_equipment(&item);
         }
@@ -2467,8 +2672,15 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_free_weight_cap(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+    pub fn adjust_free_weight_cap_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
         let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
         if let Some(eq) = self
             .location_equipment
             .iter_mut()
@@ -2478,7 +2690,8 @@ impl State {
                 min_lb, max_lb, ..
             } = &mut eq.constraint
             {
-                *max_lb = round2_lb(*max_lb + delta_lb).clamp((*min_lb).max(0.25), 250.0);
+                *max_lb = step_canonical_lb_by_display_delta(*max_lb, delta_display, unit)
+                    .clamp((*min_lb).max(0.25), 250.0);
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
             }
@@ -2488,14 +2701,15 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_station_max_added_weight(
+    pub fn adjust_station_max_added_weight_in_unit(
         &mut self,
         equipment_id: &str,
-        delta_lb: f32,
+        delta_display: f32,
         now_ms: i64,
         tx: &mut Tx,
     ) {
         let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
         if let Some(eq) = self
             .location_equipment
             .iter_mut()
@@ -2508,7 +2722,9 @@ impl State {
             } = &mut eq.constraint
             {
                 let cur = max_added_weight_lb.unwrap_or(90.0);
-                *max_added_weight_lb = Some(round2_lb(cur + delta_lb).clamp(0.0, 300.0));
+                *max_added_weight_lb = Some(
+                    step_canonical_lb_by_display_delta(cur, delta_display, unit).clamp(0.0, 300.0),
+                );
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
             }
@@ -2529,12 +2745,14 @@ impl State {
         let Some(step) = eq.constraint.weight_increment_lb() else {
             return;
         };
-        self.increment_input = TextEdit::new(format_lb(step));
+        self.increment_input = TextEdit::new(format_lb(
+            crate::units::display_step_in_unit(step, self.units.weight),
+        ));
         self.pin_input = match &eq.constraint {
             EquipmentConstraint::SelectorizedStack {
                 add_on_pin_lb: Some(pin),
                 ..
-            } if *pin > 0.0 => TextEdit::new(format_lb(*pin)),
+            } if *pin > 0.0 => TextEdit::new(self.units.format_weight_value(*pin)),
             _ => TextEdit::default(),
         };
         self.increment_error = None;
@@ -2608,7 +2826,9 @@ impl State {
                     equipment_id: open_id
                 } if open_id == equipment_id
             ) {
-                self.increment_input = TextEdit::new(format_lb(step));
+                self.increment_input = TextEdit::new(format_lb(
+            crate::units::display_step_in_unit(step, self.units.weight),
+        ));
                 self.increment_error = None;
             }
             self.recompute_plan(now_ms);
@@ -2651,7 +2871,7 @@ impl State {
                 } if open_id == equipment_id
             ) {
                 self.pin_input = normalized
-                    .map(|p| TextEdit::new(format_lb(p)))
+                    .map(|p| TextEdit::new(self.units.format_weight_value(p)))
                     .unwrap_or_default();
                 self.increment_error = None;
             }
@@ -2662,11 +2882,21 @@ impl State {
     }
 
     pub fn apply_custom_increment(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let unit = self.units.weight;
+        let (min_step, max_step) = unit.increment_bounds();
+        let (min_pin, max_pin) = unit.pin_bounds();
         let raw_step = self.increment_input.text.trim();
         let parsed_step = match raw_step.parse::<f32>() {
-            Ok(v) if v.is_finite() && (0.25..=100.0).contains(&v) => round2_lb(v),
+            Ok(v) if v.is_finite() && (min_step..=max_step).contains(&v) => {
+                self.units.to_canonical_lb(v)
+            }
             _ => {
-                self.increment_error = Some("Enter a step between 0.25 and 100 lb.".into());
+                self.increment_error = Some(format!(
+                    "Enter a step between {} and {} {}.",
+                    format_lb(min_step),
+                    format_lb(max_step),
+                    unit.short()
+                ));
                 tx.haptic(Haptic::Notify(HapticOutcome::Warning));
                 return;
             }
@@ -2685,10 +2915,16 @@ impl State {
             } else {
                 match raw_pin.parse::<f32>() {
                     Ok(v) if v.is_finite() && v == 0.0 => None,
-                    Ok(v) if v.is_finite() && (0.25..=50.0).contains(&v) => Some(round2_lb(v)),
+                    Ok(v) if v.is_finite() && (min_pin..=max_pin).contains(&v) => {
+                        Some(self.units.to_canonical_lb(v))
+                    }
                     _ => {
-                        self.increment_error =
-                            Some("Add-on pin must be blank (none) or 0.25–50 lb.".into());
+                        self.increment_error = Some(format!(
+                            "Add-on pin must be blank (none) or {}–{} {}.",
+                            format_lb(min_pin),
+                            format_lb(max_pin),
+                            unit.short()
+                        ));
                         tx.haptic(Haptic::Notify(HapticOutcome::Warning));
                         return;
                     }
@@ -2805,6 +3041,33 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    pub fn adjust_free_weight_min_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::FreeWeight { min_lb, max_lb, .. } = &mut eq.constraint {
+                *min_lb = step_canonical_lb_by_display_delta(*min_lb, delta_display, unit)
+                    .clamp(0.25, (*max_lb).max(0.25));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.eq_editor_feedback = None;
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn set_free_weight_mode_range(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
         let now_sec = now_ms / 1000;
         if let Some(eq) = self
@@ -2872,12 +3135,23 @@ impl State {
     }
 
     pub fn add_free_weight_discrete(&mut self, equipment_id: &str, now_ms: i64, tx: &mut Tx) {
+        let unit = self.units.weight;
+        let (min_disp, max_disp) = match unit {
+            WeightUnit::Lb => (0.25_f32, 500.0_f32),
+            WeightUnit::Kg => (0.125_f32, 250.0_f32),
+        };
         let raw = self.eq_discrete_input.text.trim();
         let parsed = match raw.parse::<f32>() {
-            Ok(v) if v.is_finite() && (0.25..=500.0).contains(&v) => round2_lb(v),
+            Ok(v) if v.is_finite() && (min_disp..=max_disp).contains(&v) => {
+                to_canonical_lb(v, unit)
+            }
             _ => {
-                self.eq_editor_feedback =
-                    Some("Enter a weight between 0.25 and 500 lb.".into());
+                self.eq_editor_feedback = Some(format!(
+                    "Enter a weight between {} and {} {}.",
+                    format_lb(min_disp),
+                    format_lb(max_disp),
+                    unit.short()
+                ));
                 tx.haptic(Haptic::Notify(HapticOutcome::Warning));
                 return;
             }
@@ -3023,6 +3297,26 @@ impl State {
         self.set_plate_bar_weight(equipment_id, cur + delta_lb, now_ms, tx);
     }
 
+    pub fn adjust_plate_bar_weight_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let cur = self
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == equipment_id)
+            .and_then(|e| match e.constraint {
+                EquipmentConstraint::PlateLoaded { bar_weight_lb, .. } => Some(bar_weight_lb),
+                _ => None,
+            })
+            .unwrap_or(45.0);
+        let next = step_canonical_lb_by_display_delta(cur, delta_display, self.units.weight);
+        self.set_plate_bar_weight(equipment_id, next, now_ms, tx);
+    }
+
     pub fn toggle_plate_inventory_visible(&mut self, tx: &mut Tx) {
         self.eq_show_plate_inventory = !self.eq_show_plate_inventory;
         tx.haptic(Haptic::Selection);
@@ -3127,6 +3421,33 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    pub fn adjust_stack_min_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::SelectorizedStack { min_lb, max_lb, .. } = &mut eq.constraint
+            {
+                *min_lb = step_canonical_lb_by_display_delta(*min_lb, delta_display, unit)
+                    .clamp(0.0, (*max_lb).max(0.0));
+                eq.updated_at = now_sec;
+                let _ = self.store.upsert_location_equipment(eq);
+            }
+        }
+        self.recompute_plan(now_ms);
+        self.refresh_active_weight_constraints();
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn set_stack_pulley_ratio(
         &mut self,
         equipment_id: &str,
@@ -3178,6 +3499,36 @@ impl State {
             if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
                 if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
                     b.effective_lb = round2_lb(b.effective_lb + delta_lb).clamp(2.5, 250.0);
+                    bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_band_effective_in_unit(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    b.effective_lb =
+                        step_canonical_lb_by_display_delta(b.effective_lb, delta_display, unit)
+                            .clamp(2.5, 250.0);
                     bands.sort_by(|a, b| a.effective_lb.total_cmp(&b.effective_lb));
                     eq.updated_at = now_sec;
                     let _ = self.store.upsert_location_equipment(eq);
@@ -3254,6 +3605,38 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    pub fn adjust_band_min_in_unit(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    let hi = b.max_lb.unwrap_or((b.effective_lb * 1.3).round());
+                    let cur = b.min_lb.unwrap_or((b.effective_lb * 0.7).round());
+                    let next = step_canonical_lb_by_display_delta(cur, delta_display, unit)
+                        .clamp(1.0, hi.max(1.0));
+                    b.min_lb = Some(next);
+                    b.max_lb = Some(hi.max(next));
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn adjust_band_max_lb(
         &mut self,
         equipment_id: &str,
@@ -3273,6 +3656,38 @@ impl State {
                     let lo = b.min_lb.unwrap_or((b.effective_lb * 0.7).round().max(1.0));
                     let cur = b.max_lb.unwrap_or((b.effective_lb * 1.3).round());
                     let next = round2_lb(cur + delta_lb).clamp(lo, 400.0);
+                    b.min_lb = Some(lo);
+                    b.max_lb = Some(next);
+                    eq.updated_at = now_sec;
+                    let _ = self.store.upsert_location_equipment(eq);
+                }
+            }
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_band_max_in_unit(
+        &mut self,
+        equipment_id: &str,
+        band_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
+        if let Some(eq) = self
+            .location_equipment
+            .iter_mut()
+            .find(|e| e.equipment_id == equipment_id)
+        {
+            if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
+                if let Some(b) = bands.iter_mut().find(|b| b.id == band_id) {
+                    let lo = b.min_lb.unwrap_or((b.effective_lb * 0.7).round().max(1.0));
+                    let cur = b.max_lb.unwrap_or((b.effective_lb * 1.3).round());
+                    let next = step_canonical_lb_by_display_delta(cur, delta_display, unit)
+                        .clamp(lo, 400.0);
                     b.min_lb = Some(lo);
                     b.max_lb = Some(next);
                     eq.updated_at = now_sec;
@@ -3413,6 +3828,8 @@ impl State {
         if !eq.available {
             return "Turned off — exercises using this gear are skipped at this location.".into();
         }
+        let unit = self.units.weight;
+        let unit_s = unit.short();
         match &eq.constraint {
             EquipmentConstraint::FreeWeight {
                 per_hand,
@@ -3439,6 +3856,11 @@ impl State {
                     });
 
                 let settings = eq.constraint.available_settings_lb();
+                let unit_ea = if *per_hand {
+                    format!("{unit_s} ea")
+                } else {
+                    unit_s.to_string()
+                };
                 if let Some(ex) = spec {
                     let e1rm = anyset_engine::best_exercise_e1rm_lb(&ex.id, &self.history)
                         .unwrap_or(if *per_hand { 165.0 } else { 55.0 });
@@ -3449,7 +3871,6 @@ impl State {
                         e1rm,
                         2.0,
                     );
-                    let unit = if *per_hand { "lb ea" } else { "lb" };
                     let suffix = if p.cap_adaptation.is_some() {
                         " (capped)"
                     } else if discrete_lb.as_ref().is_some_and(|l| !l.is_empty()) {
@@ -3463,14 +3884,18 @@ impl State {
                         ex.name.as_str()
                     };
                     format!(
-                        "{name} here: {} {unit} × {}–{} reps{suffix}",
-                        format_lb(p.display_setting_lb),
+                        "{name} here: {} {unit_ea} × {}–{} reps{suffix}",
+                        self.units.format_weight_value(p.display_setting_lb),
                         p.reps_min,
                         p.reps_max
                     )
                 } else if let (Some(&lo), Some(&hi)) = (settings.first(), settings.last()) {
-                    let unit = if *per_hand { "lb ea" } else { "lb" };
-                    format!("{} weights available: {}–{} {unit}", settings.len(), format_lb(lo), format_lb(hi))
+                    format!(
+                        "{} weights available: {}–{} {unit_ea}",
+                        settings.len(),
+                        self.units.format_weight_value(lo),
+                        self.units.format_weight_value(hi)
+                    )
                 } else {
                     "No weights configured.".into()
                 }
@@ -3493,10 +3918,10 @@ impl State {
                 let hi = settings.last().copied().unwrap_or(lo);
                 if plate_pairs.as_ref().is_some_and(|p| !p.is_empty()) {
                     format!(
-                        "{ex_label}: {} achievable loads ({}–{} lb) from inventory",
+                        "{ex_label}: {} achievable loads ({}–{} {unit_s}) from inventory",
                         settings.len(),
-                        format_lb(lo),
-                        format_lb(hi)
+                        self.units.format_weight_value(lo),
+                        self.units.format_weight_value(hi)
                     )
                 } else {
                     let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0
@@ -3506,10 +3931,10 @@ impl State {
                         5.0
                     };
                     format!(
-                        "{ex_label}: {}–{} lb in {} lb jumps",
-                        format_lb(lo),
-                        format_lb(hi),
-                        format_lb(step)
+                        "{ex_label}: {}–{} {unit_s} in {} {unit_s} jumps",
+                        self.units.format_weight_value(lo),
+                        self.units.format_weight_value(hi),
+                        format_lb(display_step_in_unit(step, unit))
                     )
                 }
             }
@@ -3522,26 +3947,29 @@ impl State {
             } => {
                 let name = equipment_label(&eq.equipment_id);
                 let pin_note = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(p) => format!(" · +{} pin", format_lb(p)),
+                    Some(p) => format!(" · +{} pin", self.units.format_weight_value(p)),
                     None => String::new(),
                 };
                 match pulley_ratio {
                     anyset_domain::PulleyRatio::TwoToOne => format!(
-                        "{name}: {}–{} lb pin ({}–{} lb felt · 2:1){pin_note}",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(*min_lb / 2.0),
-                        format_lb(*max_lb / 2.0)
+                        "{name}: {}–{} {unit_s} pin ({}–{} {unit_s} felt · 2:1){pin_note}",
+                        self.units.format_weight_value(*min_lb),
+                        self.units.format_weight_value(*max_lb),
+                        self.units.format_weight_value(*min_lb / 2.0),
+                        self.units.format_weight_value(*max_lb / 2.0)
                     ),
                     anyset_domain::PulleyRatio::OneToOne => format!(
-                        "{name}: {}–{} lb in {} lb steps{pin_note}",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(if increment_lb.is_finite() && *increment_lb > 0.0 {
-                            *increment_lb
-                        } else {
-                            10.0
-                        })
+                        "{name}: {}–{} {unit_s} in {} {unit_s} steps{pin_note}",
+                        self.units.format_weight_value(*min_lb),
+                        self.units.format_weight_value(*max_lb),
+                        format_lb(display_step_in_unit(
+                            if increment_lb.is_finite() && *increment_lb > 0.0 {
+                                *increment_lb
+                            } else {
+                                10.0
+                            },
+                            unit
+                        ))
                     ),
                 }
             }
@@ -3555,24 +3983,27 @@ impl State {
                         .iter()
                         .rev()
                         .take(4)
-                        .map(|w| format_lb(*w))
+                        .map(|w| self.units.format_weight_value(*w))
                         .collect();
                     if desc.is_empty() {
                         desc.push("0".into());
                     }
-                    format!("Pull-up help: {} lb, then BW", desc.join(", "))
+                    format!("Pull-up help: {} {unit_s}, then BW", desc.join(", "))
                 } else if uses.cap_boost {
                     let lo = settings.first().copied().unwrap_or(0.0);
                     let hi = settings.last().copied().unwrap_or(lo);
                     format!(
-                        "Cap boost: +{} to +{} lb added to capped DB lifts",
-                        format_lb(lo),
-                        format_lb(hi)
+                        "Cap boost: +{} to +{} {unit_s} added to capped DB lifts",
+                        self.units.format_weight_value(lo),
+                        self.units.format_weight_value(hi)
                     )
                 } else if uses.standalone {
-                    let shown: Vec<String> =
-                        settings.iter().take(5).map(|w| format_lb(*w)).collect();
-                    format!("Band lifts: {} lb available", shown.join(", "))
+                    let shown: Vec<String> = settings
+                        .iter()
+                        .take(5)
+                        .map(|w| self.units.format_weight_value(*w))
+                        .collect();
+                    format!("Band lifts: {} {unit_s} available", shown.join(", "))
                 } else {
                     "No uses enabled — toggle at least one use above.".into()
                 }
@@ -3593,9 +4024,9 @@ impl State {
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .unwrap_or(5.0);
                     format!(
-                        "{label}: BW up to +{} lb ({} lb step)",
-                        format_lb(max_lb),
-                        format_lb(step)
+                        "{label}: BW up to +{} {unit_s} ({} {unit_s} step)",
+                        self.units.format_weight_value(max_lb),
+                        format_lb(display_step_in_unit(step, unit))
                     )
                 } else {
                     "Availability only — exercises using this station are enabled.".into()
@@ -3605,8 +4036,17 @@ impl State {
     }
 
     pub fn adjust_new_band_lb(&mut self, delta: i16, tx: &mut Tx) {
-        let next = (self.new_band_lb as i16 + delta).clamp(5, 150) as u16;
-        self.new_band_lb = next;
+        self.new_band_lb = round2_lb(self.new_band_lb + delta as f32).clamp(5.0, 150.0);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_new_band_in_unit(&mut self, delta_display: f32, tx: &mut Tx) {
+        self.new_band_lb = step_canonical_lb_by_display_delta(
+            self.new_band_lb,
+            delta_display,
+            self.units.weight,
+        )
+        .clamp(5.0, 150.0);
         tx.haptic(Haptic::Selection);
     }
 
@@ -3618,7 +4058,7 @@ impl State {
             .find(|e| e.equipment_id == "resistance_bands")
         {
             if let EquipmentConstraint::ResistanceBands { bands, .. } = &mut eq.constraint {
-                let w = self.new_band_lb as f32;
+                let w = round2_lb(self.new_band_lb);
                 bands.push(BandSpec {
                     id: format!("band-{}", Uuid::now_v7()),
                     effective_lb: w,
@@ -3690,8 +4130,15 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_plate_max(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+    pub fn adjust_plate_max_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
         let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
         if let Some(eq) = self
             .location_equipment
             .iter_mut()
@@ -3704,8 +4151,10 @@ impl State {
             } = &mut eq.constraint
             {
                 let cur = max_total_lb.unwrap_or(405.0);
-                *max_total_lb =
-                    Some(round2_lb(cur + delta_lb).clamp((*bar_weight_lb).max(15.0), 1200.0));
+                *max_total_lb = Some(
+                    step_canonical_lb_by_display_delta(cur, delta_display, unit)
+                        .clamp((*bar_weight_lb).max(15.0), 1200.0),
+                );
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
             }
@@ -3715,15 +4164,23 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
-    pub fn adjust_stack_cap(&mut self, equipment_id: &str, delta_lb: f32, now_ms: i64, tx: &mut Tx) {
+    pub fn adjust_stack_cap_in_unit(
+        &mut self,
+        equipment_id: &str,
+        delta_display: f32,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
         let now_sec = now_ms / 1000;
+        let unit = self.units.weight;
         if let Some(eq) = self
             .location_equipment
             .iter_mut()
             .find(|e| e.equipment_id == equipment_id)
         {
             if let EquipmentConstraint::SelectorizedStack { min_lb, max_lb, .. } = &mut eq.constraint {
-                *max_lb = round2_lb(*max_lb + delta_lb).clamp((*min_lb).max(5.0), 500.0);
+                *max_lb = step_canonical_lb_by_display_delta(*max_lb, delta_display, unit)
+                    .clamp((*min_lb).max(5.0), 500.0);
                 eq.updated_at = now_sec;
                 let _ = self.store.upsert_location_equipment(eq);
             }
@@ -3890,6 +4347,7 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: pb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0; pb.exercises.len()],
+                slot_unit_overrides: vec![UnitOverride::default(); pb.exercises.len()],
                 block_time_cap_sec: pb.block_time_cap_sec,
                 work_interval_sec: pb.work_interval_sec,
                 logged_sets: Vec::new(),
@@ -4414,6 +4872,7 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: eb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0],
+                slot_unit_overrides: vec![UnitOverride::default()],
                 block_time_cap_sec,
                 work_interval_sec,
                 logged_sets: Vec::new(),
@@ -4729,10 +5188,27 @@ impl State {
 
     pub fn dec_weight(&mut self, tx: &mut Tx) {
         let constraint = self.active_slot_constraint().cloned();
+        let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
         };
-        if let Some(c) = constraint {
+        let is_discrete = constraint.as_ref().is_some_and(|c| match c {
+            EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
+                discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
+            }
+            EquipmentConstraint::ResistanceBands { .. } => true,
+            _ => false,
+        });
+        if unit == WeightUnit::Kg && !is_discrete {
+            let step_kg = step_in_display_unit(active.weight_step_lb, WeightUnit::Kg);
+            let min_lb = constraint
+                .as_ref()
+                .and_then(|c| c.available_settings_lb().into_iter().next())
+                .unwrap_or(0.0);
+            active.input_weight_lb =
+                step_canonical_lb_by_display_delta(active.input_weight_lb, -step_kg, WeightUnit::Kg)
+                    .max(min_lb);
+        } else if let Some(c) = constraint {
             if let Some(prev) = c.prev_setting_lb(active.input_weight_lb) {
                 active.input_weight_lb = prev;
             }
@@ -4746,9 +5222,17 @@ impl State {
 
     pub fn inc_weight(&mut self, tx: &mut Tx) {
         let constraint = self.active_slot_constraint().cloned();
+        let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
         };
+        let is_discrete = constraint.as_ref().is_some_and(|c| match c {
+            EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
+                discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
+            }
+            EquipmentConstraint::ResistanceBands { .. } => true,
+            _ => false,
+        });
         if let Some(max_lb) = active.max_display_weight_lb {
             if active.input_weight_lb >= max_lb - 0.01 {
                 // Tapping MAX opens Info explaining the equipment cap + band boost
@@ -4765,7 +5249,21 @@ impl State {
                 tx.haptic(Haptic::Impact(ImpactStrength::Medium));
                 return;
             }
-            if let Some(c) = constraint {
+            if unit == WeightUnit::Kg && !is_discrete {
+                let step_kg = step_in_display_unit(active.weight_step_lb, WeightUnit::Kg);
+                let next = step_canonical_lb_by_display_delta(
+                    active.input_weight_lb,
+                    step_kg,
+                    WeightUnit::Kg,
+                );
+                // Snap directly to cap when within 0.05 kg so MAX state triggers cleanly.
+                let max_kg = crate::units::lb_to_kg_display(max_lb);
+                if crate::units::lb_to_kg_display(next) >= max_kg {
+                    active.input_weight_lb = max_lb;
+                } else {
+                    active.input_weight_lb = next.min(max_lb);
+                }
+            } else if let Some(c) = constraint {
                 if let Some(next) = c.next_setting_lb(active.input_weight_lb) {
                     active.input_weight_lb = next.min(max_lb);
                 } else {
@@ -4775,6 +5273,10 @@ impl State {
                 active.input_weight_lb =
                     round2_lb((active.input_weight_lb + active.weight_step_lb).min(max_lb));
             }
+        } else if unit == WeightUnit::Kg && !is_discrete {
+            let step_kg = step_in_display_unit(active.weight_step_lb, WeightUnit::Kg);
+            active.input_weight_lb =
+                step_canonical_lb_by_display_delta(active.input_weight_lb, step_kg, WeightUnit::Kg);
         } else if let Some(c) = constraint {
             if let Some(next) = c.next_setting_lb(active.input_weight_lb) {
                 active.input_weight_lb = next;
@@ -5254,16 +5756,40 @@ impl State {
     }
 
     pub fn dec_edit_set_weight(&mut self, tx: &mut Tx) {
-        let ex_id = match &self.overlay {
-            Overlay::EditLoggedSet { block_idx, set_id } => self
-                .active
-                .as_ref()
-                .and_then(|a| a.blocks.get(*block_idx))
-                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
-                .map(|r| r.exercise_id.clone()),
-            _ => None,
+        let (edit_block_idx, ex_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (
+                Some(*block_idx),
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.blocks.get(*block_idx))
+                    .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                    .map(|r| r.exercise_id.clone()),
+            ),
+            _ => (None, None),
         };
-        if let Some(c) = ex_id.as_deref().and_then(|id| self.constraint_for_exercise(id)) {
+        let eff_weight_unit = match (edit_block_idx, ex_id.as_deref()) {
+            (Some(b_idx), Some(id)) => self.effective_units_for_logged_set(b_idx, id).weight,
+            _ => self.units.weight,
+        };
+        let constraint = ex_id
+            .as_deref()
+            .and_then(|id| self.constraint_for_exercise(id));
+        let is_discrete = constraint.is_some_and(|c| match c {
+            EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
+                discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
+            }
+            EquipmentConstraint::ResistanceBands { .. } => true,
+            _ => false,
+        });
+        if eff_weight_unit == WeightUnit::Kg && !is_discrete {
+            let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
+            let min_lb = constraint
+                .and_then(|c| c.available_settings_lb().into_iter().next())
+                .unwrap_or(0.0);
+            self.edit_set_weight_lb =
+                step_canonical_lb_by_display_delta(self.edit_set_weight_lb, -step_kg, WeightUnit::Kg)
+                    .max(min_lb);
+        } else if let Some(c) = constraint {
             if let Some(prev) = c.prev_setting_lb(self.edit_set_weight_lb) {
                 self.edit_set_weight_lb = prev;
             }
@@ -5275,24 +5801,50 @@ impl State {
     }
 
     pub fn inc_edit_set_weight(&mut self, tx: &mut Tx) {
-        let ex_id = match &self.overlay {
-            Overlay::EditLoggedSet { block_idx, set_id } => self
-                .active
-                .as_ref()
-                .and_then(|a| a.blocks.get(*block_idx))
-                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
-                .map(|r| r.exercise_id.clone()),
-            _ => None,
+        let (edit_block_idx, ex_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (
+                Some(*block_idx),
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.blocks.get(*block_idx))
+                    .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                    .map(|r| r.exercise_id.clone()),
+            ),
+            _ => (None, None),
+        };
+        let eff_weight_unit = match (edit_block_idx, ex_id.as_deref()) {
+            (Some(b_idx), Some(id)) => self.effective_units_for_logged_set(b_idx, id).weight,
+            _ => self.units.weight,
         };
         let constraint = ex_id
             .as_deref()
             .and_then(|id| self.constraint_for_exercise(id));
+        let is_discrete = constraint.is_some_and(|c| match c {
+            EquipmentConstraint::FreeWeight { discrete_lb, .. } => {
+                discrete_lb.as_ref().is_some_and(|l| !l.is_empty())
+            }
+            EquipmentConstraint::ResistanceBands { .. } => true,
+            _ => false,
+        });
         if let Some(max_lb) = self.edit_set_max_lb {
             if self.edit_set_weight_lb >= max_lb - 0.01 {
                 tx.haptic(Haptic::Impact(ImpactStrength::Light));
                 return;
             }
-            if let Some(c) = constraint {
+            if eff_weight_unit == WeightUnit::Kg && !is_discrete {
+                let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
+                let next = step_canonical_lb_by_display_delta(
+                    self.edit_set_weight_lb,
+                    step_kg,
+                    WeightUnit::Kg,
+                );
+                let max_kg = crate::units::lb_to_kg_display(max_lb);
+                if crate::units::lb_to_kg_display(next) >= max_kg {
+                    self.edit_set_weight_lb = max_lb;
+                } else {
+                    self.edit_set_weight_lb = next.min(max_lb);
+                }
+            } else if let Some(c) = constraint {
                 if let Some(next) = c.next_setting_lb(self.edit_set_weight_lb) {
                     self.edit_set_weight_lb = next.min(max_lb);
                 } else {
@@ -5302,6 +5854,10 @@ impl State {
                 self.edit_set_weight_lb =
                     round2_lb((self.edit_set_weight_lb + self.edit_set_step_lb).min(max_lb));
             }
+        } else if eff_weight_unit == WeightUnit::Kg && !is_discrete {
+            let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
+            self.edit_set_weight_lb =
+                step_canonical_lb_by_display_delta(self.edit_set_weight_lb, step_kg, WeightUnit::Kg);
         } else if let Some(c) = constraint {
             if let Some(next) = c.next_setting_lb(self.edit_set_weight_lb) {
                 self.edit_set_weight_lb = next;
@@ -6009,6 +6565,9 @@ impl State {
                 if let Some(slot) = blk.slots.get_mut(slot_idx) {
                     *slot = prescribed.clone();
                 }
+                if let Some(ov) = blk.slot_unit_overrides.get_mut(slot_idx) {
+                    *ov = UnitOverride::default();
+                }
                 if slot_idx == 0 {
                     persist_block_info = Some((
                         active.session_id.clone(),
@@ -6409,6 +6968,7 @@ impl State {
                         active_slot: 0,
                         rest_between_sets_sec: rest_sec,
                         slot_warmup_idx: vec![0; slot_len],
+                        slot_unit_overrides: vec![UnitOverride::default(); slot_len],
                         block_time_cap_sec,
                         work_interval_sec,
                         logged_sets: Vec::new(),
@@ -6994,36 +7554,10 @@ pub fn format_utc_date(epoch_sec: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Formats an e1RM value as a clean whole-pound integer (e.g. `182 lb`).
-pub fn format_e1rm_lb(e1rm_lb: f32) -> String {
-    format!("{} lb", e1rm_lb.round().max(0.0) as i32)
-}
-
-/// Formats a signed e1RM delta as a clean whole-pound string with `+` or typographic minus (`−`).
-pub fn format_delta_lb(delta: f32) -> String {
-    let r = delta.round() as i32;
-    if r == 0 {
-        "0 lb".into()
-    } else if r > 0 {
-        format!("+{r} lb")
-    } else {
-        format!("\u{2212}{} lb", -r)
-    }
-}
-
 pub fn history_display_weight_lb(total_weight_lb: f32, spec: Option<&ExerciseSpec>) -> f32 {
     match spec.map(|s| s.load_display) {
         Some(LoadDisplayMode::PerHandPair) => total_weight_lb / 2.0,
         _ => total_weight_lb,
-    }
-}
-
-pub fn history_unit_tag(spec: Option<&ExerciseSpec>) -> &'static str {
-    match spec.map(|s| s.load_display) {
-        Some(LoadDisplayMode::PerHandPair) => "LB EACH",
-        Some(LoadDisplayMode::BandResistance) => "LB BAND",
-        Some(LoadDisplayMode::BodyweightPlus) => "LB +BW",
-        _ => "LB",
     }
 }
 
@@ -7040,7 +7574,6 @@ pub fn format_finish_clock(now_ms: i64, duration_min: u16, utc_offset_sec: i32) 
     };
     format!("{hour12}:{min:02}")
 }
-
 pub fn split_label(split: SplitKind) -> &'static str {
     match split {
         SplitKind::Lower => "Lower Body",
@@ -7228,7 +7761,9 @@ pub fn matches_equipment_filter(
         || secondary_text.is_some_and(|s| s.to_ascii_lowercase().contains(&q))
 }
 
-pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
+pub fn equipment_constraint_summary(eq: &LocationEquipment, units: UnitPrefs) -> String {
+    let unit = units.weight;
+    let unit_s = unit.short();
     match &eq.constraint {
         EquipmentConstraint::FreeWeight {
             per_hand,
@@ -7241,16 +7776,16 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
                 if list.len() <= 4 {
                     let joined = list
                         .iter()
-                        .map(|w| format_lb(*w))
+                        .map(|w| units.format_weight_value(*w))
                         .collect::<Vec<_>>()
                         .join(" / ");
-                    format!("{joined} lb · discrete")
+                    format!("{joined} {unit_s} · discrete")
                 } else {
                     format!(
-                        "{} / {} … {} lb ({})",
-                        format_lb(list[0]),
-                        format_lb(list[1]),
-                        format_lb(list[list.len() - 1]),
+                        "{} / {} … {} {unit_s} ({})",
+                        units.format_weight_value(list[0]),
+                        units.format_weight_value(list[1]),
+                        units.format_weight_value(list[list.len() - 1]),
                         list.len()
                     )
                 }
@@ -7260,19 +7795,20 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
                 } else {
                     5.0
                 };
+                let step_disp = display_step_in_unit(step, unit);
                 if *per_hand {
                     format!(
-                        "{}–{} lb ea · {} lb step",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(step)
+                        "{}–{} {unit_s} ea · {} {unit_s} step",
+                        units.format_weight_value(*min_lb),
+                        units.format_weight_value(*max_lb),
+                        format_lb(step_disp)
                     )
                 } else {
                     format!(
-                        "{}–{} lb · {} lb step",
-                        format_lb(*min_lb),
-                        format_lb(*max_lb),
-                        format_lb(step)
+                        "{}–{} {unit_s} · {} {unit_s} step",
+                        units.format_weight_value(*min_lb),
+                        units.format_weight_value(*max_lb),
+                        format_lb(step_disp)
                     )
                 }
             }
@@ -7287,9 +7823,9 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
             if plate_pairs.as_ref().is_some_and(|p| !p.is_empty()) {
                 let count = eq.constraint.available_settings_lb().len();
                 format!(
-                    "Bar {} lb · Max {} lb · {count} loads",
-                    format_lb(*bar_weight_lb),
-                    format_lb(max_lb)
+                    "Bar {} {unit_s} · Max {} {unit_s} · {count} loads",
+                    units.format_weight_value(*bar_weight_lb),
+                    units.format_weight_value(max_lb)
                 )
             } else {
                 let step = if smallest_plate_pair_lb.is_finite() && *smallest_plate_pair_lb > 0.0 {
@@ -7298,10 +7834,10 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
                     5.0
                 };
                 format!(
-                    "Bar {} lb · Max {} lb · {} lb step",
-                    format_lb(*bar_weight_lb),
-                    format_lb(max_lb),
-                    format_lb(step)
+                    "Bar {} {unit_s} · Max {} {unit_s} · {} {unit_s} step",
+                    units.format_weight_value(*bar_weight_lb),
+                    units.format_weight_value(max_lb),
+                    format_lb(display_step_in_unit(step, unit))
                 )
             }
         }
@@ -7317,20 +7853,23 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
                 anyset_domain::PulleyRatio::TwoToOne => "2:1",
             };
             let tail = match add_on_pin_lb.filter(|v| v.is_finite() && *v > 0.0) {
-                Some(p) => format!("+{} pin", format_lb(p)),
+                Some(p) => format!("+{} pin", units.format_weight_value(p)),
                 None => format!(
-                    "{} lb step",
-                    format_lb(if increment_lb.is_finite() && *increment_lb > 0.0 {
-                        *increment_lb
-                    } else {
-                        10.0
-                    })
+                    "{} {unit_s} step",
+                    format_lb(display_step_in_unit(
+                        if increment_lb.is_finite() && *increment_lb > 0.0 {
+                            *increment_lb
+                        } else {
+                            10.0
+                        },
+                        unit
+                    ))
                 ),
             };
             format!(
-                "{}–{} lb · {ratio} · {tail}",
-                format_lb(*min_lb),
-                format_lb(*max_lb)
+                "{}–{} {unit_s} · {ratio} · {tail}",
+                units.format_weight_value(*min_lb),
+                units.format_weight_value(*max_lb)
             )
         }
         EquipmentConstraint::ResistanceBands { bands, .. } => {
@@ -7339,7 +7878,11 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
             } else {
                 let max_stack = eq.constraint.max_setting_lb().unwrap_or(0.0);
                 let noun = if bands.len() == 1 { "band" } else { "bands" };
-                format!("{} {noun} · Max {} lb", bands.len(), format_lb(max_stack))
+                format!(
+                    "{} {noun} · Max {}",
+                    bands.len(),
+                    units.format_weight_with_unit(max_stack)
+                )
             }
         }
         EquipmentConstraint::Station {
@@ -7352,36 +7895,16 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
                 let step = added_weight_increment_lb
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(5.0);
-                format!("BW to +{} lb · {} lb step", format_lb(max_lb), format_lb(step))
+                format!(
+                    "BW to +{} {unit_s} · {} {unit_s} step",
+                    units.format_weight_value(max_lb),
+                    format_lb(display_step_in_unit(step, unit))
+                )
             } else {
                 "Availability only".into()
             }
         }
     }
-}
-pub fn load_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
-    match spec.map(|s| s.load_display) {
-        Some(LoadDisplayMode::PerHandPair) => "LB EACH HAND",
-        Some(LoadDisplayMode::SingleImplement) => "LB IMPLEMENT",
-        Some(LoadDisplayMode::StackSetting) => "LB STACK PIN",
-        Some(LoadDisplayMode::BandResistance) => "LB BAND",
-        Some(LoadDisplayMode::BodyweightPlus) => "LB ADDED",
-        _ => "LB TOTAL",
-    }
-}
-
-pub fn short_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
-    match spec.map(|s| s.load_display) {
-        Some(LoadDisplayMode::PerHandPair) => "lb each",
-        Some(LoadDisplayMode::StackSetting) => "lb pin",
-        Some(LoadDisplayMode::BandResistance) => "lb band",
-        Some(LoadDisplayMode::BodyweightPlus) => "lb +BW",
-        _ => "lb",
-    }
-}
-
-fn round2_lb(v: f32) -> f32 {
-    (v * 100.0).round() / 100.0
 }
 
 pub fn format_mmss(total_secs: i64) -> String {
@@ -7587,6 +8110,7 @@ fn build_fallback_active_workout(
             active_slot: 0,
             rest_between_sets_sec: eb.rest_between_sets_sec,
             slot_warmup_idx: vec![0],
+            slot_unit_overrides: vec![UnitOverride::default()],
             block_time_cap_sec: eb.block_time_cap_sec,
             work_interval_sec: (eb.execution_mode == ExecutionMode::Interval).then_some(60),
             logged_sets,
@@ -7673,17 +8197,6 @@ fn normalize_rest_scale(v: f32) -> f32 {
         1.25
     } else {
         1.0
-    }
-}
-
-pub fn format_lb(v: f32) -> String {
-    let r = round2_lb(v);
-    if (r - r.round()).abs() < 0.005 {
-        format!("{}", r.round() as i32)
-    } else if ((r * 10.0) - (r * 10.0).round()).abs() < 0.05 {
-        format!("{r:.1}")
-    } else {
-        format!("{r:.2}")
     }
 }
 
@@ -8333,6 +8846,153 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("settings-units-kg-mi", |s| {
+                let mut tx = Tx::default();
+                s.set_weight_unit(WeightUnit::Kg, &mut tx);
+                s.set_distance_unit(DistanceUnit::Imperial, &mut tx);
+                s.overlay = Overlay::Settings;
+            }),
+            ("today-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_weight_unit(WeightUnit::Kg, &mut tx);
+                s.set_distance_unit(DistanceUnit::Imperial, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+            }),
+            ("equipment-kg", |s| {
+                let mut tx = Tx::default();
+                s.set_weight_unit(WeightUnit::Kg, &mut tx);
+                s.set_distance_unit(DistanceUnit::Imperial, &mut tx);
+                s.screen = Screen::EquipmentManager;
+            }),
+            ("workout-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_weight_unit(WeightUnit::Kg, &mut tx);
+                s.set_distance_unit(DistanceUnit::Imperial, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+            }),
+            ("conditioning-mi", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_weight_unit(WeightUnit::Kg, &mut tx);
+                s.set_distance_unit(DistanceUnit::Imperial, &mut tx);
+                // Seed a 1000m running / conditioning station with live projected /mi pace
+                let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "cond-mi-scene",
+  "name": "1 km Run Test",
+  "blocks": [
+    {
+      "id": "blk-run",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        },
+        {
+          "id": "st-2",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    }
+  ]
+}"#;
+                s.openset_import_input = TextEdit::new(sample);
+                s.import_and_start_openset(now, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.input_distance_m = 1000.0;
+                    a.distance_step_m = 100.0;
+                    a.station_started_at_ms = now - 240_000;
+                }
+            }),
+            ("workout-unit-override-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                // Keep global default LB, override only this active exercise to KG
+                s.set_weight_unit(WeightUnit::Lb, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.set_slot_weight_unit(0, 0, WeightUnit::Kg, now, &mut tx);
+            }),
+            ("info-unit-override-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_weight_unit(WeightUnit::Lb, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.set_slot_weight_unit(0, 0, WeightUnit::Kg, now, &mut tx);
+                s.open_active_exercise_info(&mut tx);
+            }),
+            ("conditioning-unit-override-mi", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                // Keep global Metric (KM/M), override only this conditioning station to MI/FT
+                s.set_distance_unit(DistanceUnit::Metric, &mut tx);
+                let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "cond-override-mi-scene",
+  "name": "1 km Run Test",
+  "blocks": [
+    {
+      "id": "blk-run",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        },
+        {
+          "id": "st-2",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    }
+  ]
+}"#;
+                s.openset_import_input = TextEdit::new(sample);
+                s.import_and_start_openset(now, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.input_distance_m = 1000.0;
+                    a.distance_step_m = 100.0;
+                    a.station_started_at_ms = now - 240_000;
+                }
+                s.set_slot_distance_unit(0, 0, DistanceUnit::Imperial, now, &mut tx);
             }),
             ("workout-emom", |s| {
                 let mut tx = Tx::default();
@@ -9230,7 +9890,7 @@ mod tests {
         rt.state.sync_url_input = TextEdit::new("https://anyset-api.example.workers.dev");
         rt.state.sync_user_input = TextEdit::new("demo-user");
         rt.frame(0.35);
-        rt.wheel(200.0, 500.0, -400.0);
+        rt.wheel(200.0, 500.0, -700.0);
         rt.frame(0.38);
         tap(&mut rt, "settings_save_config_btn", 0.4);
         assert_eq!(
@@ -9296,7 +9956,7 @@ mod tests {
 
         // Open Sync & Export -> Import OpenSet v1 -> Load Sample Conditioning + Strength -> Start
         tap(&mut rt, "sync_settings_btn", 0.1);
-        rt.wheel(200.0, 400.0, -1050.0);
+        rt.wheel(200.0, 400.0, -1400.0);
         rt.frame(0.15);
         tap(&mut rt, "settings_import_openset_btn", 0.2);
         assert_eq!(rt.state.overlay, Overlay::ImportOpenSet);
@@ -9972,7 +10632,7 @@ mod tests {
         // Open Sync & Export / Settings sheet and scroll down to Timer & Display controls
         tap(&mut rt, "sync_settings_btn", 0.1);
         assert_eq!(rt.state.overlay, Overlay::Settings);
-        rt.wheel(200.0, 400.0, -700.0);
+        rt.wheel(200.0, 400.0, -1100.0);
         rt.frame(0.15);
 
         // Switch Rest Alerts -> Vibe Only, then Silent -> persisted in SQLite sync_state
@@ -14869,5 +15529,430 @@ mod tests {
         let (exact_n, needs_n, _) = reparsed.mapping_counts(&HashMap::new());
         assert_eq!(exact_n, 1);
         assert_eq!(needs_n, 0);
+    }
+
+    #[test]
+    fn unit_system_persists_across_relaunch_and_formats_all_screens_at_360dp() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_issue22_units_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        {
+            let store = LocalStore::open(&tmp_db, "test-unit-sys").expect("open tmp sqlite");
+            let state = State::from_store_with_label(
+                load_catalog(),
+                store,
+                base_ms,
+                "Unit test DB".into(),
+            );
+            let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            // Default is Lb / Metric
+            assert_eq!(rt.state.units, UnitPrefs::default());
+
+            // Open Settings and switch to KG + MI / FT
+            tap(&mut rt, "sync_settings_btn", 0.1);
+            tap(&mut rt, "unit_weight_kg", 0.2);
+            tap(&mut rt, "unit_dist_imperial", 0.3);
+            assert_eq!(
+                rt.state.units,
+                UnitPrefs {
+                    weight: WeightUnit::Kg,
+                    distance: DistanceUnit::Imperial,
+                }
+            );
+            tap(&mut rt, "overlay_close_btn", 0.4);
+        }
+
+        // Relaunch fresh State against the same SQLite DB -> verify persistence
+        let store2 = LocalStore::open(&tmp_db, "test-unit-sys").expect("reopen tmp sqlite");
+        let state2 = State::from_store_with_label(
+            load_catalog(),
+            store2,
+            base_ms + 5_000,
+            "Unit test DB".into(),
+        );
+        assert_eq!(
+            state2.units,
+            UnitPrefs {
+                weight: WeightUnit::Kg,
+                distance: DistanceUnit::Imperial,
+            }
+        );
+
+        let mut rt = Runtime::new(state2, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 5_000) as u64));
+        rt.frame(0.0);
+
+        // Canonical Home Gym DB cap must stay untouched at 55 lb despite KG display
+        let db_max_lb = rt
+            .state
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .and_then(|e| e.constraint.max_setting_lb())
+            .expect("dumbbell max");
+        assert!((db_max_lb - 55.0).abs() < 0.01);
+
+        // 1. Today at 360dp
+        assert!(rt.find("today_screen").is_some());
+        rt.state.set_split(SplitKind::Push, base_ms + 5_000, &mut Tx::default());
+        rt.frame(0.1);
+
+        // 2. Exercise Info at 360dp
+        tap(&mut rt, "today_info_0_0", 0.2);
+        assert!(rt.find("info_sheet").is_some());
+        tap(&mut rt, "overlay_close_btn", 0.3);
+
+        // 3. History at 360dp
+        tap(&mut rt, "history_btn", 0.4);
+        assert!(rt.find("history_sheet").is_some());
+        tap(&mut rt, "overlay_close_btn", 0.5);
+
+        // 4. Equipment Manager + full-screen Typed Equipment Editor at 360dp:
+        //    verify kg cap stepper steps cleanly by 2.5 kg without drift
+        tap(&mut rt, "equipment_btn", 0.6);
+        assert!(rt.find("equipment_screen").is_some());
+        tap(&mut rt, "eq_edit_dumbbell_pair", 0.65);
+        assert!(rt.find("equipment_editor_sheet").is_some());
+        tap(&mut rt, "fw_max_dec", 0.7);
+        let after_dec_lb = rt
+            .state
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .and_then(|e| e.constraint.max_setting_lb())
+            .expect("db max after dec");
+        assert_eq!(rt.state.units.format_weight_value(after_dec_lb), "22.5");
+        tap(&mut rt, "fw_max_inc", 0.8);
+        let after_inc_lb = rt
+            .state
+            .location_equipment
+            .iter()
+            .find(|e| e.equipment_id == "dumbbell_pair")
+            .and_then(|e| e.constraint.max_setting_lb())
+            .expect("db max after inc");
+        assert_eq!(rt.state.units.format_weight_value(after_inc_lb), "25");
+        tap(&mut rt, "eq_editor_done_btn", 0.85);
+        tap(&mut rt, "eq_back_btn", 0.9);
+
+        // 5. Active Set at 360dp + verify kg stepping
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms + 5_000);
+        tap(&mut rt, "start_workout_btn", 1.0);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(rt.find("active_set_body").is_some());
+        let w_before_kg = rt
+            .state
+            .units
+            .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+        tap(&mut rt, "weight_dec", 1.1);
+        let w_after_kg = rt
+            .state
+            .units
+            .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+        assert!(w_after_kg < w_before_kg);
+        assert!(
+            (w_before_kg - w_after_kg - 2.5).abs() < 0.01,
+            "expected 2.5 kg step, got {w_before_kg} -> {w_after_kg}"
+        );
+
+        // 6. Conditioning at 360dp in Imperial (mi/ft)
+        rt.state.discard_active_workout(base_ms + 6_000, &mut Tx::default());
+        rt.state.overlay = Overlay::ImportOpenSet;
+        rt.frame(1.2);
+        tap(&mut rt, "openset_load_sample_btn", 1.3);
+        rt.wheel(180.0, 400.0, -800.0);
+        rt.frame(1.35);
+        tap(&mut rt, "openset_import_start_btn", 1.4);
+        assert!(rt.find("conditioning_station_body").is_some());
+        let before_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        tap(&mut rt, "dist_inc", 1.5);
+        let after_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        assert!(after_m > before_m);
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn per_exercise_weight_override_in_workout_persists_checkpoint_and_stays_session_only() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_pr47_ex_weight_override_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let initial_lb: f32;
+        {
+            let store = LocalStore::open(&tmp_db, "test-ex-unit-ov").expect("open tmp sqlite");
+            let mut state = State::from_store_with_label(
+                load_catalog(),
+                store,
+                base_ms,
+                "Per-exercise override DB".into(),
+            );
+            state.include_warmup = false;
+            state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+            state.recompute_plan(base_ms);
+            let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            // Global starts at LB / Metric
+            assert_eq!(rt.state.units, UnitPrefs::default());
+
+            tap(&mut rt, "start_workout_btn", 0.1);
+            assert_eq!(rt.state.screen, Screen::Workout);
+            assert!(rt.find("active_set_body").is_some());
+            assert!(rt.find("workout_unit_weight_lb").is_some());
+            assert!(rt.find("workout_unit_weight_kg").is_some());
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+            assert!(!rt.state.is_slot_weight_overridden(0, 0));
+
+            initial_lb = rt.state.active.as_ref().unwrap().input_weight_lb;
+
+            // Tap KG on the workout HUD rocker -> overrides only this exercise, zero canonical drift
+            tap(&mut rt, "workout_unit_weight_kg", 0.2);
+            assert_eq!(rt.state.units.weight, WeightUnit::Lb);
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Kg);
+            assert!(rt.state.is_slot_weight_overridden(0, 0));
+            assert!(
+                (rt.state.active.as_ref().unwrap().input_weight_lb - initial_lb).abs() < 0.001,
+                "toggling unit must not mutate canonical lb"
+            );
+
+            // Stepping down while overridden to KG uses a clean 2.5 kg step
+            let before_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+            tap(&mut rt, "weight_dec", 0.3);
+            let after_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+            assert!(
+                (before_kg - after_kg - 2.5).abs() < 0.01,
+                "expected 2.5 kg decrement when overridden, got {before_kg} -> {after_kg}"
+            );
+
+            // Log Set 1 -> enter Long Rest -> edit Set 1 -> edit stepper also respects KG override
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 2_000) as u64));
+            rt.frame(0.4);
+            tap(&mut rt, "log_set_btn", 0.5);
+            assert_eq!(
+                rt.state.active.as_ref().unwrap().phase,
+                WorkoutPhase::LongRest
+            );
+            tap(&mut rt, "rest_edit_last_set_btn", 0.6);
+            assert!(rt.find("edit_logged_set_sheet").is_some());
+            let edit_before_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.edit_set_weight_lb);
+            tap(&mut rt, "edit_set_weight_dec", 0.7);
+            let edit_after_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.edit_set_weight_lb);
+            assert!(
+                (edit_before_kg - edit_after_kg - 2.5).abs() < 0.01,
+                "expected 2.5 kg step in Edit Logged Set, got {edit_before_kg} -> {edit_after_kg}"
+            );
+            tap(&mut rt, "overlay_close_btn", 0.8);
+            tap(&mut rt, "skip_rest_btn", 0.9);
+        }
+
+        // Relaunch fresh State -> active checkpoint restores Block 0 KG override, global remains LB
+        let store2 = LocalStore::open(&tmp_db, "test-ex-unit-ov").expect("reopen tmp sqlite");
+        let state2 = State::from_store_with_label(
+            load_catalog(),
+            store2,
+            base_ms + 10_000,
+            "Per-exercise override DB".into(),
+        );
+        assert_eq!(state2.units.weight, WeightUnit::Lb);
+        assert_eq!(state2.active_units().weight, WeightUnit::Kg);
+        assert!(state2.is_slot_weight_overridden(0, 0));
+
+        let mut rt = Runtime::new(state2, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 10_000) as u64));
+        rt.frame(0.0);
+        // Relaunch lands on Today with Resume banner; tap Resume to return to the active set
+        tap(&mut rt, "resume_workout_btn", 0.05);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(rt.find("active_set_body").is_some());
+
+        // Open Exercise Info -> toggle back to LB clears override; toggle back to KG restores it
+        tap(&mut rt, "info_btn", 0.1);
+        assert!(rt.find("info_workout_units_card").is_some());
+        tap(&mut rt, "info_unit_weight_lb", 0.2);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+        assert!(!rt.state.is_slot_weight_overridden(0, 0));
+        tap(&mut rt, "info_unit_weight_kg", 0.3);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Kg);
+        assert!(rt.state.is_slot_weight_overridden(0, 0));
+        tap(&mut rt, "overlay_close_btn", 0.4);
+
+        // Advance to Block 1 -> must default to global LB (does NOT leak Block 0's KG override)
+        tap(&mut rt, "up_next_dock", 0.5);
+        tap(&mut rt, "complete_early_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().block_idx, 1);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+        assert!(!rt.state.is_slot_weight_overridden(1, 0));
+
+        // Override Block 1 to KG, then swap Block 1 -> swap clears the override cleanly
+        tap(&mut rt, "workout_unit_weight_kg", 0.7);
+        assert!(rt.state.is_slot_weight_overridden(1, 0));
+        let swap_cand = rt
+            .state
+            .swap_candidates(1, 0)
+            .into_iter()
+            .next()
+            .map(|c| c.exercise_id);
+        if let Some(cand_id) = swap_cand {
+            rt.state
+                .apply_swap(1, 0, &cand_id, base_ms + 12_000, &mut Tx::default());
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+            assert!(!rt.state.is_slot_weight_overridden(1, 0));
+        }
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn per_exercise_conditioning_distance_override_stays_scoped_to_station() {
+        let base_ms: i64 = 1_798_700_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_pr47_cond_dist_override_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let store = LocalStore::open(&tmp_db, "test-cond-unit-ov").expect("open tmp sqlite");
+        let mut state = State::from_store_with_label(
+            load_catalog(),
+            store,
+            base_ms,
+            "Cond override DB".into(),
+        );
+
+        // Global default is Metric (KM / M)
+        assert_eq!(state.units.distance, DistanceUnit::Metric);
+
+        let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "cond-dist-override-test",
+  "name": "Run + Row Test",
+  "blocks": [
+    {
+      "id": "blk-run",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    },
+    {
+      "id": "blk-row",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-2",
+          "exercise_id": "rowing-erg",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    }
+  ]
+}"#;
+        state.openset_import_input = TextEdit::new(sample);
+        state.import_and_start_openset(base_ms, &mut Tx::default());
+        assert_eq!(
+            state.openset_import_error, None,
+            "import_and_start_openset failed"
+        );
+        if let Some(a) = &mut state.active {
+            a.input_distance_m = 1000.0;
+            a.distance_step_m = 100.0;
+        }
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(rt.find("conditioning_station_body").is_some());
+        assert!(rt.find("workout_unit_dist_metric").is_some());
+        assert!(rt.find("workout_unit_dist_imperial").is_some());
+
+        // Override only this station to Imperial (MI / FT)
+        tap(&mut rt, "workout_unit_dist_imperial", 0.2);
+        assert_eq!(rt.state.units.distance, DistanceUnit::Metric);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Imperial);
+        assert!(rt.state.is_slot_distance_overridden(0, 0));
+
+        // Distance stepper increments by 0.1 mi (~160.9344m), not 100m
+        let before_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        tap(&mut rt, "dist_inc", 0.3);
+        let after_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        assert!(
+            ((after_m - before_m) - 160.9344).abs() < 0.2,
+            "expected +0.1 mi (~160.93m) step, got {}",
+            after_m - before_m
+        );
+
+        // Exercise Info shows distance override and can switch back to Metric
+        tap(&mut rt, "info_btn", 0.4);
+        assert!(rt.find("info_workout_units_card").is_some());
+        assert!(rt.find("info_unit_dist_metric").is_some());
+        assert!(rt.find("info_unit_dist_imperial").is_some());
+        tap(&mut rt, "info_unit_dist_metric", 0.5);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Metric);
+        assert!(!rt.state.is_slot_distance_overridden(0, 0));
+        tap(&mut rt, "overlay_close_btn", 0.6);
+
+        // Re-override Block 0 to Imperial, advance to Block 1 -> Block 1 stays global Metric
+        tap(&mut rt, "workout_unit_dist_imperial", 0.7);
+        assert!(rt.state.is_slot_distance_overridden(0, 0));
+        tap(&mut rt, "up_next_dock", 0.8);
+        tap(&mut rt, "complete_early_btn", 0.9);
+        assert_eq!(rt.state.active.as_ref().unwrap().block_idx, 1);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Metric);
+        assert!(!rt.state.is_slot_distance_overridden(1, 0));
+
+        let _ = std::fs::remove_file(&tmp_db);
     }
 }

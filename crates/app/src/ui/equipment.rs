@@ -349,9 +349,9 @@ pub fn equipment_screen(s: &State, cx: &mut Cx<State>) -> El {
         let eq_id_toggle = eq.equipment_id.clone();
         let title = equipment_label(&eq.equipment_id);
         let summary = if eq.available {
-            equipment_constraint_summary(eq)
+            equipment_constraint_summary(eq, s.units)
         } else {
-            format!("Off · {}", equipment_constraint_summary(eq))
+            format!("Off · {}", equipment_constraint_summary(eq, s.units))
         };
         let eq_icon = s.assets.equipment_image(&eq.equipment_id, 48.0, scale);
 
