@@ -8,8 +8,8 @@ pub mod recovery;
 
 pub use planner::{
     BlockRole, HARD_SESSION_MUSCLE_CAP, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate,
-    effective_session_muscle_cap, exercise_available, per_session_muscle_cap, plan_workout,
-    prescribe_for_history, rank_similar_swaps, recommend_split,
+    build_reason_summary, effective_session_muscle_cap, exercise_available, per_session_muscle_cap,
+    plan_workout, prescribe_for_history, rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
@@ -2123,5 +2123,153 @@ mod tests {
             best_exercise_e1rm_lb("db-bench-press", &with_mini),
             best_exercise_e1rm_lb("db-bench-press", &[opener]),
         );
+    }
+
+    #[test]
+    fn reason_summary_explains_recommended_and_fatigued_override_splits() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let mut rec = compute_recovery(&cat, &targets, &[], now);
+
+        // Fresh recovery on recommended split names fresh muscles + "is due"
+        let recommended = recommend_split(&rec);
+        let fresh_summary = build_reason_summary(&rec, recommended, recommended);
+        assert!(
+            fresh_summary.contains("are fresh") && fresh_summary.contains("is due"),
+            "unexpected fresh summary: {fresh_summary}"
+        );
+
+        // Elevated systemic fatigue recommends a lighter session
+        let mut sys_tired = rec.clone();
+        sys_tired.systemic_readiness = 0.48;
+        let sys_summary = build_reason_summary(&sys_tired, SplitKind::Upper, SplitKind::Upper);
+        assert!(
+            sys_summary.contains("Systemic fatigue") && sys_summary.contains("lighter"),
+            "unexpected systemic summary: {sys_summary}"
+        );
+
+        // Fatigued chest + forced Upper override explains trimmed sets
+        if let Some(chest) = rec.muscles.get_mut(&MuscleGroup::Chest) {
+            chest.readiness = 0.40;
+        }
+        let override_summary = build_reason_summary(&rec, SplitKind::Lower, SplitKind::Upper);
+        assert!(
+            override_summary.contains("instead")
+                && override_summary.contains("Chest")
+                && override_summary.contains("tired")
+                && override_summary.contains("trimmed"),
+            "unexpected fatigued override summary: {override_summary}"
+        );
+
+        // Conditioning override stays positive even when a muscle is fatigued
+        let cond_summary = build_reason_summary(&rec, SplitKind::Lower, SplitKind::Conditioning);
+        assert!(
+            cond_summary.contains("Conditioning instead")
+                && cond_summary.contains("Aerobic"),
+            "unexpected conditioning summary: {cond_summary}"
+        );
+    }
+
+    #[test]
+    fn arms_delts_and_chest_back_splits_generate_valid_90m_workouts() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+        let eq = home_gym_equipment();
+        let empty_prefs = HashMap::new();
+
+        let arms_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 90,
+                split_override: Some(SplitKind::ArmsDelts),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: true,
+                allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        assert_eq!(arms_plan.chosen_split, SplitKind::ArmsDelts);
+        assert!(!arms_plan.blocks.is_empty());
+        assert!(!arms_plan.reason_summary.is_empty());
+        assert!(arms_plan.blocks.iter().any(|b| {
+            b.exercises.iter().any(|e| {
+                cat.get(&e.exercise_id)
+                    .map(|spec| {
+                        spec.primary_muscles().any(|m| {
+                            matches!(
+                                m,
+                                MuscleGroup::Biceps
+                                    | MuscleGroup::Triceps
+                                    | MuscleGroup::Forearms
+                                    | MuscleGroup::FrontDelts
+                                    | MuscleGroup::SideDelts
+                                    | MuscleGroup::RearDelts
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        }));
+
+        let chest_back_plan = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 90,
+                split_override: Some(SplitKind::ChestBack),
+                include_warmup: true,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: true,
+                allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        assert_eq!(chest_back_plan.chosen_split, SplitKind::ChestBack);
+        assert!(!chest_back_plan.blocks.is_empty());
+        assert!(!chest_back_plan.reason_summary.is_empty());
+        assert!(chest_back_plan.blocks.iter().any(|b| {
+            b.exercises.iter().any(|e| {
+                cat.get(&e.exercise_id)
+                    .map(|spec| {
+                        spec.primary_muscles().any(|m| {
+                            matches!(
+                                m,
+                                MuscleGroup::Chest
+                                    | MuscleGroup::Lats
+                                    | MuscleGroup::UpperBack
+                                    | MuscleGroup::Traps
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        }));
     }
 }

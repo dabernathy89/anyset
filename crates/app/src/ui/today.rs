@@ -5,13 +5,12 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    Overlay, State, WorkoutPhase, execution_mode_badge, format_lb, format_mmss,
-    format_relative_age,
-    is_conditioning_mode, short_unit_label, split_label,
+    Overlay, State, WorkoutPhase, execution_mode_badge, format_finish_clock, format_lb,
+    format_mmss, format_relative_age, is_conditioning_mode, short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
-    ICON_SWAP, KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_FATIGUED,
+    ICON_SWAP, KEYCAP_LIP, ORANGE_LIP, SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_FATIGUED,
     SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono,
     primary_cta, recovery_gauge, sans,
 };
@@ -25,14 +24,75 @@ const SPLIT_GRID: [(SplitKind, &str, &str); 6] = [
     (SplitKind::Conditioning, "split_conditioning", "Conditioning"),
 ];
 
-const DURATIONS: [u16; 5] = [20, 30, 45, 60, 75];
+const EXTRA_SPLITS: [(SplitKind, &str, &str); 2] = [
+    (SplitKind::ArmsDelts, "split_arms_delts", "Arms & Delts"),
+    (SplitKind::ChestBack, "split_chest_back", "Chest & Back"),
+];
+
+const DURATIONS: [u16; 6] = [20, 30, 45, 60, 75, 90];
+
+fn split_keycap(key: &'static str, label: &'static str, active: bool) -> El {
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let text_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(48.0)
+        .px(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label)
+                .font(sans(13.0, 700.0))
+                .color(Color::srgb(text_col)),
+        )
+}
+
+fn duration_keycap(mins: u16, active: bool) -> El {
+    let label = format!("{mins}m");
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let text_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(format!("dur_{mins}"))
+        .role("button")
+        .label(format!("{mins} minutes"))
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(48.0)
+        .px(4.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label)
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(text_col)),
+        )
+}
 
 pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
     if s.active.is_some() {
         let next_sec_ms = ((now_ms / 1000) + 1) * 1000;
         cx.wake_at_unix(next_sec_ms);
+    } else {
+        let next_min_ms = ((now_ms / 60_000) + 1) * 60_000;
+        cx.wake_at_unix(next_min_ms);
     }
+    let offset_sec = s.platform.local_utc_offset_sec(now_ms / 1000);
+    let finish_hhmm = format_finish_clock(now_ms, s.plan.estimated_duration_min, offset_sec);
     let loc_name = s
         .active_location()
         .map(|l| l.name.as_str())
@@ -87,16 +147,41 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         "NEXT WORKOUT".to_string()
     } else if is_overridden {
         format!(
-            "OVERRIDE · RECOMMENDED: {}",
+            "OVERRIDE · REC: {}",
             split_label(s.plan.recommended_split).to_uppercase()
         )
     } else {
-        "RECOMMENDED FOR TODAY".to_string()
+        "RECOMMENDED".to_string()
     };
+
+    let finish_readout = col()
+        .key("today_finish_clock")
+        .items_end()
+        .gap(1.0)
+        .child(
+            text(format!("~{}m", s.plan.estimated_duration_min))
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text("done by")
+                        .font(sans(12.0, 500.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    text(finish_hhmm.clone())
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                ),
+        );
 
     let hero_header = col()
         .w_full()
-        .gap(2.0)
+        .gap(3.0)
         .child(
             text(rec_tag)
                 .font(mono(12.0, 700.0))
@@ -110,17 +195,25 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             row()
                 .w_full()
                 .justify_between()
-                .items_center()
+                .items_end()
+                .gap(8.0)
                 .child(
                     text(split_label(s.plan.chosen_split).to_uppercase())
-                        .font(sans(24.0, 700.0))
-                        .color(Color::srgb(TEXT_PRIMARY)),
+                        .font(sans(22.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 )
-                .child(
-                    text(format!("~{} min", s.plan.estimated_duration_min))
-                        .font(mono(15.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
-                ),
+                .child(finish_readout),
+        )
+        .child(
+            text(s.plan.reason_summary.clone())
+                .key("today_rationale_line")
+                .w_full()
+                .font(sans(13.0, 500.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
         );
 
     // Shown when returning after 15+ days off, while loads are reduced for re-entry
@@ -501,13 +594,13 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    // 3x2 Split Override keycap grid
+    // Split Override keycap grid (3 rows: 3 + 3 + 2, all splits directly visible)
     let mut split_row_1 = row().w_full().gap(6.0);
     let mut split_row_2 = row().w_full().gap(6.0);
+    let mut split_row_3 = row().w_full().gap(6.0);
     for (idx, &(kind, key, label)) in SPLIT_GRID.iter().enumerate() {
         let active = s.plan.chosen_split == kind;
-        let btn = keycap(key, label, active, 44.0)
-            .grow(1.0)
+        let btn = split_keycap(key, label, active)
             .on_press(move |st: &mut State, tx: &mut Tx| st.set_split(kind, now_ms, tx));
         if idx < 3 {
             split_row_1 = split_row_1.child(btn);
@@ -515,14 +608,27 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             split_row_2 = split_row_2.child(btn);
         }
     }
+    for &(kind, key, label) in &EXTRA_SPLITS {
+        let active = s.plan.chosen_split == kind;
+        split_row_3 = split_row_3.child(
+            split_keycap(key, label, active)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.set_split(kind, now_ms, tx)),
+        );
+    }
 
-    // Duration selector row
-    let mut dur_row = row().w_full().gap(6.0);
+    let split_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(split_row_1)
+        .child(split_row_2)
+        .child(split_row_3);
+
+    // 6-option Time Budget row (guaranteed zero overflow at 360dp: 52dp x 48dp each)
+    let mut dur_row = row().w_full().gap(4.0);
     for mins in DURATIONS {
         let active = s.target_duration_min == mins;
         dur_row = dur_row.child(
-            keycap(format!("dur_{mins}"), format!("{mins}m"), active, 42.0)
-                .grow(1.0)
+            duration_keycap(mins, active)
                 .on_press(move |st: &mut State, tx: &mut Tx| st.set_duration(mins, now_ms, tx)),
         );
     }
@@ -715,8 +821,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .font(mono(12.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
-        .child(split_row_1.key("today_split_row_1"))
-        .child(split_row_2.key("today_split_row_2"))
+        .child(split_section.key("today_split_section"))
         .child(
             text("TIME BUDGET")
                 .key("today_time_budget_heading")
@@ -734,22 +839,42 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     let start_btn = if let Some(cta_label) = resume_cta_label {
         primary_cta("resume_workout_btn", cta_label, false)
             .on_press(move |st: &mut State, tx: &mut Tx| st.resume_active_workout(now_ms, tx))
-    } else {
-        let cta_label = if s.plan.blocks.is_empty() {
-            if s.plan.volume_cap_note.is_some() {
-                "WEEKLY TARGETS MET".to_string()
-            } else {
-                "ADD EQUIPMENT TO START".to_string()
-            }
-        } else {
-            format!(
-                "START {}  —  ~{} MIN",
-                split_label(s.plan.chosen_split).to_uppercase(),
-                s.plan.estimated_duration_min
-            )
-        };
-        primary_cta("start_workout_btn", cta_label, s.plan.blocks.is_empty())
+    } else if s.plan.blocks.is_empty() && s.plan.volume_cap_note.is_some() {
+        primary_cta("start_workout_btn", "WEEKLY TARGETS MET", true)
             .on_press(move |st: &mut State, tx: &mut Tx| st.start_workout(now_ms, tx))
+    } else {
+        let has_blocks = !s.plan.blocks.is_empty();
+        let cta_label = if has_blocks {
+            format!(
+                "START {} — DONE BY {finish_hhmm}",
+                split_label(s.plan.chosen_split).to_uppercase()
+            )
+        } else {
+            "OPEN EQUIPMENT".to_string()
+        };
+        el().key("start_workout_btn")
+            .role("button")
+            .label(cta_label.clone())
+            .focusable(true)
+            .w_full()
+            .h(70.0)
+            .px(10.0)
+            .radius(8.0)
+            .fill(Color::srgb(SAFETY_ORANGE))
+            .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(ORANGE_LIP))
+            .center()
+            .child(
+                text(cta_label)
+                    .font(mono(14.0, 700.0))
+                    .color(Color::srgb(BG_CANVAS)),
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                if st.plan.blocks.is_empty() {
+                    st.open_equipment_manager(tx);
+                } else {
+                    st.start_workout(now_ms, tx);
+                }
+            })
     };
 
     col()

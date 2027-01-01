@@ -3859,6 +3859,20 @@ pub fn history_unit_tag(spec: Option<&ExerciseSpec>) -> &'static str {
     }
 }
 
+/// Formats a local 12-hour wall-clock finish time (e.g., `"6:52"` or `"12:05"`),
+/// given `now_ms`, `duration_min`, and `utc_offset_sec`.
+pub fn format_finish_clock(now_ms: i64, duration_min: u16, utc_offset_sec: i32) -> String {
+    let finish_sec = (now_ms / 1000) + (duration_min as i64) * 60 + (utc_offset_sec as i64);
+    let day_sec = finish_sec.rem_euclid(86_400);
+    let hour24 = (day_sec / 3600) as u32;
+    let min = ((day_sec % 3600) / 60) as u32;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02}")
+}
+
 pub fn split_label(split: SplitKind) -> &'static str {
     match split {
         SplitKind::Lower => "Lower Body",
@@ -4564,6 +4578,8 @@ mod tests {
         assert_ne!(rec, SplitKind::Push);
 
         // 1-tap override to Push (Recommend, Never Force!)
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
         assert_eq!(rt.state.plan.chosen_split, SplitKind::Push);
 
@@ -5277,7 +5293,11 @@ mod tests {
         assert_eq!(rt.state.overlay, Overlay::None);
 
         // 2) Swap sheet: compact square Warm Bone thumbnail beside candidate
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.22);
         tap(&mut rt, "split_push", 0.25);
+        rt.wheel(206.0, 400.0, 300.0);
+        rt.frame(0.27);
         tap(&mut rt, "today_swap_0_0", 0.3);
         assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
         assert!(rt.find("swap_thumb_0").is_some());
@@ -5463,6 +5483,8 @@ mod tests {
         assert!(recorder.take_calls().is_empty());
 
         // Start workout -> enters Warmup -> cancels stale timer, primes notification permission, enables keep-screen-on
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.22);
         tap(&mut rt, "split_push", 0.25);
         tap(&mut rt, "start_workout_btn", 0.3);
         assert_eq!(rt.state.screen, Screen::Warmup);
@@ -5943,6 +5965,8 @@ mod tests {
         rt.frame(0.0);
 
         // Start a workout -> enters Warm-up
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
         tap(&mut rt, "start_workout_btn", 0.2);
         assert_eq!(rt.state.screen, Screen::Warmup);
@@ -6703,6 +6727,8 @@ mod tests {
             rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
             rt.frame(0.0);
 
+            rt.wheel(206.0, 400.0, -300.0);
+            rt.frame(0.05);
             tap(&mut rt, "split_push", 0.1);
             tap(&mut rt, "start_workout_btn", 0.2);
             if rt.state.screen == Screen::Warmup {
@@ -6823,6 +6849,8 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
+        rt.wheel(180.0, 400.0, -500.0);
+        rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
         tap(&mut rt, "start_workout_btn", 0.2);
         if rt.state.screen == Screen::Warmup {
@@ -7298,6 +7326,8 @@ mod tests {
         // Enable rest_auto_advance and start Push workout without warm-up
         rt.state.toggle_rest_auto_advance(&mut Tx::default());
         assert!(rt.state.rest_auto_advance);
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
         tap(&mut rt, "toggle_warmup", 0.15);
         tap(&mut rt, "start_workout_btn", 0.2);
@@ -7747,7 +7777,11 @@ mod tests {
         rt.frame(0.0);
 
         // Select Push so db-bench-press / horizontal press leads
+        rt.wheel(206.0, 400.0, -300.0);
+        rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
+        rt.wheel(206.0, 400.0, 300.0);
+        rt.frame(0.15);
         let original_first = rt.state.plan.blocks[0].exercises[0].exercise_id.clone();
 
         // Open Info on opening lift via real UI keycap and tap Exclude -> immediately removes it from Today plan
@@ -7848,6 +7882,80 @@ mod tests {
         assert!(rt.find("session_delete_btn").is_some());
         rt.state.confirm_delete_session(&session_id, base_ms + 66_000, &mut tx);
         assert!(rt.state.store.get_session_detail(&session_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn format_finish_clock_handles_hour_rollover_midnight_and_timezone_offsets() {
+        // 2026-01-01 00:00:00 UTC = 1_767_225_600 s
+        let midnight_utc_ms = 1_767_225_600_000i64;
+        assert_eq!(format_finish_clock(midnight_utc_ms, 0, 0), "12:00");
+        assert_eq!(format_finish_clock(midnight_utc_ms, 59, 0), "12:59");
+        // Hour rollover past 12:59 + 45m -> 1:44
+        assert_eq!(format_finish_clock(midnight_utc_ms + 59 * 60_000, 45, 0), "1:44");
+        // Negative UTC offset (-5h EST): 00:00 UTC = 7:00 PM local, +45m = 7:45
+        assert_eq!(format_finish_clock(midnight_utc_ms, 45, -5 * 3600), "7:45");
+        // Positive UTC offset (+9h JST): 00:00 UTC = 9:00 AM local, +90m = 10:30
+        assert_eq!(format_finish_clock(midnight_utc_ms, 90, 9 * 3600), "10:30");
+        // Crossing midnight backwards with negative offset (-5h): 03:30 UTC + 45m = 11:15 PM local
+        assert_eq!(
+            format_finish_clock(midnight_utc_ms + 3 * 3_600_000 + 30 * 60_000, 45, -5 * 3600),
+            "11:15"
+        );
+    }
+
+    #[test]
+    fn today_launchpad_supports_90m_more_splits_finish_clock_and_rationale() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+
+        for size in [(360.0, 800.0), (412.0, 915.0)] {
+            let mut rt = Runtime::new(
+                State::new_in_memory(base_ms),
+                view::view,
+                size,
+                env,
+            );
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            assert_eq!(rt.state.screen, Screen::Today);
+            assert!(rt.find("today_rationale_line").is_some());
+            assert!(rt.find("today_finish_clock").is_some());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+
+            // Scroll Today down to bring OVERRIDE SPLIT and TIME BUDGET into viewport
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.05);
+
+            // 90m budget chip is present and interactive
+            assert!(rt.find("dur_90").is_some());
+            tap(&mut rt, "dur_90", 0.1);
+            assert_eq!(rt.state.target_duration_min, 90);
+            assert_eq!(rt.state.plan.target_duration_min, 90);
+
+            // All 8 splits (including Arms & Delts and Chest & Back) are directly visible without a toggle
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.15);
+            assert!(rt.find("split_more_toggle").is_none());
+            assert!(rt.find("split_arms_delts").is_some());
+            assert!(rt.find("split_chest_back").is_some());
+
+            tap(&mut rt, "split_arms_delts", 0.25);
+            assert_eq!(rt.state.plan.chosen_split, SplitKind::ArmsDelts);
+            assert!(!rt.state.plan.blocks.is_empty());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+
+            // Switch to Chest & Back
+            rt.wheel(size.0 * 0.5, size.1 * 0.45, -1200.0);
+            rt.frame(0.35);
+            tap(&mut rt, "split_chest_back", 0.4);
+            assert_eq!(rt.state.plan.chosen_split, SplitKind::ChestBack);
+            assert!(!rt.state.plan.blocks.is_empty());
+            assert!(!rt.state.plan.reason_summary.is_empty());
+        }
     }
 
     #[test]
