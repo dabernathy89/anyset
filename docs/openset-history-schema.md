@@ -1,6 +1,6 @@
 # OpenSet v1 History Import Schema
 
-Anyset imports historical workout logs in one standardized **OpenSet v1 JSON** format so you (or your AI assistant) can convert exports from any other app (MyoAdapt, Strong, Hevy, spreadsheets, etc.) into a single lossless schema.
+Anyset imports historical workout logs in the standardized **OpenSet v1 JSON** format.
 
 ## Accepted JSON Shapes
 

@@ -26,9 +26,8 @@ use anyset_engine::{
     rank_similar_swaps,
 };
 use anyset_openset::{
-    BuiltHistoryImportBatch, OPENSET_HISTORY_AI_PROMPT, ParsedOpenSetHistory,
-    SAMPLE_OPENSET_HISTORY_JSON, build_history_import_batch, export_workout, import_workout_json,
-    parse_openset_history_json,
+    BuiltHistoryImportBatch, ParsedOpenSetHistory, build_history_import_batch, export_workout,
+    import_workout_json, parse_openset_history_json,
 };
 use anyset_storage::LocalStore;
 use anyset_sync::{
@@ -579,7 +578,6 @@ pub struct State {
     pub history_import_parsed: Option<ParsedOpenSetHistory>,
     pub history_import_overrides: HashMap<String, Option<String>>,
     pub history_import_show_exact: bool,
-    pub history_import_notice: Option<String>,
     pub history_import_result: Option<String>,
     // Add-exercise picker scratch search & filters
     pub add_exercise_search: TextEdit,
@@ -1012,7 +1010,6 @@ impl State {
             history_import_parsed: None,
             history_import_overrides: HashMap::new(),
             history_import_show_exact: false,
-            history_import_notice: None,
             history_import_result: None,
             add_exercise_search: TextEdit::default(),
             add_exercise_available_only: true,
@@ -4189,7 +4186,6 @@ impl State {
 
     pub fn open_history_importer(&mut self, tx: &mut Tx) {
         self.history_import_error = None;
-        self.history_import_notice = None;
         self.history_import_parsed = None;
         self.history_import_overrides.clear();
         self.history_import_show_exact = false;
@@ -4199,35 +4195,6 @@ impl State {
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
     }
 
-    pub fn share_history_ai_prompt(&mut self, tx: &mut Tx) {
-        self.history_import_notice = Some(
-            "Shared the OpenSet v1 AI translation prompt — give it + your export to any AI and paste the JSON below."
-                .into(),
-        );
-        tx.haptic(Haptic::Selection);
-        tx.share(
-            Share::new()
-                .title("Anyset OpenSet v1 History Prompt")
-                .text(OPENSET_HISTORY_AI_PROMPT.to_string()),
-            "hist_share_schema_btn",
-            |st: &mut State, res, _| {
-                if let Err(e) = res {
-                    st.history_import_notice = Some(format!("Could not open share sheet: {e:?}"));
-                }
-            },
-        );
-    }
-
-    pub fn load_sample_openset_history(&mut self, tx: &mut Tx) {
-        self.history_import_input = TextEdit::new(SAMPLE_OPENSET_HISTORY_JSON.to_string());
-        self.history_import_error = None;
-        self.history_import_notice = Some(
-            "Loaded 4 sample OpenSet v1 sessions (lb, kg, RIR, RPE, warm-up, RowErg & 3 names to map)."
-                .into(),
-        );
-        tx.haptic(Haptic::Selection);
-    }
-
     pub fn parse_openset_history_and_advance(&mut self, now_ms: i64, tx: &mut Tx) {
         let raw = self.history_import_input.text.clone();
         match parse_openset_history_json(&raw, &self.catalog, now_ms / 1000) {
@@ -4235,7 +4202,6 @@ impl State {
                 self.history_import_parsed = Some(parsed);
                 self.history_import_overrides.clear();
                 self.history_import_error = None;
-                self.history_import_notice = None;
                 self.history_import_show_exact = false;
                 self.overlay = Overlay::ImportHistory {
                     step: HistoryImportStep::Mapping,
@@ -4318,7 +4284,6 @@ impl State {
                 self.history_import_parsed = None;
                 self.history_import_overrides.clear();
                 self.history_import_error = None;
-                self.history_import_notice = None;
                 self.history_tab = HistoryTab::Sessions;
                 self.overlay = Overlay::History;
                 tx.haptic(Haptic::Notify(HapticOutcome::Success));
@@ -7871,6 +7836,126 @@ fn seed_rich_history_for_scene(s: &mut State) -> String {
     "rich-sess-1".into()
 }
 
+const SCENE_HISTORY_JSON: &str = r#"{
+  "openset_version": "1.0",
+  "type": "history",
+  "sessions": [
+    {
+      "name": "Upper A",
+      "started_at": "2026-11-18T08:30:00Z",
+      "ended_at": "2026-11-18T09:15:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 120,
+          "sets": [
+            { "exercise_id": "db-bench-press", "set_kind": "warmup", "load_lb": 80, "reps": 8, "rir": 5 },
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 135, "reps": 10, "rir": 2 },
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 10, "rir": 2 },
+            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 9, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 10, "rpe": 8.0 },
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 9, "rpe": 8.5 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Lower A",
+      "started_at": "2026-12-02T08:30:00Z",
+      "ended_at": "2026-12-02T09:20:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 180,
+          "sets": [
+            { "exercise_id": "squat", "set_kind": "working", "load_lb": 265, "reps": 6, "rir": 2 },
+            { "exercise_id": "squat", "set_kind": "working", "load_lb": 275, "reps": 6, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 150,
+          "sets": [
+            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 2 },
+            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Push",
+      "started_at": "2026-12-16T08:30:00Z",
+      "ended_at": "2026-12-16T09:10:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 120,
+          "sets": [
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 1 },
+            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "lateral-raise", "set_kind": "working", "load_lb": 40, "reps": 14, "rir": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Pull + RowErg",
+      "started_at": "2026-12-27T08:30:00Z",
+      "ended_at": "2026-12-27T09:15:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 155, "reps": 10, "rpe": 8.0 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 12, "rir": 2 },
+            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 11, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "FOR_TIME",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "rowing-machine", "set_kind": "station", "distance_m": 1000, "duration_sec": 235, "watts": 215, "calories": 58, "rpe": 8.5 }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+
 fn seed_scene_sets(store: &mut LocalStore, samples: &[(&str, &str, f32, u16, f32, i64)]) {
     for (i, (id, ex, w, reps, rir, ts)) in samples.iter().enumerate() {
         let _ = store.upsert_workout_set(
@@ -7987,13 +8072,12 @@ pub fn start() {
             ("openset-history-step1", |s| {
                 let mut tx = Tx::default();
                 s.open_history_importer(&mut tx);
-                s.load_sample_openset_history(&mut tx);
             }),
             ("openset-history-step2", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
                 s.open_history_importer(&mut tx);
-                s.load_sample_openset_history(&mut tx);
+                s.history_import_input = TextEdit::new(SCENE_HISTORY_JSON);
                 s.parse_openset_history_and_advance(now, &mut tx);
             }),
             ("openset-history-step3", |s| {
@@ -8001,7 +8085,7 @@ pub fn start() {
                 let now = s.now_ms;
                 let _ = s.store.clear_workout_history();
                 s.open_history_importer(&mut tx);
-                s.load_sample_openset_history(&mut tx);
+                s.history_import_input = TextEdit::new(SCENE_HISTORY_JSON);
                 s.parse_openset_history_and_advance(now, &mut tx);
                 let ohp_id = if s.catalog.get("seated-db-press").is_some() {
                     "seated-db-press"
@@ -14499,8 +14583,13 @@ mod tests {
             }
         );
 
-        // Load sample OpenSet v1 history JSON and advance to Step 2
-        tap(&mut rt, "hist_load_sample_btn", 0.3);
+        // Step 1 renders only the paste input (no AI prompt or sample JSON buttons)
+        assert!(rt.find("hist_share_schema_btn").is_none());
+        assert!(rt.find("hist_load_sample_btn").is_none());
+
+        // Paste OpenSet v1 history JSON and advance to Step 2
+        rt.state.history_import_input = TextEdit::new(SCENE_HISTORY_JSON);
+        rt.frame(0.3);
         tap(&mut rt, "hist_parse_btn", 0.4);
         assert_eq!(
             rt.state.overlay,
@@ -14590,7 +14679,7 @@ mod tests {
         {
             let mut tx = Tx::default();
             rt.state.open_history_importer(&mut tx);
-            rt.state.load_sample_openset_history(&mut tx);
+            rt.state.history_import_input = TextEdit::new(SCENE_HISTORY_JSON);
             rt.state.parse_openset_history_and_advance(base_ms, &mut tx);
             rt.state.set_history_mapping(
                 "Incline DB Bench".into(),

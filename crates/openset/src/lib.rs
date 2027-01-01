@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use history::{
-    BuiltHistoryImportBatch, ExerciseMatch, HistoryImportPreview, OPENSET_HISTORY_AI_PROMPT,
-    ParsedOpenSetHistory, SAMPLE_OPENSET_HISTORY_JSON, build_history_import_batch,
-    classify_exercise_ref, parse_openset_history_json, resolve_exercise_mappings,
+    BuiltHistoryImportBatch, ExerciseMatch, HistoryImportPreview, ParsedOpenSetHistory,
+    build_history_import_batch, classify_exercise_ref, parse_openset_history_json,
+    resolve_exercise_mappings,
 };
 
 #[derive(Debug, Error)]

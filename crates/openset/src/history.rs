@@ -8,7 +8,7 @@
 //! Features:
 //! - Lossless import of strength, supersets, myo-reps, cardio, plyo, and erg metrics (`watts`, `calories`, `distance_m`, `duration_sec`, `rpe`, `rir`)
 //! - Supports `load_lb` or `load_kg` (normalized to canonical `lb`), `rir` or `rpe`, and ISO-8601 UTC strings or Unix epoch timestamps
-//! - Exact RepDB/custom `exercise_id` matching plus guided fuzzy name matching when an AI/translator supplies human names instead of slugs
+//! - Exact RepDB/custom `exercise_id` matching plus guided fuzzy name matching when human names are supplied instead of slugs
 //! - Deterministic FNV-1a content-addressed IDs (`imp-os-sess-*`, `imp-os-blk-*`, `imp-os-set-*`) when IDs are omitted (or preserves explicit IDs), ensuring 100% idempotent re-imports with zero duplicates
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,161 +23,6 @@ pub const KG_TO_LB: f32 = 2.204_622_6;
 const EXACT_MATCH_THRESHOLD: f32 = 0.92;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Prompt template users can share with any AI assistant to convert exports from another
-/// training app (MyoAdapt, Strong, Hevy, spreadsheets, etc.) into canonical OpenSet v1 History JSON.
-pub const OPENSET_HISTORY_AI_PROMPT: &str = r#"Convert my attached workout history into canonical Anyset OpenSet v1 History JSON.
-
-Output ONLY valid JSON matching this schema:
-{
-  "openset_version": "1.0",
-  "type": "history",
-  "sessions": [
-    {
-      "name": "Upper A",
-      "started_at": "2026-11-18T08:30:00Z",
-      "ended_at": "2026-11-18T09:15:00Z",
-      "blocks": [
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 120,
-          "sets": [
-            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 2 }
-          ]
-        }
-      ]
-    }
-  ]
-}
-
-Rules:
-- Use total pair weight for dumbbells (e.g. two 55 lb dumbbells = load_lb: 110). You may use "load_kg" instead of "load_lb" if source weights are in kg.
-- Use "rir" (0-6) or "rpe" (1-10). Tag warmups with "set_kind": "warmup".
-- Conditioning/erg sets may include "distance_m", "duration_sec", "watts", "calories", "rpe".
-- Use RepDB slug IDs when known (e.g. "barbell-back-squat", "db-bench-press", "romanian-deadlift"), or clean English exercise names (Anyset's importer maps them interactively).
-- Keep timestamps in ISO-8601 UTC (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)."#;
-
-/// Realistic multi-session OpenSet v1 History bundle mixing exact RepDB slugs, `load_lb` & `load_kg`,
-/// `rir` & `rpe`, warm-ups, conditioning/erg metrics, and 3 human-readable exercise names for Step 2 mapping.
-pub const SAMPLE_OPENSET_HISTORY_JSON: &str = r#"{
-  "openset_version": "1.0",
-  "type": "history",
-  "sessions": [
-    {
-      "name": "Upper A",
-      "started_at": "2026-11-18T08:30:00Z",
-      "ended_at": "2026-11-18T09:15:00Z",
-      "blocks": [
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 120,
-          "sets": [
-            { "exercise_id": "db-bench-press", "set_kind": "warmup", "load_lb": 80, "reps": 8, "rir": 5 },
-            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 135, "reps": 10, "rir": 2 },
-            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 1 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 90,
-          "sets": [
-            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 10, "rir": 2 },
-            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 9, "rir": 1 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 90,
-          "sets": [
-            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 10, "rpe": 8.0 },
-            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 9, "rpe": 8.5 }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "Lower A",
-      "started_at": "2026-12-02T08:30:00Z",
-      "ended_at": "2026-12-02T09:20:00Z",
-      "blocks": [
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 180,
-          "sets": [
-            { "exercise_id": "squat", "set_kind": "working", "load_lb": 265, "reps": 6, "rir": 2 },
-            { "exercise_id": "squat", "set_kind": "working", "load_lb": 275, "reps": 6, "rir": 2 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 150,
-          "sets": [
-            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 2 },
-            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 1 }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "Push",
-      "started_at": "2026-12-16T08:30:00Z",
-      "ended_at": "2026-12-16T09:10:00Z",
-      "blocks": [
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 120,
-          "sets": [
-            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 2 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 90,
-          "sets": [
-            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 1 },
-            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 2 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 60,
-          "sets": [
-            { "exercise_id": "lateral-raise", "set_kind": "working", "load_lb": 40, "reps": 14, "rir": 1 }
-          ]
-        }
-      ]
-    },
-    {
-      "name": "Pull + RowErg",
-      "started_at": "2026-12-27T08:30:00Z",
-      "ended_at": "2026-12-27T09:15:00Z",
-      "blocks": [
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 90,
-          "sets": [
-            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 155, "reps": 10, "rpe": 8.0 }
-          ]
-        },
-        {
-          "execution_mode": "SEQUENTIAL",
-          "rest_sec": 60,
-          "sets": [
-            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 12, "rir": 2 },
-            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 11, "rir": 1 }
-          ]
-        },
-        {
-          "execution_mode": "FOR_TIME",
-          "rest_sec": 60,
-          "sets": [
-            { "exercise_id": "rowing-machine", "set_kind": "station", "distance_m": 1000, "duration_sec": 235, "watts": 215, "calories": 58, "rpe": 8.5 }
-          ]
-        }
-      ]
-    }
-  ]
-}"#;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -412,7 +257,7 @@ pub fn parse_openset_history_json(
 ) -> Result<ParsedOpenSetHistory, String> {
     let cleaned = raw.trim().trim_start_matches('\u{feff}');
     if cleaned.is_empty() {
-        return Err("Paste OpenSet v1 JSON history or tap Load Sample JSON first.".into());
+        return Err("Paste OpenSet v1 JSON history first.".into());
     }
 
     let val: serde_json::Value =
@@ -1272,13 +1117,133 @@ mod tests {
         .expect("real RepDB catalog loads")
     }
 
+    const TEST_HISTORY_JSON: &str = r#"{
+  "openset_version": "1.0",
+  "type": "history",
+  "sessions": [
+    {
+      "name": "Upper A",
+      "started_at": "2026-11-18T08:30:00Z",
+      "ended_at": "2026-11-18T09:15:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 120,
+          "sets": [
+            { "exercise_id": "db-bench-press", "set_kind": "warmup", "load_lb": 80, "reps": 8, "rir": 5 },
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 135, "reps": 10, "rir": 2 },
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 10, "rir": 2 },
+            { "exercise_id": "Incline DB Bench", "set_kind": "working", "load_lb": 120, "reps": 9, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 10, "rpe": 8.0 },
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 150, "reps": 9, "rpe": 8.5 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Lower A",
+      "started_at": "2026-12-02T08:30:00Z",
+      "ended_at": "2026-12-02T09:20:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 180,
+          "sets": [
+            { "exercise_id": "squat", "set_kind": "working", "load_lb": 265, "reps": 6, "rir": 2 },
+            { "exercise_id": "squat", "set_kind": "working", "load_lb": 275, "reps": 6, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 150,
+          "sets": [
+            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 2 },
+            { "exercise_id": "romanian-deadlift", "set_kind": "working", "load_kg": 100, "reps": 8, "rir": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Push",
+      "started_at": "2026-12-16T08:30:00Z",
+      "ended_at": "2026-12-16T09:10:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 120,
+          "sets": [
+            { "exercise_id": "db-bench-press", "set_kind": "working", "load_lb": 140, "reps": 10, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 1 },
+            { "exercise_id": "Seated DB OHP", "set_kind": "working", "load_lb": 90, "reps": 8, "rir": 2 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "lateral-raise", "set_kind": "working", "load_lb": 40, "reps": 14, "rir": 1 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Pull + RowErg",
+      "started_at": "2026-12-27T08:30:00Z",
+      "ended_at": "2026-12-27T09:15:00Z",
+      "blocks": [
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 90,
+          "sets": [
+            { "exercise_id": "lat-pulldown", "set_kind": "working", "load_lb": 155, "reps": 10, "rpe": 8.0 }
+          ]
+        },
+        {
+          "execution_mode": "SEQUENTIAL",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 12, "rir": 2 },
+            { "exercise_id": "DB Curl", "set_kind": "working", "load_lb": 60, "reps": 11, "rir": 1 }
+          ]
+        },
+        {
+          "execution_mode": "FOR_TIME",
+          "rest_sec": 60,
+          "sets": [
+            { "exercise_id": "rowing-machine", "set_kind": "station", "distance_m": 1000, "duration_sec": 235, "watts": 215, "calories": 58, "rpe": 8.5 }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+
     #[test]
     fn parses_history_bundle_single_workout_and_array_with_kg_rpe_and_ergs() {
         let cat = load_real_catalog();
         let now = 1_798_500_000i64;
 
         // 1. Canonical OpenSet v1 history bundle
-        let parsed = parse_openset_history_json(SAMPLE_OPENSET_HISTORY_JSON, &cat, now).unwrap();
+        let parsed = parse_openset_history_json(TEST_HISTORY_JSON, &cat, now).unwrap();
         assert_eq!(parsed.source_kind, "OpenSet v1 History");
         assert_eq!(parsed.sessions.len(), 4);
         assert_eq!(parsed.total_sets, 19);
@@ -1392,7 +1357,7 @@ mod tests {
         }
 
         // Deterministic IDs + duplicate detection
-        let parsed = parse_openset_history_json(SAMPLE_OPENSET_HISTORY_JSON, &cat, 1_798_500_000).unwrap();
+        let parsed = parse_openset_history_json(TEST_HISTORY_JSON, &cat, 1_798_500_000).unwrap();
         let batch1 = build_history_import_batch(&parsed, &cat, &HashMap::new(), "loc-home", &HashSet::new());
         let existing: HashSet<String> = batch1.sets.iter().map(|s| s.id.clone()).collect();
         let batch2 = build_history_import_batch(&parsed, &cat, &HashMap::new(), "loc-home", &existing);

@@ -8044,61 +8044,16 @@ fn import_history_sheet(
         HistoryImportStep::Source => {
             scroll_body = scroll_body
                 .child(
-                    text("Paste OpenSet v1 JSON history (a history bundle, workout list, or exported Anyset session). Migrating from another app? Share the schema prompt below with any AI to convert your export.")
+                    text("Paste OpenSet v1 JSON history (a history bundle, workout list, or exported Anyset session).")
                         .key("hist_step1_intro")
                         .font(sans(13.0, 400.0))
                         .color(Color::srgb(TEXT_SECONDARY))
                         .wrap(),
                 )
                 .child(
-                    row()
-                        .key("hist_source_actions")
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            keycap("hist_share_schema_btn", "Share AI Prompt", false, 48.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .px(8.0)
-                                .on_press(|st: &mut State, tx: &mut Tx| {
-                                    st.share_history_ai_prompt(tx);
-                                }),
-                        )
-                        .child(
-                            keycap("hist_load_sample_btn", "Load Sample JSON", false, 48.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .px(8.0)
-                                .on_press(|st: &mut State, tx: &mut Tx| {
-                                    st.load_sample_openset_history(tx);
-                                }),
-                        ),
-                );
-
-            if let Some(notice) = &s.history_import_notice {
-                scroll_body = scroll_body.child(
-                    col()
-                        .key("hist_source_notice")
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(6.0)
-                        .fill(Color::srgb(BG_RECESS))
-                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_READY))
-                        .child(
-                            text(notice.clone())
-                                .font(sans(12.0, 500.0))
-                                .color(Color::srgb(STATE_READY))
-                                .wrap(),
-                        ),
-                );
-            }
-
-            scroll_body = scroll_body
-                .child(
                     el().key("hist_json_well")
                         .w_full()
-                        .min_h(170.0)
+                        .min_h(260.0)
                         .px(10.0)
                         .py(10.0)
                         .radius(6.0)
@@ -8109,7 +8064,7 @@ fn import_history_sheet(
                                 .key("hist_json_input")
                                 .label("OpenSet v1 history JSON")
                                 .w_full()
-                                .min_h(150.0)
+                                .min_h(240.0)
                                 .return_inserts_newline(true)
                                 .placeholder(
                                     "{ \"openset_version\": \"1.0\", \"type\": \"history\", \"sessions\": [...] }",
