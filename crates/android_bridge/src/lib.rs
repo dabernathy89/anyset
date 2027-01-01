@@ -92,6 +92,25 @@ pub enum PlatformTimerAction {
     SkipRest { timer_id: u64 },
 }
 
+/// Returns the local timezone offset from UTC in seconds at `unix_sec`.
+#[cfg(unix)]
+pub fn system_local_utc_offset_sec(unix_sec: i64) -> i32 {
+    let t = unix_sec as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    if res.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff as i32
+    }
+}
+
+/// Returns the local timezone offset from UTC in seconds at `unix_sec`.
+#[cfg(not(unix))]
+pub fn system_local_utc_offset_sec(_unix_sec: i64) -> i32 {
+    0
+}
+
 /// Platform abstraction for background timer foreground service, completion alerts,
 /// notification permission priming, and keep-screen-on window flags.
 pub trait PlatformBridge: Send + Sync {
@@ -118,6 +137,12 @@ pub trait PlatformBridge: Send + Sync {
 
     /// Registers a wakeup callback invoked when an asynchronous platform action arrives.
     fn register_waker(&self, waker: Box<dyn Fn() + Send + Sync>);
+
+    /// Returns the local timezone offset from UTC in seconds at `unix_sec`.
+    /// Overridable in tests for deterministic finish-clock assertions.
+    fn local_utc_offset_sec(&self, unix_sec: i64) -> i32 {
+        system_local_utc_offset_sec(unix_sec)
+    }
 }
 
 /// Initializes the Android JNI timer bridge with Rune's process-wide `JavaVM*` and

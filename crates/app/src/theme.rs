@@ -160,6 +160,67 @@ pub fn recessed_well() -> El {
         .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
 }
 
+/// Compact pure-Rune e1RM bar chart (`values` chronological oldest -> newest).
+/// Zero decorative gradients or curves — solid instrument bars inside a `BG_RECESS` well.
+pub fn e1rm_bar_sparkline(values: &[f32], height: f32, bar_width: f32) -> El {
+    let inner_h = height.max(12.0);
+    let pad_x = if bar_width >= 10.0 { 8.0 } else { 4.0 };
+    let pad_y = if bar_width >= 10.0 { 6.0 } else { 4.0 };
+    let gap = if bar_width >= 10.0 { 5.0 } else { 3.0 };
+
+    let min = values
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max = values
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let is_flat = !min.is_finite() || !max.is_finite() || (max - min).abs() < 0.01;
+    let floor = min * 0.9;
+    let range = (max - floor).max(1.0);
+
+    let last_idx = values.len().saturating_sub(1);
+    let latest_rising = values.len() >= 2 && values[last_idx] >= values[last_idx - 1];
+
+    let mut bars = row()
+        .h(inner_h)
+        .gap(gap)
+        .items_end();
+
+    for (idx, &val) in values.iter().enumerate() {
+        let norm = if is_flat {
+            0.62
+        } else {
+            ((val - floor) / range).clamp(0.18, 1.0)
+        };
+        let bar_h = (inner_h * norm).max(4.0);
+        let fill_col = if idx == last_idx {
+            if latest_rising {
+                STATE_READY
+            } else {
+                TEXT_PRIMARY
+            }
+        } else {
+            TEXT_SECONDARY
+        };
+        bars = bars.child(
+            el().w(bar_width)
+                .h(bar_h)
+                .radius(2.0)
+                .fill(Color::srgb(fill_col)),
+        );
+    }
+
+    el().px(pad_x)
+        .py(pad_y)
+        .radius(4.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .center()
+        .child(bars)
+}
+
 /// Segmented set/round progress rail (`1..=total`, active highlighted in Safety Orange or custom).
 pub fn segmented_rail(current_1based: usize, total: usize, active_color: u32) -> El {
     let count = total.max(1);
@@ -204,16 +265,27 @@ pub fn readiness_color(readiness: f32) -> u32 {
     }
 }
 
+/// Plain-language recovery polarity word paired with the segmented pip gauge.
+pub fn recovery_status_word(readiness: f32) -> &'static str {
+    if readiness >= 0.72 {
+        "FRESH"
+    } else if readiness >= 0.45 {
+        "PARTLY"
+    } else {
+        "TIRED"
+    }
+}
+
 /// 10-pip hardware readiness gauge bar (reused on Today and the 18-Muscle sheet).
 pub fn readiness_pips(readiness: f32) -> El {
     let filled = ((readiness.clamp(0.0, 1.0) * 10.0).round() as usize).clamp(0, 10);
     let color = readiness_color(readiness);
 
-    let mut pips = row().gap(3.0).items_center();
+    let mut pips = row().gap(2.5).items_center();
     for i in 0..10 {
         pips = pips.child(
-            el().w(10.0)
-                .h(10.0)
+            el().w(8.0)
+                .h(9.0)
                 .radius(2.0)
                 .fill(Color::srgb(if i < filled { color } else { BG_RECESS }))
                 .border_sides(
@@ -227,10 +299,16 @@ pub fn readiness_pips(readiness: f32) -> El {
 
 /// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
 pub fn recovery_gauge(label: &str, readiness: f32) -> El {
+    let clamped = readiness.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    let status = recovery_status_word(clamped);
+    let color = readiness_color(clamped);
     row()
         .w_full()
         .justify_between()
         .items_center()
+        .gap(8.0)
+        .label(format!("{label}: {status} {pct}%"))
         .child(
             text(label.to_string())
                 .font(sans(13.0, 600.0))
@@ -242,9 +320,21 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
                 .items_center()
                 .child(readiness_pips(readiness))
                 .child(
-                    text(format!("{:>3}%", (readiness * 100.0).round() as u32))
-                        .font(mono(12.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
+                    row()
+                        .w(78.0)
+                        .justify_end()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text(status)
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(color)),
+                        )
+                        .child(
+                            text(format!("{pct:>3}%"))
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
                 ),
         )
 }
