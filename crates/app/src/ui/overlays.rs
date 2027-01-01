@@ -3163,12 +3163,6 @@ fn equipment_editor_sheet(
                         .font(sans(13.5, 600.0))
                         .color(Color::srgb(TEXT_PRIMARY))
                         .wrap(),
-                )
-                .child(
-                    text("Changes save immediately and update Today's plan.")
-                        .font(sans(11.5, 400.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .wrap(),
                 ),
         );
 
@@ -3826,13 +3820,6 @@ fn equipment_editor_sheet(
             allow_stacking,
             uses,
         } => {
-            body = body.child(
-                text("A band is its resistance weight. Color only helps you find it.")
-                    .font(sans(13.0, 400.0))
-                    .color(Color::srgb(TEXT_SECONDARY))
-                    .wrap(),
-            );
-
             if bands.is_empty() {
                 body = body.child(
                     el().w_full()
@@ -4386,14 +4373,6 @@ fn equipment_editor_sheet(
                         step,
                         now_ms,
                     ));
-            } else {
-                body = body.child(
-                    text("No weight settings needed — toggle On/Off to control exercise availability.")
-                        .key("station_unweighted_note")
-                        .font(sans(13.0, 400.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .wrap(),
-                );
             }
         }
     }
