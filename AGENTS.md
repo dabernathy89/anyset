@@ -67,6 +67,9 @@ rune check --pins-only
 # Build Android release APK (requires Android SDK/NDK + rune-cli)
 source scripts/android-env.sh
 rune android build --release --manifest-path crates/app/Cargo.toml --abi arm64-v8a
+
+# Build, install, and launch on the booted iOS Simulator (requires Xcode)
+scripts/ios-build.sh --install
 ```
 
 - `crates/app/build.rs` reads `ANYSET_DEFAULT_API_URL` from the environment or gitignored `anyset.local.env`, and embeds `data/generated/catalog.sqlite` (setting `cfg(has_bundled_catalog)`) if present.

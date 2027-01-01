@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "anyset-android-bridge"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "anyset-app"
@@ -19,6 +22,7 @@ dependencies = [
  "anyset-sync",
  "anyset-vision-bridge",
  "rune",
+ "serde",
  "serde_json",
  "uuid",
 ]
