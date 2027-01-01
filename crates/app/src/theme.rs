@@ -23,6 +23,24 @@ pub static ICON_EDIT: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>"#,
 );
 
+/// Crisp 24×24 stroke vector icon for collapsed disclosure rows (right chevron).
+pub static ICON_CHEVRON_RIGHT: Icon = Icon::svg(
+    "anyset-chevron-right",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for expanded disclosure rows (down chevron).
+pub static ICON_CHEVRON_DOWN: Icon = Icon::svg(
+    "anyset-chevron-down",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for restoring default values (counter-clockwise reset).
+pub static ICON_RESET: Icon = Icon::svg(
+    "anyset-reset",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>"#,
+);
+
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
 pub const BG_SLAB: u32 = 0x1B201E;
@@ -254,6 +272,17 @@ pub fn segmented_rail(current_1based: usize, total: usize, active_color: u32) ->
     rail
 }
 
+/// Semantic readiness color matching Field Instrument gauge thresholds.
+pub fn readiness_color(readiness: f32) -> u32 {
+    if readiness >= 0.72 {
+        STATE_READY
+    } else if readiness >= 0.45 {
+        SOLAR_YELLOW
+    } else {
+        STATE_FATIGUED
+    }
+}
+
 /// Plain-language recovery polarity word paired with the segmented pip gauge.
 pub fn recovery_status_word(readiness: f32) -> &'static str {
     if readiness >= 0.72 {
@@ -265,19 +294,10 @@ pub fn recovery_status_word(readiness: f32) -> &'static str {
     }
 }
 
-/// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
-pub fn recovery_gauge(label: &str, readiness: f32) -> El {
-    let clamped = readiness.clamp(0.0, 1.0);
-    let filled = ((clamped * 10.0).round() as usize).clamp(0, 10);
-    let pct = (clamped * 100.0).round() as u32;
-    let status = recovery_status_word(clamped);
-    let color = if clamped >= 0.72 {
-        STATE_READY
-    } else if clamped >= 0.45 {
-        SOLAR_YELLOW
-    } else {
-        STATE_FATIGUED
-    };
+/// 10-pip hardware readiness gauge bar (reused on Today and the 18-Muscle sheet).
+pub fn readiness_pips(readiness: f32) -> El {
+    let filled = ((readiness.clamp(0.0, 1.0) * 10.0).round() as usize).clamp(0, 10);
+    let color = readiness_color(readiness);
 
     let mut pips = row().gap(2.5).items_center();
     for i in 0..10 {
@@ -292,7 +312,15 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
                 ),
         );
     }
+    pips
+}
 
+/// Segmented 10-pip hardware recovery gauge (used on Today launchpad).
+pub fn recovery_gauge(label: &str, readiness: f32) -> El {
+    let clamped = readiness.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    let status = recovery_status_word(clamped);
+    let color = readiness_color(clamped);
     row()
         .w_full()
         .justify_between()
@@ -308,7 +336,7 @@ pub fn recovery_gauge(label: &str, readiness: f32) -> El {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(pips)
+                .child(readiness_pips(readiness))
                 .child(
                     row()
                         .w(78.0)

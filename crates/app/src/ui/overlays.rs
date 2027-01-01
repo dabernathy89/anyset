@@ -3,22 +3,25 @@
 //! Mid-Block Swap Sheet, RIR Help, and Location Picker.
 
 use anyset_android_bridge::RestAlertMode;
-use anyset_domain::{EquipmentConstraint, ExecutionMode, ExercisePreference, SetKind};
-use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, row, text, text_input};
+use anyset_domain::{
+    EquipmentConstraint, ExecutionMode, ExercisePreference, MuscleGroup, MuscleTarget, SetKind,
+};
+use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
-    HistoryPrSort, HistoryTab, InfoReturn, Overlay, State, VisionScanState, equipment_label,
-    format_delta_lb, format_e1rm_lb, format_lb, format_relative_age, format_utc_date,
-    history_display_weight_lb, history_unit_tag, muscle_label, pattern_label, short_unit_label,
-    split_label,
+    HistoryPrSort, HistoryTab, InfoReturn, MAX_SPECIALIZED_MUSCLES, MuscleSheetTab, Overlay, State,
+    VisionScanState, equipment_label, format_delta_lb, format_e1rm_lb, format_lb,
+    format_relative_age, format_utc_date, history_display_weight_lb, history_unit_tag,
+    muscle_label, muscle_slug, pattern_label, readiness_status_word, short_unit_label, split_label,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
-    BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, KEYCAP_LIP, SAFETY_ORANGE,
-    SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
-    bone_faceplate, e1rm_bar_sparkline, header_keycap, keycap, mono, primary_cta, sans,
-    start_peak_faceplate, thumbnail_faceplate,
+    BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT, ICON_RESET, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
+    STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate,
+    e1rm_bar_sparkline, header_keycap, keycap, mono, primary_cta, readiness_color, readiness_pips,
+    recovery_gauge, sans, start_peak_faceplate, thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -52,6 +55,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
         )),
         Overlay::VisionScan => Some(vision_scan_sheet(s, now_ms, insets)),
         Overlay::History => Some(history_sheet(s, now_ms, insets)),
+        Overlay::MuscleReadiness { tab } => Some(muscle_readiness_sheet(s, *tab, now_ms, insets)),
         Overlay::SessionDetail { session_id } => {
             Some(session_detail_sheet(s, session_id, now_ms, insets))
         }
@@ -2300,6 +2304,44 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             primary_cta("settings_sync_now_btn", "SYNC OUTBOX NOW", false)
                 .on_press(|st: &mut State, tx: &mut Tx| st.trigger_sync(tx)),
         )
+        .child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .child(
+                    text("MUSCLES & ADAPTATION")
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    text({
+                        let priority_n = s.specialized_muscles().len();
+                        let combined_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
+                        format!(
+                            "Combined {combined_pct}% · {priority_n} of {MAX_SPECIALIZED_MUSCLES} priority"
+                        )
+                    })
+                    .font(mono(12.0, 600.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
+                )
+                .child(
+                    keycap(
+                        "settings_muscle_targets_btn",
+                        "Muscle Targets & Priority →",
+                        false,
+                        48.0,
+                    )
+                    .w_full()
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.open_muscle_readiness(MuscleSheetTab::Targets, tx);
+                    }),
+                ),
+        )
         .child(workout_timer_display_controls(s, now_ms))
         .child(
             keycap("settings_export_openset_btn", "SHARE LATEST OPENSET v1 JSON", false, 48.0)
@@ -3888,4 +3930,596 @@ fn import_openset_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     );
 
     modal_shell("import_openset_sheet", "Import OpenSet v1", insets, body)
+}
+
+const MUSCLE_REGION_GROUPS: [(&str, &[MuscleGroup]); 4] = [
+    (
+        "UPPER PUSH",
+        &[
+            MuscleGroup::Chest,
+            MuscleGroup::FrontDelts,
+            MuscleGroup::SideDelts,
+            MuscleGroup::Triceps,
+        ],
+    ),
+    (
+        "UPPER PULL",
+        &[
+            MuscleGroup::Lats,
+            MuscleGroup::UpperBack,
+            MuscleGroup::RearDelts,
+            MuscleGroup::Traps,
+            MuscleGroup::Biceps,
+            MuscleGroup::Forearms,
+        ],
+    ),
+    (
+        "LEGS & HIPS",
+        &[
+            MuscleGroup::Quads,
+            MuscleGroup::Hamstrings,
+            MuscleGroup::Glutes,
+            MuscleGroup::Calves,
+            MuscleGroup::Adductors,
+            MuscleGroup::HipFlexors,
+        ],
+    ),
+    ("CORE & BACK", &[MuscleGroup::Abs, MuscleGroup::Erectors]),
+];
+
+fn muscle_readiness_sheet(
+    s: &State,
+    tab: MuscleSheetTab,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let specialized = s.specialized_muscles();
+    let custom_count = s.customized_muscle_count();
+    let priority_summary = if specialized.is_empty() {
+        format!("Priority: 0 of {MAX_SPECIALIZED_MUSCLES}")
+    } else {
+        let names = specialized
+            .iter()
+            .map(|m| muscle_label(*m))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Priority: {} of {MAX_SPECIALIZED_MUSCLES} · {names}",
+            specialized.len()
+        )
+    };
+    let custom_summary = if custom_count == 0 {
+        None
+    } else if custom_count == 1 {
+        Some("Custom targets: 1 muscle".to_string())
+    } else {
+        Some(format!("Custom targets: {custom_count} muscles"))
+    };
+
+    let tab_switcher = row()
+        .w_full()
+        .gap(6.0)
+        .child(
+            keycap(
+                "muscle_tab_readiness",
+                "Readiness",
+                tab == MuscleSheetTab::Readiness,
+                48.0,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.set_muscle_sheet_tab(MuscleSheetTab::Readiness, tx);
+            }),
+        )
+        .child(
+            keycap(
+                "muscle_tab_targets",
+                "Targets & Priority",
+                tab == MuscleSheetTab::Targets,
+                48.0,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .px(8.0)
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.set_muscle_sheet_tab(MuscleSheetTab::Targets, tx);
+            }),
+        );
+
+    let combined_ready = s.recovery.systemic_readiness;
+
+    let mut summary_strip = col()
+        .key("muscle_systemic_summary")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(5.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(recovery_gauge("Combined", combined_ready))
+        .child(
+            text(priority_summary)
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+    if let Some(custom_line) = custom_summary {
+        summary_strip = summary_strip.child(
+            text(custom_line)
+                .font(mono(11.0, 600.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        );
+    }
+
+    let mut scroll = col()
+        .key(match tab {
+            MuscleSheetTab::Readiness => "muscle_readiness_scroll",
+            MuscleSheetTab::Targets => "muscle_targets_scroll",
+        })
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default())
+        .child(summary_strip);
+
+    if tab == MuscleSheetTab::Targets {
+        let mut helper_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(10.0)
+            .child(
+                text(format!(
+                    "Tap a muscle to customize its sets or recovery. Prioritize up to {MAX_SPECIALIZED_MUSCLES} (1.4×)."
+                ))
+                .font(sans(13.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            );
+        if s.has_any_muscle_overrides() {
+            helper_row = helper_row.child(
+                keycap("muscle_targets_reset_btn", "Reset all", false, 48.0)
+                    .label("Reset all muscles to defaults")
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.reset_muscle_targets(now_ms, tx);
+                    }),
+            );
+        }
+        scroll = scroll.child(helper_row);
+    }
+
+    for (group_idx, (group_name, muscles)) in MUSCLE_REGION_GROUPS.iter().enumerate() {
+        let mut group_col = col().w_full().gap(6.0).child(
+            text(*group_name)
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .pt(if group_idx == 0 { 2.0 } else { 6.0 }),
+        );
+
+        for &muscle in *muscles {
+            let slug = muscle_slug(muscle);
+            let label = muscle_label(muscle);
+            let is_spec = s.is_muscle_specialized(muscle);
+            let status = s.recovery.muscles.get(&muscle);
+            let readiness = status.map(|st| st.readiness).unwrap_or(1.0);
+            let completed = status.map(|st| st.weekly_effective_sets).unwrap_or(0.0);
+            let target_sets = s.muscle_target_for(muscle).weekly_target_sets;
+            let recovery_hours = s.muscle_target_for(muscle).recovery_hours;
+
+            match tab {
+                MuscleSheetTab::Readiness => {
+                    let word = readiness_status_word(readiness);
+                    let word_col = readiness_color(readiness);
+                    let pct = (readiness * 100.0).round() as u32;
+
+                    let mut name_row = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(
+                        text(label)
+                            .font(sans(14.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                    );
+                    if is_spec {
+                        name_row = name_row.child(
+                            el().px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(Color::srgb(BG_KEYCAP_PRESSED))
+                                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
+                                .child(
+                                    text("PRIORITY")
+                                        .font(mono(10.0, 700.0))
+                                        .color(Color::srgb(SAFETY_ORANGE)),
+                                ),
+                        );
+                    }
+
+                    let row_card = col()
+                        .key(format!("muscle_row_{slug}"))
+                        .w_full()
+                        .min_h(56.0)
+                        .px(10.0)
+                        .py(9.0)
+                        .gap(6.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(8.0)
+                                .child(name_row)
+                                .child(
+                                    text(format!("{completed:.1} / {target_sets:.0} sets"))
+                                        .font(mono(12.0, 600.0))
+                                        .color(Color::srgb(TEXT_SECONDARY)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(8.0)
+                                .child(readiness_pips(readiness))
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .items_center()
+                                        .child(
+                                            text(word)
+                                                .font(mono(11.0, 700.0))
+                                                .color(Color::srgb(word_col)),
+                                        )
+                                        .child(
+                                            text(format!("{pct:>3}%"))
+                                                .font(mono(12.0, 700.0))
+                                                .color(Color::srgb(TEXT_PRIMARY)),
+                                        ),
+                                ),
+                        );
+                    group_col = group_col.child(row_card);
+                }
+                MuscleSheetTab::Targets => {
+                    let is_expanded = s.is_muscle_target_expanded(muscle);
+                    let is_customized = s.is_muscle_target_customized(muscle);
+                    let std_target = MuscleTarget::standard(muscle, 0);
+                    let spec_label = if is_spec {
+                        "Priority 1.4×"
+                    } else {
+                        "Prioritize"
+                    };
+                    let at_cap = !is_spec && specialized.len() >= MAX_SPECIALIZED_MUSCLES;
+                    let spec_btn = el()
+                        .key(format!("muscle_spec_{slug}"))
+                        .role("button")
+                        .label(format!(
+                            "{} {label}",
+                            if is_spec {
+                                "Remove priority for"
+                            } else {
+                                "Prioritize"
+                            }
+                        ))
+                        .focusable(true)
+                        .w(112.0)
+                        .h(48.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(if is_spec {
+                            BG_KEYCAP_PRESSED
+                        } else {
+                            BG_KEYCAP
+                        }))
+                        .border_sides(
+                            [1.0, 1.0, if is_spec { 1.0 } else { 3.0 }, 1.0],
+                            Color::srgb(if is_spec { SAFETY_ORANGE } else { KEYCAP_LIP }),
+                        )
+                        .center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.toggle_muscle_specialization(muscle, now_ms, tx);
+                        })
+                        .child(
+                            text(spec_label)
+                                .font(sans(13.0, 700.0))
+                                .color(Color::srgb(if is_spec {
+                                    SAFETY_ORANGE
+                                } else if at_cap {
+                                    TEXT_SECONDARY
+                                } else {
+                                    TEXT_PRIMARY
+                                })),
+                        );
+
+                    let mut title_line = row().w_full().gap(6.0).items_center().child(
+                        icon(
+                            if is_expanded {
+                                &ICON_CHEVRON_DOWN
+                            } else {
+                                &ICON_CHEVRON_RIGHT
+                            },
+                            14.0,
+                        )
+                        .color(Color::srgb(if is_expanded || is_customized {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        })),
+                    );
+                    title_line = title_line.child(
+                        text(label)
+                            .font(sans(15.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                    );
+                    if is_customized {
+                        title_line = title_line.child(
+                            el().px(5.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(Color::srgb(BG_KEYCAP))
+                                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                                .child(
+                                    text("CUSTOM")
+                                        .font(mono(10.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
+                                ),
+                        );
+                    }
+
+                    let row_toggle = col()
+                        .key(format!("muscle_row_toggle_{slug}"))
+                        .role("button")
+                        .label(if is_expanded {
+                            format!("Collapse {label} target and recovery")
+                        } else {
+                            format!(
+                                "Customize {label} target and recovery ({target_sets:.0} sets per week, {recovery_hours:.0} hours)"
+                            )
+                        })
+                        .focusable(true)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(48.0)
+                        .justify_center()
+                        .gap(2.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.toggle_muscle_target_expanded(muscle, tx);
+                        })
+                        .child(title_line)
+                        .child(
+                            text(format!("{target_sets:.0} sets/wk · {recovery_hours:.0}h"))
+                                .font(mono(11.0, 600.0))
+                                .color(Color::srgb(if is_customized {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                }))
+                                .pl(20.0),
+                        );
+
+                    let card_border = if is_expanded {
+                        TEXT_MUTED
+                    } else {
+                        BORDER_HAIRLINE
+                    };
+                    let mut card = col()
+                        .key(format!("muscle_target_card_{slug}"))
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(card_border))
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(8.0)
+                                .child(row_toggle)
+                                .child(spec_btn),
+                        );
+
+                    if is_expanded {
+                        let stepper_btn = |key: String, sym: &'static str, a11y: String| -> El {
+                            el().key(key)
+                                .role("button")
+                                .label(a11y)
+                                .focusable(true)
+                                .w(48.0)
+                                .h(48.0)
+                                .radius(6.0)
+                                .fill(Color::srgb(BG_KEYCAP))
+                                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                                .center()
+                                .child(
+                                    text(sym)
+                                        .font(mono(18.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
+                                )
+                        };
+
+                        let tgt_row = row()
+                            .w_full()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                text("Target")
+                                    .font(sans(13.0, 600.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .w(72.0),
+                            )
+                            .child(
+                                stepper_btn(
+                                    format!("muscle_tgt_dec_{slug}"),
+                                    "−",
+                                    format!("Decrease weekly target sets for {label}"),
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_muscle_weekly_target(muscle, -1.0, now_ms, tx);
+                                }),
+                            )
+                            .child(
+                                el().grow(1.0).min_w(0.0).center().child(
+                                    text(format!("{target_sets:.0} sets/wk"))
+                                        .font(mono(14.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
+                                ),
+                            )
+                            .child(
+                                stepper_btn(
+                                    format!("muscle_tgt_inc_{slug}"),
+                                    "+",
+                                    format!("Increase weekly target sets for {label}"),
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_muscle_weekly_target(muscle, 1.0, now_ms, tx);
+                                }),
+                            );
+
+                        let rec_row = row()
+                            .w_full()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                text("Recovery")
+                                    .font(sans(13.0, 600.0))
+                                    .color(Color::srgb(TEXT_SECONDARY))
+                                    .w(72.0),
+                            )
+                            .child(
+                                stepper_btn(
+                                    format!("muscle_rec_dec_{slug}"),
+                                    "−",
+                                    format!("Decrease recovery hours for {label}"),
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_muscle_recovery_hours(muscle, -6.0, now_ms, tx);
+                                }),
+                            )
+                            .child(
+                                el().grow(1.0).min_w(0.0).center().child(
+                                    text(format!("{recovery_hours:.0}h"))
+                                        .font(mono(14.0, 700.0))
+                                        .color(Color::srgb(TEXT_PRIMARY)),
+                                ),
+                            )
+                            .child(
+                                stepper_btn(
+                                    format!("muscle_rec_inc_{slug}"),
+                                    "+",
+                                    format!("Increase recovery hours for {label}"),
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.adjust_muscle_recovery_hours(muscle, 6.0, now_ms, tx);
+                                }),
+                            );
+
+                        let std_sets = std_target.weekly_target_sets;
+                        let std_hours = std_target.recovery_hours;
+                        let default_footer = if is_customized {
+                            el().key(format!("muscle_use_default_{slug}"))
+                                .role("button")
+                                .label(format!(
+                                    "Use default target and recovery for {label} ({std_sets:.0} sets, {std_hours:.0} hours)"
+                                ))
+                                .focusable(true)
+                                .w_full()
+                                .h(48.0)
+                                .px(12.0)
+                                .radius(6.0)
+                                .fill(Color::srgb(BG_KEYCAP))
+                                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                                .center()
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.reset_muscle_target_to_default(muscle, now_ms, tx);
+                                })
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .items_center()
+                                        .child(
+                                            icon(&ICON_RESET, 15.0)
+                                                .color(Color::srgb(TEXT_PRIMARY)),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "Use default ({std_sets:.0} sets/wk · {std_hours:.0}h)"
+                                            ))
+                                            .font(sans(13.0, 700.0))
+                                            .color(Color::srgb(TEXT_PRIMARY)),
+                                        ),
+                                )
+                        } else {
+                            el().w_full()
+                                .pt(2.0)
+                                .child(
+                                    text(format!(
+                                        "Using default ({std_sets:.0} sets/wk · {std_hours:.0}h)"
+                                    ))
+                                    .font(mono(11.0, 500.0))
+                                    .color(Color::srgb(TEXT_SECONDARY)),
+                                )
+                        };
+
+                        card = card.child(
+                            col()
+                                .key(format!("muscle_custom_inputs_{slug}"))
+                                .w_full()
+                                .pt(10.0)
+                                .gap(8.0)
+                                .border_sides(
+                                    [1.0, 0.0, 0.0, 0.0],
+                                    Color::srgb(BORDER_HAIRLINE),
+                                )
+                                .child(tgt_row)
+                                .child(rec_row)
+                                .child(default_footer),
+                        );
+                    }
+                    group_col = group_col.child(card);
+                }
+            }
+        }
+        scroll = scroll.child(group_col);
+    }
+
+    let mut shell_body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(tab_switcher);
+
+    if tab == MuscleSheetTab::Targets {
+        if let Some(note) = &s.muscle_editor_note {
+            shell_body = shell_body.child(
+                el().key("muscle_editor_note")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                    .child(
+                        text(note.clone())
+                            .font(mono(12.0, 600.0))
+                            .color(Color::srgb(SOLAR_YELLOW))
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    shell_body = shell_body.child(scroll);
+
+    modal_shell("muscle_readiness_sheet", "Muscle Readiness", insets, shell_body)
 }

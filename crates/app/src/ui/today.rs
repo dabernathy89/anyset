@@ -5,8 +5,9 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    Overlay, State, WorkoutPhase, execution_mode_badge, format_finish_clock, format_lb,
-    format_mmss, format_relative_age, is_conditioning_mode, short_unit_label, split_label,
+    MuscleSheetTab, Overlay, State, WorkoutPhase, execution_mode_badge, format_finish_clock,
+    format_lb, format_mmss, format_relative_age, is_conditioning_mode, short_unit_label,
+    split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
@@ -276,7 +277,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 )
         });
 
-    // Compact 4-row muscle recovery gauges
+    // Tappable recovery gauge slab -> muscle readiness & targets sheet
+    let combined_pct = (s.recovery.systemic_readiness * 100.0).round() as u32;
     let gauge_muscles = [
         ("Chest", MuscleGroup::Chest),
         ("Back / Lats", MuscleGroup::Lats),
@@ -284,6 +286,12 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         ("Hamstrings", MuscleGroup::Hamstrings),
     ];
     let mut gauges = col()
+        .key("today_recovery_card")
+        .role("button")
+        .label(format!(
+            "Configure muscle recovery and targets, combined {combined_pct} percent"
+        ))
+        .focusable(true)
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -291,12 +299,16 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .radius(8.0)
         .fill(Color::srgb(BG_SLAB))
         .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .on_press(|st: &mut State, tx: &mut Tx| {
+            st.open_muscle_readiness(MuscleSheetTab::Readiness, tx);
+        })
         .child(
             text("MUSCLE RECOVERY")
                 .key("today_recovery_heading")
                 .font(mono(11.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
         );
+    let mut gauge_rows = col().key("today_gauges").w_full().gap(4.0);
     for (label, m) in gauge_muscles {
         let ready = s
             .recovery
@@ -304,8 +316,31 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .get(&m)
             .map(|ms| ms.readiness)
             .unwrap_or(1.0);
-        gauges = gauges.child(recovery_gauge(label, ready));
+        gauge_rows = gauge_rows.child(recovery_gauge(label, ready));
     }
+    gauges = gauges.child(gauge_rows);
+    gauges = gauges.child(
+        row()
+            .w_full()
+            .pt(6.0)
+            .gap(8.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+            .justify_between()
+            .items_center()
+            .child(
+                text(format!("Combined {combined_pct}%"))
+                    .font(mono(11.0, 600.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text("Configure ›")
+                    .font(mono(11.0, 700.0))
+                    .color(Color::srgb(SAFETY_ORANGE)),
+            ),
+    );
 
     // Planned exercises list (tappable to view Exercise Info & History, or Swap directly from Today)
     let mut plan_rows = col()
@@ -794,7 +829,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         scroll_body = scroll_body.child(banner);
     }
     scroll_body = scroll_body
-        .child(gauges.key("today_gauges"))
+        .child(gauges)
         .child(
             text(if s.active.is_some() { "NEXT PLAN" } else { "TODAY'S PLAN" })
                 .key("today_plan_heading")

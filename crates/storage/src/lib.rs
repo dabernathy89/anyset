@@ -345,6 +345,50 @@ impl LocalStore {
         Ok(op)
     }
 
+    pub fn reset_muscle_targets_to_defaults(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<MuscleTarget>, StorageError> {
+        let tx = self.conn.transaction()?;
+        let mut defaults = Vec::with_capacity(MuscleGroup::ALL.len());
+        for muscle in MuscleGroup::ALL {
+            let target = MuscleTarget::standard(muscle, now);
+            let muscle_id = enum_to_snake(&target.muscle)?;
+            let payload_json = serde_json::to_string(&serde_json::json!({
+                "muscle_id": muscle_id,
+                "weekly_min_sets": target.weekly_min_sets,
+                "weekly_target_sets": target.weekly_target_sets,
+                "priority_weight": target.priority_weight,
+                "recovery_hours": target.recovery_hours,
+                "updated_at": target.updated_at,
+            }))?;
+            let op = SyncOp::new(
+                &self.client_id,
+                "muscle_target",
+                "upsert",
+                payload_json,
+                target.updated_at,
+            );
+            tx.execute(
+                "INSERT OR REPLACE INTO muscle_targets
+                 (muscle_id, weekly_min_sets, weekly_target_sets, priority_weight, recovery_hours, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    muscle_id,
+                    target.weekly_min_sets,
+                    target.weekly_target_sets,
+                    target.priority_weight,
+                    target.recovery_hours,
+                    target.updated_at,
+                ],
+            )?;
+            insert_outbox(&tx, &op)?;
+            defaults.push(target);
+        }
+        tx.commit()?;
+        Ok(defaults)
+    }
+
     pub fn upsert_workout_session(
         &mut self,
         session: &WorkoutSession,
@@ -2208,5 +2252,34 @@ mod tests {
         let after = store.list_exercise_preferences().unwrap();
         assert_eq!(after.len(), 2);
         assert!(!after.contains_key("db-bench-press"));
+    }
+
+    #[test]
+    fn reset_muscle_targets_to_defaults_restores_all_18_standard_targets() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        let custom_chest = MuscleTarget {
+            muscle: MuscleGroup::Chest,
+            weekly_min_sets: 12.0,
+            weekly_target_sets: 22.0,
+            priority_weight: 1.4,
+            recovery_hours: 72.0,
+            updated_at: 1000,
+        };
+        store.upsert_muscle_target(&custom_chest).unwrap();
+
+        let reset = store.reset_muscle_targets_to_defaults(2000).unwrap();
+        assert_eq!(reset.len(), MuscleGroup::ALL.len());
+
+        let persisted = store.list_muscle_targets().unwrap();
+        assert_eq!(persisted.len(), 18);
+        for muscle in MuscleGroup::ALL {
+            let expected = MuscleTarget::standard(muscle, 2000);
+            let actual = persisted
+                .iter()
+                .find(|t| t.muscle == muscle)
+                .expect("expected muscle row");
+            assert_eq!(actual, &expected);
+        }
     }
 }
