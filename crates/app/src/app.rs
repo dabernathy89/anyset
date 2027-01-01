@@ -13,14 +13,14 @@ use anyset_android_bridge::{
 };
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    BandSpec, EquipmentConstraint, ExerciseBlock, ExercisePreference, ExerciseSpec,
-    ExecutionMode, LoadDisplayMode, Location, LocationEquipment, MovementPattern, MuscleGroup,
-    MuscleTarget, SetKind, SplitKind, WorkoutSession, WorkoutSet,
+    BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseCategory, ExercisePreference,
+    ExerciseSpec, ExecutionMode, LoadDisplayMode, Location, LocationEquipment, MovementPattern,
+    MuscleGroup, MuscleTarget, SetKind, SplitKind, WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
-    BlockRole, PlanRequest, PlannedWorkout, PrescribedExercise, RecoverySnapshot, SwapCandidate,
-    WarmupRampSet, compute_recovery, display_to_total_load, plan_workout, prescribe_for_history,
-    rank_similar_swaps,
+    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
+    SwapCandidate, WarmupRampSet, compute_recovery, display_to_total_load, plan_workout,
+    prescribe_for_history, rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -126,7 +126,14 @@ pub enum MuscleSheetTab {
 pub enum InfoReturn {
     None,
     History,
+    Lookahead,
     Swap { block_idx: usize, slot_idx: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddExerciseTarget {
+    TodayPlan,
+    ActiveWorkout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +176,7 @@ pub enum Overlay {
         return_to: InfoReturn,
     },
     Swap { block_idx: usize, slot_idx: usize },
+    AddExercisePicker { target: AddExerciseTarget },
     Lookahead,
     WorkoutAlerts,
     ConfirmEndWorkout,
@@ -361,6 +369,9 @@ pub struct State {
     pub reacclimation_dismissed: bool,
     pub bypass_reacclimation: bool,
     pub plan: PlannedWorkout,
+    /// Exercises the user added to Today's plan, in order. `recompute_plan` re-appends them as the
+    /// last blocks of `plan`, so plan rebuilds keep them. Cleared once a workout starts with them.
+    pub added_plan_exercise_ids: Vec<String>,
     // Active workout (when in Warmup / Workout / Stretch / Summary, or paused on Today)
     pub active: Option<ActiveWorkout>,
     pub active_recovered: bool,
@@ -394,6 +405,10 @@ pub struct State {
     // Phase 5: OpenSet v1 JSON importer state
     pub openset_import_input: TextEdit,
     pub openset_import_error: Option<String>,
+    // Add-exercise picker scratch search & filters
+    pub add_exercise_search: TextEdit,
+    pub add_exercise_available_only: bool,
+    pub add_exercise_category: Option<ExerciseCategory>,
     // Native Android background timer service, completion alerts, and keep-screen-on state
     pub platform: Box<dyn PlatformBridge>,
     pub rest_alert_mode: RestAlertMode,
@@ -747,6 +762,10 @@ impl State {
             last_vision_eval: None,
             openset_import_input: TextEdit::default(),
             openset_import_error: None,
+            add_exercise_search: TextEdit::default(),
+            add_exercise_available_only: true,
+            add_exercise_category: None,
+            added_plan_exercise_ids: Vec::new(),
             platform,
             rest_alert_mode,
             keep_screen_on,
@@ -1504,6 +1523,19 @@ impl State {
                 now_epoch_sec: now_sec,
             },
         );
+        for exercise_id in self.added_plan_exercise_ids.clone() {
+            self.append_added_plan_block(&exercise_id, now_sec);
+        }
+    }
+
+    fn append_added_plan_block(&mut self, exercise_id: &str, now_sec: i64) {
+        let Some(block) = self.ad_hoc_block(exercise_id, now_sec) else {
+            return;
+        };
+        let added_min =
+            (((block.sets as f32) * (45.0 + block.rest_between_sets_sec as f32)) / 60.0).ceil() as u16;
+        self.plan.estimated_duration_min = self.plan.estimated_duration_min.saturating_add(added_min);
+        self.plan.blocks.push(block);
     }
 
     pub fn set_exercise_preference(
@@ -1520,6 +1552,9 @@ impl State {
             Some(pref)
         };
         let _ = self.store.set_exercise_preference(exercise_id, next, now_sec);
+        if next == Some(ExercisePreference::Excluded) {
+            self.added_plan_exercise_ids.retain(|id| id != exercise_id);
+        }
         match next {
             Some(p) => {
                 self.exercise_preferences.insert(exercise_id.to_string(), p);
@@ -2477,6 +2512,7 @@ impl State {
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
         self.active = Some(active);
+        self.added_plan_exercise_ids.clear();
         self.active_recovered = false;
         self.overlay = Overlay::None;
         self.screen = if has_warmup { Screen::Warmup } else { Screen::Workout };
@@ -3682,6 +3718,18 @@ impl State {
             if let Some(slot) = pb.exercises.get_mut(slot_idx) {
                 *slot = prescribed;
             }
+            // Added exercises are the plan's last blocks; keep the swapped-in one on rebuild.
+            let first_added = self
+                .plan
+                .blocks
+                .len()
+                .saturating_sub(self.added_plan_exercise_ids.len());
+            if let Some(id) = block_idx
+                .checked_sub(first_added)
+                .and_then(|i| self.added_plan_exercise_ids.get_mut(i))
+            {
+                *id = new_exercise_id.to_string();
+            }
         }
 
         if let Some((session_id, block_id, cap_adaptation, blk_order)) = persist_block_info {
@@ -3788,11 +3836,245 @@ impl State {
         }
     }
 
+    /// Adds or removes planned sets/rounds. Never finishes a block: "Complete early" does that.
+    pub fn adjust_active_block_sets(&mut self, block_idx: usize, delta: i8, now_ms: i64, tx: &mut Tx) {
+        let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.blocks.get_mut(block_idx))
+        else {
+            return;
+        };
+        if blk.completed {
+            return;
+        }
+        let total = blk.total_rounds;
+        let new_total = if delta < 0 {
+            let floor = block_min_rounds(blk).min(total);
+            total.saturating_add_signed(delta).max(floor)
+        } else {
+            total.saturating_add_signed(delta).min(total.max(10))
+        };
+        if new_total == total {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        blk.total_rounds = new_total;
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn open_add_exercise_picker(&mut self, target: AddExerciseTarget, tx: &mut Tx) {
+        self.add_exercise_search = TextEdit::default();
+        self.add_exercise_available_only = true;
+        self.add_exercise_category = None;
+        self.overlay = Overlay::AddExercisePicker { target };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn filtered_add_exercise_candidates(
+        &self,
+        limit: usize,
+    ) -> Vec<(&ExerciseSpec, PrescribedExercise)> {
+        let query = self.add_exercise_search.text.trim().to_lowercase();
+        let mut matches: Vec<&ExerciseSpec> = self
+            .catalog
+            .all()
+            .filter(|ex| {
+                let cat_ok = match self.add_exercise_category {
+                    None => matches!(
+                        ex.category,
+                        ExerciseCategory::Strength
+                            | ExerciseCategory::Olympic
+                            | ExerciseCategory::Plyometrics
+                            | ExerciseCategory::Cardio
+                    ),
+                    Some(ExerciseCategory::Strength) => {
+                        matches!(ex.category, ExerciseCategory::Strength | ExerciseCategory::Olympic)
+                    }
+                    Some(cat) => ex.category == cat,
+                };
+                if !cat_ok {
+                    return false;
+                }
+                if self.add_exercise_available_only
+                    && !anyset_engine::exercise_available(ex, &self.location_equipment)
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                if ex.name.to_lowercase().contains(&query)
+                    || ex.id.to_lowercase().contains(&query)
+                    || pattern_label(ex.pattern).to_lowercase().contains(&query)
+                {
+                    return true;
+                }
+                ex.muscles
+                    .iter()
+                    .any(|m| muscle_label(m.muscle).to_lowercase().contains(&query))
+            })
+            .collect();
+
+        matches.sort_by(|a, b| {
+            let a_prefix = !query.is_empty() && a.name.to_lowercase().starts_with(&query);
+            let b_prefix = !query.is_empty() && b.name.to_lowercase().starts_with(&query);
+            b_prefix
+                .cmp(&a_prefix)
+                .then_with(|| b.is_compound.cmp(&a.is_compound))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        matches
+            .into_iter()
+            .take(limit)
+            .map(|ex| {
+                let presc = prescribe_for_history(
+                    &self.catalog,
+                    ex,
+                    &self.location_equipment,
+                    &self.history,
+                    self.default_target_rir,
+                    self.now_ms / 1000,
+                    self.bypass_reacclimation,
+                );
+                (ex, presc)
+            })
+            .collect()
+    }
+
+    fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
+        let spec = self.catalog.get(exercise_id)?;
+        let prescribed = prescribe_for_history(
+            &self.catalog,
+            spec,
+            &self.location_equipment,
+            &self.history,
+            self.default_target_rir,
+            now_sec,
+            self.bypass_reacclimation,
+        );
+
+        let execution_mode = if spec.category == ExerciseCategory::Cardio
+            || spec.pattern == MovementPattern::Conditioning
+        {
+            ExecutionMode::ForTime
+        } else if prescribed.use_myo_reps {
+            ExecutionMode::Cluster
+        } else {
+            ExecutionMode::Sequential
+        };
+        let role = if spec.category == ExerciseCategory::Cardio {
+            BlockRole::CardioFinisher
+        } else if spec.category == ExerciseCategory::Plyometrics {
+            BlockRole::PlyoPrimer
+        } else {
+            BlockRole::Main
+        };
+        let sets = spec.default_sets.clamp(2, 4);
+        let rest_sec = (((spec.default_rest_sec as f32 * self.rest_duration_scale) / 5.0).round()
+            as u16
+            * 5)
+            .clamp(30, 300);
+
+        Some(PlannedBlock {
+            execution_mode,
+            role,
+            group_label: None,
+            exercises: vec![prescribed],
+            sets,
+            rest_between_sets_sec: rest_sec,
+        })
+    }
+
+    pub fn add_exercise_to_session(
+        &mut self,
+        target: AddExerciseTarget,
+        exercise_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        match target {
+            AddExerciseTarget::TodayPlan => {
+                if self.catalog.get(exercise_id).is_none() {
+                    return;
+                }
+                self.added_plan_exercise_ids.push(exercise_id.to_string());
+                self.append_added_plan_block(exercise_id, now_ms / 1000);
+                self.overlay = Overlay::None;
+            }
+            AddExerciseTarget::ActiveWorkout => {
+                let Some(block) = self.ad_hoc_block(exercise_id, now_ms / 1000) else {
+                    return;
+                };
+                let PlannedBlock {
+                    execution_mode,
+                    role,
+                    exercises,
+                    sets,
+                    rest_between_sets_sec: rest_sec,
+                    ..
+                } = block;
+                if let Some(active) = &mut self.active {
+                    let block_id = format!("blk-{}", Uuid::now_v7());
+                    let block_order = active.blocks.len() as u16;
+                    let now_sec = now_ms / 1000;
+                    let eb = ExerciseBlock {
+                        id: block_id.clone(),
+                        session_id: active.session_id.clone(),
+                        block_order,
+                        execution_mode,
+                        group_label: None,
+                        group_slot: None,
+                        transition_sec: None,
+                        planned_exercise_id: exercise_id.to_string(),
+                        cap_adaptation: exercises[0].cap_adaptation.clone(),
+                        tempo_cue: None,
+                        burst_target_count: if execution_mode == ExecutionMode::Cluster {
+                            Some(3)
+                        } else {
+                            None
+                        },
+                        block_time_cap_sec: None,
+                        rest_between_sets_sec: rest_sec,
+                        intra_set_rest_sec: if execution_mode == ExecutionMode::Cluster {
+                            Some(15)
+                        } else {
+                            None
+                        },
+                    };
+                    let _ = self.store.upsert_exercise_block(&eb, now_sec);
+
+                    active.blocks.push(ActiveBlock {
+                        block_id,
+                        execution_mode,
+                        role,
+                        group_label: None,
+                        slots: exercises,
+                        total_rounds: sets,
+                        current_round: 1,
+                        active_slot: 0,
+                        rest_between_sets_sec: rest_sec,
+                        logged_sets: Vec::new(),
+                        completed: false,
+                    });
+                    self.persist_active_checkpoint(now_ms);
+                    self.overlay = Overlay::Lookahead;
+                } else {
+                    self.overlay = Overlay::None;
+                }
+            }
+        }
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
     pub fn dismiss_current_overlay(&mut self, tx: &mut Tx) {
         self.overlay = match &self.overlay {
             Overlay::Info { return_to, .. } => match return_to {
                 InfoReturn::None => Overlay::None,
                 InfoReturn::History => Overlay::History,
+                InfoReturn::Lookahead => Overlay::Lookahead,
                 InfoReturn::Swap {
                     block_idx,
                     slot_idx,
@@ -3801,6 +4083,9 @@ impl State {
                     slot_idx: *slot_idx,
                 },
             },
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::ActiveWorkout,
+            } => Overlay::Lookahead,
             Overlay::SessionDetail { .. } => Overlay::History,
             Overlay::ConfirmDeleteSession { session_id } => Overlay::SessionDetail {
                 session_id: session_id.clone(),
@@ -3914,6 +4199,19 @@ impl State {
             trend,
         }
     }
+}
+
+pub fn block_completed_rounds(blk: &ActiveBlock) -> u8 {
+    if blk.execution_mode == ExecutionMode::Superset {
+        (blk.logged_sets.len() / blk.slots.len().max(1)) as u8
+    } else {
+        blk.logged_sets.iter().filter(|r| !r.is_myo_mini).count() as u8
+    }
+}
+
+/// Fewest rounds an unfinished block can be trimmed to: what's logged plus one still to do.
+pub fn block_min_rounds(blk: &ActiveBlock) -> u8 {
+    block_completed_rounds(blk).saturating_add(1)
 }
 
 pub fn readiness_status_word(readiness: f32) -> &'static str {
@@ -4778,6 +5076,22 @@ mod tests {
         rt.frame(t_sec);
     }
 
+    fn tap_scrolled(rt: &mut Runtime<State>, key: &str, t_sec: f64) {
+        for step in 0..8 {
+            if let Some((_, y)) = rt.find(key) {
+                if y >= 80.0 && y <= 760.0 {
+                    break;
+                }
+                let dy = if y > 760.0 { -220.0 } else { 220.0 };
+                rt.wheel(200.0, 420.0, dy);
+                rt.frame(t_sec - 0.01 + step as f64 * 0.001);
+            } else {
+                break;
+            }
+        }
+        tap(rt, key, t_sec);
+    }
+
     #[test]
     fn full_field_instrument_workout_swap_cap_and_early_complete_flow() {
         let base_ms: i64 = 1_798_500_000_000;
@@ -4800,9 +5114,7 @@ mod tests {
         assert_ne!(rec, SplitKind::Push);
 
         // 1-tap override to Push (Recommend, Never Force!)
-        rt.wheel(206.0, 400.0, -300.0);
-        rt.frame(0.05);
-        tap(&mut rt, "split_push", 0.1);
+        tap_scrolled(&mut rt, "split_push", 0.1);
         assert_eq!(rt.state.plan.chosen_split, SplitKind::Push);
 
         // Start workout -> enters Warm-up ramp for opening chest press
@@ -5515,11 +5827,9 @@ mod tests {
         assert_eq!(rt.state.overlay, Overlay::None);
 
         // 2) Swap sheet: compact square Warm Bone thumbnail beside candidate
-        rt.wheel(206.0, 400.0, -300.0);
-        rt.frame(0.22);
-        tap(&mut rt, "split_push", 0.25);
-        rt.wheel(206.0, 400.0, 300.0);
-        rt.frame(0.27);
+        tap_scrolled(&mut rt, "split_push", 0.25);
+        rt.wheel(200.0, 420.0, 600.0);
+        rt.frame(0.28);
         tap(&mut rt, "today_swap_0_0", 0.3);
         assert!(matches!(rt.state.overlay, Overlay::Swap { .. }));
         assert!(rt.find("swap_thumb_0").is_some());
@@ -5705,9 +6015,7 @@ mod tests {
         assert!(recorder.take_calls().is_empty());
 
         // Start workout -> enters Warmup -> cancels stale timer, primes notification permission, enables keep-screen-on
-        rt.wheel(206.0, 400.0, -300.0);
-        rt.frame(0.22);
-        tap(&mut rt, "split_push", 0.25);
+        tap_scrolled(&mut rt, "split_push", 0.25);
         tap(&mut rt, "start_workout_btn", 0.3);
         assert_eq!(rt.state.screen, Screen::Warmup);
         assert_eq!(
@@ -6187,9 +6495,7 @@ mod tests {
         rt.frame(0.0);
 
         // Start a workout -> enters Warm-up
-        rt.wheel(206.0, 400.0, -300.0);
-        rt.frame(0.05);
-        tap(&mut rt, "split_push", 0.1);
+        tap_scrolled(&mut rt, "split_push", 0.1);
         tap(&mut rt, "start_workout_btn", 0.2);
         assert_eq!(rt.state.screen, Screen::Warmup);
 
@@ -8415,6 +8721,367 @@ mod tests {
             Overlay::MuscleReadiness {
                 tab: MuscleSheetTab::Targets
             }
+        );
+    }
+
+    #[test]
+    fn lookahead_add_remove_sets_updates_rail_and_respects_logged_floor() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        rt.state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+        rt.state.include_warmup = false;
+        rt.state.recompute_plan(base_ms);
+        rt.frame(0.05);
+        tap(&mut rt, "start_workout_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::Workout);
+
+        let initial_rounds = rt.state.active.as_ref().unwrap().blocks[0].total_rounds;
+        tap(&mut rt, "up_next_dock", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+
+        // Increase sets for block 0
+        tap(&mut rt, "la_sets_inc_0", 0.3);
+        let after_inc = rt.state.active.as_ref().unwrap().blocks[0].total_rounds;
+        assert_eq!(after_inc, initial_rounds + 1);
+
+        // Info icon button opens Exercise Info and returns to Lookahead on Back
+        tap(&mut rt, "la_info_0", 0.34);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                block_idx: Some(0),
+                slot_idx: Some(0),
+                return_to: InfoReturn::Lookahead,
+                ..
+            }
+        ));
+        tap(&mut rt, "overlay_close_btn", 0.37);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        assert!(rt.find("la_swap_0").is_some());
+
+        // If a superset block exists in the queue, both A1 (slot 0) and A2 (slot 1) have independent Info + Swap buttons
+        if let Some(ss_idx) = rt
+            .state
+            .active
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .position(|b| b.slots.len() > 1)
+        {
+            assert!(rt.find(&format!("la_info_{ss_idx}_0")).is_some());
+            assert!(rt.find(&format!("la_swap_{ss_idx}_0")).is_some());
+            assert!(rt.find(&format!("la_info_{ss_idx}_1")).is_some());
+            assert!(rt.find(&format!("la_swap_{ss_idx}_1")).is_some());
+
+            // Scroll the Lookahead queue slightly if A2 is near the bottom edge
+            for step in 0..4 {
+                if let Some((_, y)) = rt.find(&format!("la_info_{ss_idx}_1")) {
+                    if (380.0..=760.0).contains(&y) {
+                        break;
+                    }
+                }
+                rt.wheel(206.0, 560.0, -200.0);
+                rt.frame(0.372 + step as f64 * 0.004);
+            }
+            tap(&mut rt, &format!("la_info_{ss_idx}_1"), 0.39);
+            assert!(matches!(
+                rt.state.overlay,
+                Overlay::Info {
+                    block_idx: Some(b),
+                    slot_idx: Some(1),
+                    return_to: InfoReturn::Lookahead,
+                    ..
+                } if b == ss_idx
+            ));
+            tap(&mut rt, "overlay_close_btn", 0.395);
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
+
+            tap(&mut rt, &format!("la_swap_{ss_idx}_1"), 0.398);
+            assert_eq!(
+                rt.state.overlay,
+                Overlay::Swap {
+                    block_idx: ss_idx,
+                    slot_idx: 1,
+                }
+            );
+            tap(&mut rt, "overlay_close_btn", 0.399);
+            tap(&mut rt, "up_next_dock", 0.3995);
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        }
+
+        // Close Lookahead -> active set still shows updated total_rounds
+        tap(&mut rt, "overlay_close_btn", 0.4);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[0].total_rounds,
+            initial_rounds + 1
+        );
+
+        // Log Set 1, then skip rest -> now 1 set logged, current_round = 2
+        tap(&mut rt, "log_set_btn", 0.5);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        tap(&mut rt, "skip_rest_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.len(), 1);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].current_round, 2);
+
+        // Also log Set 2, skip rest -> now 2 sets logged on block 0
+        tap(&mut rt, "log_set_btn", 1.3);
+        tap(&mut rt, "skip_rest_btn", 1.4);
+        let logged_after_two = rt.state.active.as_ref().unwrap().blocks[0].logged_sets.len();
+        assert_eq!(logged_after_two, 2);
+
+        // Open Lookahead and decrement repeatedly on block 0 -> must NEVER drop below 2 logged sets!
+        tap(&mut rt, "up_next_dock", 1.5);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        // Remember if block 0 was a superset, completed_rounds counts full rounds
+        let expected_floor =
+            block_min_rounds(&rt.state.active.as_ref().unwrap().blocks[0]);
+        for i in 0..5 {
+            tap(&mut rt, "la_sets_dec_0", 1.6 + i as f64 * 0.05);
+            assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        }
+        let blk0 = &rt.state.active.as_ref().unwrap().blocks[0];
+        assert!(
+            blk0.total_rounds >= expected_floor,
+            "total_rounds ({}) dropped below logged floor ({expected_floor})",
+            blk0.total_rounds
+        );
+    }
+
+    #[test]
+    fn removing_sets_never_finishes_an_exercise_or_the_workout() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(base_ms);
+        let mut tx = Tx::default();
+        s.include_warmup = false;
+        s.include_stretch = false;
+        s.recompute_plan(base_ms);
+        s.plan.blocks.retain(|b| b.execution_mode == ExecutionMode::Sequential);
+        s.plan.blocks.truncate(1);
+        s.plan.blocks[0].sets = 3;
+        s.start_workout(base_ms, &mut tx);
+
+        s.log_current_set(base_ms + 5_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+        for _ in 0..3 {
+            s.adjust_active_block_sets(0, -1, base_ms + 6_000, &mut tx);
+        }
+        let blk = &s.active.as_ref().unwrap().blocks[0];
+        assert_eq!((blk.total_rounds, blk.completed), (2, false));
+        assert_eq!(s.screen, Screen::Workout);
+
+        // The remaining set can still be logged, and logging it is what finishes the workout.
+        s.skip_rest(base_ms + 7_000, &mut tx);
+        s.log_current_set(base_ms + 20_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().all_session_sets.len(), 2);
+        assert_eq!(s.screen, Screen::Summary);
+
+        // Myo-reps: on the last set's short pause every round is already logged. "−" must neither
+        // finish the block nor raise the total.
+        let mut s = State::new_in_memory(base_ms);
+        s.include_warmup = false;
+        s.include_stretch = false;
+        s.plan.blocks.truncate(1);
+        s.plan.blocks[0].execution_mode = ExecutionMode::Cluster;
+        s.plan.blocks[0].exercises.truncate(1);
+        s.plan.blocks[0].sets = 1;
+        s.start_workout(base_ms, &mut tx);
+        s.log_current_set(base_ms + 5_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().phase, WorkoutPhase::ShortPause);
+        s.adjust_active_block_sets(0, -1, base_ms + 6_000, &mut tx);
+        let active = s.active.as_ref().unwrap();
+        assert_eq!((active.blocks[0].total_rounds, active.blocks[0].completed), (1, false));
+        assert_eq!(active.phase, WorkoutPhase::ShortPause);
+    }
+
+    #[test]
+    fn exercises_added_on_today_survive_plan_rebuilds_until_the_workout_starts() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(base_ms);
+        let mut tx = Tx::default();
+        let tail = |s: &State, n: usize| -> Vec<String> {
+            s.plan.blocks[s.plan.blocks.len() - n..]
+                .iter()
+                .map(|b| b.exercises[0].exercise_id.clone())
+                .collect()
+        };
+        let ids: Vec<String> = s
+            .filtered_add_exercise_candidates(4)
+            .iter()
+            .map(|(ex, _)| ex.id.clone())
+            .collect();
+        for id in &ids[..2] {
+            s.add_exercise_to_session(AddExerciseTarget::TodayPlan, id, base_ms, &mut tx);
+        }
+        assert_eq!(tail(&s, 2), ids[..2]);
+
+        s.set_split(SplitKind::Push, base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+        s.set_duration(30, base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+        s.toggle_warmup(base_ms, &mut tx);
+        assert_eq!(tail(&s, 2), ids[..2]);
+
+        // The estimate covers the added blocks after a rebuild, without double counting.
+        let with_added = s.plan.estimated_duration_min;
+        s.recompute_plan(base_ms);
+        assert_eq!(s.plan.estimated_duration_min, with_added);
+        let added = std::mem::take(&mut s.added_plan_exercise_ids);
+        s.recompute_plan(base_ms);
+        assert!(s.plan.estimated_duration_min < with_added);
+        s.added_plan_exercise_ids = added;
+        s.recompute_plan(base_ms);
+
+        // Swapping an added exercise sticks too; excluding one drops it.
+        let last = s.plan.blocks.len() - 1;
+        s.apply_swap(last, 0, &ids[2], base_ms, &mut tx);
+        s.recompute_plan(base_ms);
+        assert_eq!(tail(&s, 2), [ids[0].clone(), ids[2].clone()]);
+        s.set_exercise_preference(&ids[0], ExercisePreference::Excluded, base_ms, &mut tx);
+        assert_eq!(s.added_plan_exercise_ids, [ids[2].clone()]);
+        assert_eq!(tail(&s, 1), [ids[2].clone()]);
+
+        // Starting the workout uses them up, so they don't leak into the next plan.
+        s.start_workout(base_ms, &mut tx);
+        let active = s.active.as_ref().unwrap();
+        assert_eq!(active.blocks.last().unwrap().slots[0].exercise_id, ids[2]);
+        assert!(s.added_plan_exercise_ids.is_empty());
+    }
+
+    #[test]
+    fn add_ad_hoc_exercise_to_today_and_mid_workout_persists_to_sqlite() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (412.0, 915.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // 1. Add an exercise on Today Plan
+        let blocks_before = rt.state.plan.blocks.len();
+        let est_before = rt.state.plan.estimated_duration_min;
+        // Scroll Today down to reach today_add_exercise_btn cleanly
+        for step_i in 0..6 {
+            if let Some((_, y)) = rt.find("today_add_exercise_btn") {
+                if y >= 100.0 && y <= 820.0 {
+                    break;
+                }
+            }
+            rt.wheel(200.0, 450.0, -240.0);
+            rt.frame(0.05 + step_i as f64 * 0.01);
+        }
+        tap(&mut rt, "today_add_exercise_btn", 0.2);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+
+        let first_today_id = rt
+            .state
+            .filtered_add_exercise_candidates(1)
+            .first()
+            .expect("at least one available exercise")
+            .0
+            .id
+            .clone();
+        tap(&mut rt, &format!("add_ex_pick_{first_today_id}"), 0.3);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        assert_eq!(rt.state.plan.blocks.len(), blocks_before + 1);
+        assert!(rt.state.plan.estimated_duration_min > est_before);
+
+        // Test empty-state recovery button when searching nonsense
+        tap(&mut rt, "today_add_exercise_btn", 0.35);
+        rt.state.add_exercise_search = TextEdit::new("zzzz-nonexistent-xyz");
+        rt.invalidate();
+        rt.frame(0.4);
+        assert!(rt.state.filtered_add_exercise_candidates(10).is_empty());
+        tap(&mut rt, "add_ex_show_all_btn", 0.45);
+        assert!(!rt.state.add_exercise_available_only);
+        tap(&mut rt, "overlay_close_btn", 0.5);
+
+        // 2. Start workout and add an ad-hoc exercise mid-workout from Lookahead
+        rt.state.include_warmup = false;
+        rt.frame(0.55);
+        tap(&mut rt, "start_workout_btn", 0.6);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        let session_id = rt.state.active.as_ref().unwrap().session_id.clone();
+        let active_blocks_before = rt.state.active.as_ref().unwrap().blocks.len();
+
+        tap(&mut rt, "up_next_dock", 0.7);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+        tap(&mut rt, "la_add_exercise_btn", 0.8);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::ActiveWorkout
+            }
+        );
+
+        let added_ex_id = rt
+            .state
+            .filtered_add_exercise_candidates(5)
+            .last()
+            .expect("candidate present")
+            .0
+            .id
+            .clone();
+        tap(&mut rt, &format!("add_ex_pick_{added_ex_id}"), 0.9);
+        assert_eq!(rt.state.overlay, Overlay::Lookahead);
+
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.blocks.len(), active_blocks_before + 1);
+        let added_block_id = active.blocks.last().unwrap().block_id.clone();
+        assert_eq!(active.blocks.last().unwrap().slots[0].exercise_id, added_ex_id);
+
+        // Verify persisted in SQLite
+        let db_blocks = rt.state.store.list_exercise_blocks(&session_id).unwrap();
+        assert!(
+            db_blocks
+                .iter()
+                .any(|b| b.id == added_block_id && b.planned_exercise_id == added_ex_id),
+            "newly added block should be persisted in SQLite exercise_blocks"
+        );
+
+        // Verify completing all prior blocks reaches the added block and allows logging it
+        for step in 0..active_blocks_before {
+            if rt.state.overlay != Overlay::Lookahead {
+                tap(&mut rt, "up_next_dock", 1.0 + step as f64 * 0.2);
+            }
+            tap(&mut rt, "complete_early_btn", 1.1 + step as f64 * 0.2);
+        }
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[rt.state.active.as_ref().unwrap().block_idx]
+                .block_id,
+            added_block_id
+        );
+        let t_log = 1.2 + active_blocks_before as f64 * 0.2 + 0.75;
+        tap(&mut rt, "log_set_btn", t_log);
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().all_session_sets.last().unwrap().exercise_id,
+            added_ex_id
         );
     }
 }

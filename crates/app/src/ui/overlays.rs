@@ -4,24 +4,27 @@
 
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{
-    EquipmentConstraint, ExecutionMode, ExercisePreference, MuscleGroup, MuscleTarget, SetKind,
+    EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, MuscleGroup,
+    MuscleTarget, SetKind,
 };
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
-    HistoryPrSort, HistoryTab, InfoReturn, MAX_SPECIALIZED_MUSCLES, MuscleSheetTab, Overlay, State,
-    VisionScanState, equipment_label, format_delta_lb, format_e1rm_lb, format_lb,
-    format_relative_age, format_utc_date, history_display_weight_lb, history_unit_tag,
-    muscle_label, muscle_slug, pattern_label, readiness_status_word, short_unit_label, split_label,
+    AddExerciseTarget, HistoryPrSort, HistoryTab, InfoReturn, MAX_SPECIALIZED_MUSCLES,
+    MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds, equipment_label,
+    format_delta_lb, format_e1rm_lb, format_lb, format_relative_age, format_utc_date,
+    history_display_weight_lb, history_unit_tag, muscle_label, muscle_slug, pattern_label,
+    readiness_status_word, short_unit_label, split_label,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
     BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_RESET, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED,
-    STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate,
-    e1rm_bar_sparkline, header_keycap, keycap, mono, primary_cta, readiness_color, readiness_pips,
-    recovery_gauge, sans, start_peak_faceplate, thumbnail_faceplate,
+    ICON_CHEVRON_RIGHT, ICON_INFO, ICON_RESET, ICON_SWAP, KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW,
+    STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    bone_faceplate, e1rm_bar_sparkline, header_keycap, icon_keycap, keycap, mono, primary_cta,
+    readiness_color, readiness_pips, recovery_gauge, sans, start_peak_faceplate,
+    thumbnail_faceplate,
 };
 
 #[derive(Clone, Copy)]
@@ -88,6 +91,9 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             block_idx,
             slot_idx,
         } => Some(swap_sheet(s, *block_idx, *slot_idx, now_ms, scale, insets)),
+        Overlay::AddExercisePicker { target } => {
+            Some(add_exercise_picker_sheet(s, *target, now_ms, scale, insets))
+        }
     }
 }
 
@@ -269,10 +275,15 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         } else if is_cur {
             format!("NOW · {}/{}", blk.current_round, blk.total_rounds)
         } else {
-            format!("UPCOMING · {} sets", blk.total_rounds)
+            format!(
+                "UPCOMING · {} {}",
+                blk.total_rounds,
+                if is_ss { "rds" } else { "sets" }
+            )
         };
 
-        let mut row_card = row()
+        let is_multi_slot = blk.slots.len() > 1;
+        let mut row_card = col()
             .key(format!("lookahead_blk_{idx}"))
             .w_full()
             .px(10.0)
@@ -289,12 +300,120 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                 } else {
                     BORDER_HAIRLINE
                 }),
-            )
-            .justify_between()
-            .items_center()
-            .child(
+            );
+
+        if is_multi_slot {
+            let group_tag = blk
+                .group_label
+                .as_deref()
+                .map(|g| format!("SUPERSET {g}"))
+                .unwrap_or_else(|| "SUPERSET".to_string());
+            row_card = row_card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(group_tag)
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(SUPERSET_VIOLET)),
+                    )
+                    .child(
+                        text(status)
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(if is_cur {
+                                SAFETY_ORANGE
+                            } else {
+                                TEXT_SECONDARY
+                            })),
+                    ),
+            );
+
+            for (s_idx, sl) in blk.slots.iter().enumerate() {
+                let slot_ex_id = sl.exercise_id.clone();
+                let slot_name = names
+                    .get(s_idx)
+                    .cloned()
+                    .unwrap_or_else(|| sl.exercise_id.clone());
+                let slot_badge = blk
+                    .group_label
+                    .as_deref()
+                    .map(|g| format!("{g}{}", s_idx + 1))
+                    .unwrap_or_else(|| format!("{}", s_idx + 1));
+
+                let mut slot_row = row()
+                    .key(format!("lookahead_blk_{idx}_slot_{s_idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(slot_badge)
+                                    .font(mono(10.0, 700.0))
+                                    .color(Color::srgb(SUPERSET_VIOLET)),
+                            )
+                            .child(
+                                text(slot_name.clone())
+                                    .font(sans(14.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            ),
+                    );
+
+                if !blk.completed {
+                    slot_row = slot_row.child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                icon_keycap(
+                                    format!("la_info_{idx}_{s_idx}"),
+                                    &ICON_INFO,
+                                    format!("Info for {slot_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.open_exercise_info(
+                                        slot_ex_id.clone(),
+                                        Some(idx),
+                                        Some(s_idx),
+                                        InfoReturn::Lookahead,
+                                        tx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                icon_keycap(
+                                    format!("la_swap_{idx}_{s_idx}"),
+                                    &ICON_SWAP,
+                                    format!("Swap {slot_name}"),
+                                    48.0,
+                                    20.0,
+                                )
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.overlay = Overlay::Swap {
+                                        block_idx: idx,
+                                        slot_idx: s_idx,
+                                    };
+                                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                                }),
+                            ),
+                    );
+                }
+
+                row_card = row_card.child(slot_row);
+            }
+        } else {
+            row_card = row_card.child(
                 col()
-                    .grow(1.0)
+                    .w_full()
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
@@ -314,19 +433,158 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                             .wrap(),
                     ),
             );
+        }
 
         if !blk.completed {
-            row_card = row_card.child(
-                keycap(format!("la_swap_{idx}"), "Swap", false, 36.0).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
-                        st.overlay = Overlay::Swap {
-                            block_idx: idx,
-                            slot_idx: 0,
-                        };
-                        tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-                    },
-                ),
-            );
+            let min_rounds = block_min_rounds(blk);
+            let at_min = blk.total_rounds <= min_rounds;
+            let at_max = blk.total_rounds >= 10;
+            let unit_word = if is_ss { "rds" } else { "sets" };
+
+            let dec_btn = el()
+                .key(format!("la_sets_dec_{idx}"))
+                .role("button")
+                .label(format!("Decrease {unit_word} for block {}", idx + 1))
+                .focusable(true)
+                .w(48.0)
+                .h(48.0)
+                .radius(6.0)
+                .fill(Color::srgb(if at_min { BG_RECESS } else { BG_KEYCAP }))
+                .border_sides(
+                    [1.0, 1.0, if at_min { 1.0 } else { 3.0 }, 1.0],
+                    Color::srgb(if at_min { BORDER_HAIRLINE } else { KEYCAP_LIP }),
+                )
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.adjust_active_block_sets(idx, -1, now_ms, tx);
+                })
+                .child(
+                    text("−")
+                        .font(mono(20.0, 700.0))
+                        .color(Color::srgb(if at_min {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_PRIMARY
+                        })),
+                );
+
+            let inc_btn = el()
+                .key(format!("la_sets_inc_{idx}"))
+                .role("button")
+                .label(format!("Increase {unit_word} for block {}", idx + 1))
+                .focusable(true)
+                .w(48.0)
+                .h(48.0)
+                .radius(6.0)
+                .fill(Color::srgb(if at_max { BG_RECESS } else { BG_KEYCAP }))
+                .border_sides(
+                    [1.0, 1.0, if at_max { 1.0 } else { 3.0 }, 1.0],
+                    Color::srgb(if at_max { BORDER_HAIRLINE } else { KEYCAP_LIP }),
+                )
+                .center()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.adjust_active_block_sets(idx, 1, now_ms, tx);
+                })
+                .child(
+                    text("+")
+                        .font(mono(20.0, 700.0))
+                        .color(Color::srgb(if at_max {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_PRIMARY
+                        })),
+                );
+
+            let stepper = row()
+                .gap(6.0)
+                .items_center()
+                .child(dec_btn)
+                .child(
+                    text(format!("{} {unit_word}", blk.total_rounds))
+                        .font(mono(13.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .min_w(54.0)
+                        .align(Align::Center),
+                )
+                .child(inc_btn);
+
+            if is_multi_slot {
+                row_card = row_card.child(
+                    row()
+                        .w_full()
+                        .pt(6.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(stepper)
+                        .child(
+                            text("SHARED ROUNDS")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        ),
+                );
+            } else {
+                let first_ex_id = blk
+                    .slots
+                    .first()
+                    .map(|sl| sl.exercise_id.clone())
+                    .unwrap_or_default();
+                let first_ex_name = names
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "exercise".to_string());
+
+                row_card = row_card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(stepper)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    icon_keycap(
+                                        format!("la_info_{idx}"),
+                                        &ICON_INFO,
+                                        format!("Info for {first_ex_name}"),
+                                        48.0,
+                                        20.0,
+                                    )
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.open_exercise_info(
+                                            first_ex_id.clone(),
+                                            Some(idx),
+                                            Some(0),
+                                            InfoReturn::Lookahead,
+                                            tx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    icon_keycap(
+                                        format!("la_swap_{idx}"),
+                                        &ICON_SWAP,
+                                        format!("Swap {first_ex_name}"),
+                                        48.0,
+                                        20.0,
+                                    )
+                                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                                        st.overlay = Overlay::Swap {
+                                            block_idx: idx,
+                                            slot_idx: 0,
+                                        };
+                                        tx.haptic(rune::Haptic::Impact(
+                                            rune::ImpactStrength::Light,
+                                        ));
+                                    }),
+                                ),
+                        ),
+                );
+            }
         }
         queue = queue.child(row_card);
     }
@@ -387,6 +645,17 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         },
     );
 
+    let add_ex_btn = keycap(
+        "la_add_exercise_btn",
+        "+ Add Exercise to Workout",
+        false,
+        52.0,
+    )
+    .w_full()
+    .on_press(|st: &mut State, tx: &mut Tx| {
+        st.open_add_exercise_picker(AddExerciseTarget::ActiveWorkout, tx);
+    });
+
     bottom_sheet_with_header_actions(
         "lookahead_sheet",
         "Up Next Queue",
@@ -395,8 +664,9 @@ fn lookahead_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         col()
             .w_full()
             .min_h(0.0)
-            .gap(12.0)
+            .gap(10.0)
             .child(queue)
+            .child(add_ex_btn)
             .child(complete_early_btn),
     )
 }
@@ -1348,6 +1618,255 @@ fn swap_sheet(
     content = content.child(list);
 
     modal_shell("swap_sheet", "Swap Exercise", insets, content)
+}
+
+fn add_exercise_picker_sheet(
+    s: &State,
+    target: AddExerciseTarget,
+    now_ms: i64,
+    scale: f32,
+    insets: SafeInsets,
+) -> El {
+    let loc_name = s
+        .active_location()
+        .map(|l| l.name.as_str())
+        .unwrap_or("Home Gym");
+    let candidates = s.filtered_add_exercise_candidates(40);
+    let has_query = !s.add_exercise_search.text.is_empty();
+
+    let mut search_box = row()
+        .w_full()
+        .h(48.0)
+        .px(12.0)
+        .gap(8.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .items_center()
+        .child(
+            text_input(&s.add_exercise_search, sans(15.0, 500.0))
+                .key("add_ex_search_input")
+                .label("Search exercises")
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .placeholder("Search exercises…", Color::srgb(TEXT_SECONDARY))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .on_edit(|st: &mut State| &mut st.add_exercise_search),
+        );
+    if has_query {
+        search_box = search_box.child(
+            el().key("add_ex_search_clear")
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .w(40.0)
+                .h(40.0)
+                .radius(4.0)
+                .center()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.add_exercise_search = rune::TextEdit::default();
+                    tx.haptic(rune::Haptic::Selection);
+                })
+                .child(
+                    text("×")
+                        .font(mono(18.0, 700.0))
+                        .color(Color::srgb(TEXT_SECONDARY)),
+                ),
+        );
+    }
+
+    let avail_toggle = keycap(
+        "add_ex_avail_toggle",
+        format!(
+            "Available at {loc_name}: {}",
+            if s.add_exercise_available_only { "ON" } else { "OFF" }
+        ),
+        s.add_exercise_available_only,
+        44.0,
+    )
+    .w_full()
+    .on_press(|st: &mut State, tx: &mut Tx| {
+        st.add_exercise_available_only = !st.add_exercise_available_only;
+        tx.haptic(rune::Haptic::Selection);
+    });
+
+    let cat_specs: [(Option<ExerciseCategory>, &'static str, &'static str); 4] = [
+        (None, "add_ex_cat_all", "All"),
+        (Some(ExerciseCategory::Strength), "add_ex_cat_strength", "Strength"),
+        (Some(ExerciseCategory::Plyometrics), "add_ex_cat_plyo", "Plyo"),
+        (Some(ExerciseCategory::Cardio), "add_ex_cat_cardio", "Cardio"),
+    ];
+    let mut cat_row = row().w_full().gap(6.0);
+    for (cat, key, label) in cat_specs {
+        let active = s.add_exercise_category == cat;
+        cat_row = cat_row.child(
+            keycap(key, label, active, 42.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(4.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.add_exercise_category = cat;
+                    tx.haptic(rune::Haptic::Selection);
+                }),
+        );
+    }
+
+    let mut list = col()
+        .key("add_ex_list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default());
+
+    if candidates.is_empty() {
+        let mut empty_col = col()
+            .w_full()
+            .px(12.0)
+            .py(20.0)
+            .gap(10.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+            .items_center()
+            .child(
+                text(if s.add_exercise_available_only {
+                    "No matching exercises with current gym filter."
+                } else {
+                    "No matching exercises found."
+                })
+                .font(sans(14.0, 500.0))
+                .color(Color::srgb(TEXT_PRIMARY))
+                .align(Align::Center)
+                .wrap(),
+            );
+        if s.add_exercise_available_only {
+            empty_col = empty_col.child(
+                keycap("add_ex_show_all_btn", "Show All Equipment", false, 48.0).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        st.add_exercise_available_only = false;
+                        tx.haptic(rune::Haptic::Selection);
+                    },
+                ),
+            );
+        }
+        list = list.child(empty_col);
+    } else {
+        for (idx, (spec, presc)) in candidates.into_iter().enumerate() {
+            let ex_id = spec.id.clone();
+            let thumb = s.assets.exercise_start_image(Some(spec), &ex_id, 44.0, scale);
+            let thumb_code = exercise_fallback_code(&spec.name);
+            let thumb_alt = format!("{} illustration", spec.name);
+            let sets = spec.default_sets.clamp(2, 4);
+            let unit = short_unit_label(Some(spec));
+            let is_cond = spec.category == ExerciseCategory::Cardio
+                || spec.pattern == anyset_domain::MovementPattern::Conditioning;
+            let preview = if is_cond {
+                if presc.display_setting_lb > 0.0 {
+                    format!(
+                        "{sets} rounds @ {} {unit}",
+                        format_lb(presc.display_setting_lb)
+                    )
+                } else {
+                    format!("{sets} rounds · conditioning")
+                }
+            } else if presc.display_setting_lb > 0.0 {
+                format!(
+                    "{sets}×{}-{} @ {} {unit}",
+                    presc.reps_min,
+                    presc.reps_max,
+                    format_lb(presc.display_setting_lb)
+                )
+            } else {
+                format!("{sets}×{}-{} reps", presc.reps_min, presc.reps_max)
+            };
+
+            let is_avail =
+                anyset_engine::exercise_available(spec, &s.location_equipment);
+            let sub_text = if !is_avail {
+                format!("{preview} · NEEDS GEAR")
+            } else {
+                preview
+            };
+
+            list = list.child(
+                row()
+                    .key(format!("add_ex_row_{idx}"))
+                    .w_full()
+                    .min_h(64.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .justify_between()
+                    .items_center()
+                    .child(thumbnail_faceplate(
+                        format!("add_ex_thumb_{idx}"),
+                        thumb.as_ref(),
+                        thumb_code,
+                        thumb_alt,
+                        44.0,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(spec.name.clone())
+                                    .font(sans(14.0, 700.0))
+                                    .color(Color::srgb(TEXT_PRIMARY))
+                                    .wrap(),
+                            )
+                            .child(
+                                text(sub_text)
+                                    .font(mono(11.0, 600.0))
+                                    .color(Color::srgb(if is_avail {
+                                        TEXT_SECONDARY
+                                    } else {
+                                        SOLAR_YELLOW
+                                    }))
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        keycap(format!("add_ex_pick_{ex_id}"), "+ Add", false, 48.0).on_press(
+                            move |st: &mut State, tx: &mut Tx| {
+                                st.add_exercise_to_session(target, &ex_id, now_ms, tx);
+                            },
+                        ),
+                    ),
+            );
+        }
+    }
+
+    let title = match target {
+        AddExerciseTarget::TodayPlan => "Add Exercise to Plan",
+        AddExerciseTarget::ActiveWorkout => "Add Exercise to Workout",
+    };
+    let close_label = match target {
+        AddExerciseTarget::TodayPlan => "Close",
+        AddExerciseTarget::ActiveWorkout => "Back",
+    };
+
+    modal_shell_with_close_label(
+        "add_exercise_picker_sheet",
+        title,
+        close_label,
+        insets,
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .child(search_box)
+            .child(avail_toggle)
+            .child(cat_row)
+            .child(list),
+    )
 }
 
 fn confirm_end_workout_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {

@@ -5,9 +5,9 @@ use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
-    MuscleSheetTab, Overlay, State, WorkoutPhase, execution_mode_badge, format_finish_clock,
-    format_lb, format_mmss, format_relative_age, is_conditioning_mode, short_unit_label,
-    split_label,
+    AddExerciseTarget, MuscleSheetTab, Overlay, State, WorkoutPhase, execution_mode_badge,
+    format_finish_clock, format_lb, format_mmss, format_relative_age, is_conditioning_mode,
+    short_unit_label, split_label,
 };
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_INFO,
@@ -837,6 +837,18 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .color(Color::srgb(TEXT_SECONDARY)),
         )
         .child(plan_rows.key("today_plan_rows"))
+        .child(
+            keycap(
+                "today_add_exercise_btn",
+                "+ Add Exercise to Plan",
+                false,
+                48.0,
+            )
+            .w_full()
+            .on_press(|st: &mut State, tx: &mut Tx| {
+                st.open_add_exercise_picker(AddExerciseTarget::TodayPlan, tx);
+            }),
+        )
         .child(toggles.key("today_toggles"));
 
     if s.active.is_some() {
