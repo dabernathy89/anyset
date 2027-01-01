@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyset_domain::{
-    ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern, MuscleContribution,
-    MuscleGroup,
+    AutoPickTier, ExerciseCategory, ExerciseSpec, LoadDisplayMode, MovementPattern,
+    MuscleContribution, MuscleGroup,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -78,6 +78,7 @@ struct EnrichmentFile {
 
 #[derive(Debug, Default, Deserialize)]
 struct ExerciseOverride {
+    auto_pick_tier: Option<AutoPickTier>,
     extra_equipment: Option<Vec<String>>,
     cap_escalation_chain: Option<Vec<String>>,
     load_display: Option<LoadDisplayMode>,
@@ -464,6 +465,76 @@ fn infer_pattern(ex: &RepDbExercise, muscles: &[MuscleContribution], category: E
     }
 }
 
+/// Hard exclusion guard for static holds, balance drills, and rehab/micro-isolation moves.
+/// Exercises matching this predicate must never be assigned `AutoPickTier::Mainstream`.
+pub fn is_excluded_auto_pick_slug_or_name(id: &str, name: &str) -> bool {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    let tokens = [
+        "-hold",
+        "isometric",
+        "plank",
+        "crow-pose",
+        "wall-sit",
+        "balance-dome",
+        "bosu",
+        "stability-ball",
+        "-to-balance",
+        "chin-tuck",
+        "clamshell",
+        "bird-dog",
+        "dead-bug",
+        "wrist-curl",
+        "shoulderstand",
+    ];
+    if tokens.iter().any(|t| id_l.contains(t)) {
+        return true;
+    }
+    if id_l.ends_with("-stand") || id_l.starts_with("neck-") {
+        return true;
+    }
+    let name_tokens = [
+        "isometric",
+        "plank",
+        "crow pose",
+        "wall sit",
+        "balance dome",
+        "bosu",
+        "stability ball",
+        "chin tuck",
+        "clamshell",
+        "bird dog",
+        "dead bug",
+        "wrist curl",
+    ];
+    name_tokens.iter().any(|t| name_l.contains(t))
+}
+
+fn is_advanced_lift(id: &str, category: ExerciseCategory) -> bool {
+    if category == ExerciseCategory::Olympic {
+        return true;
+    }
+    matches!(
+        id,
+        "pistol-squat"
+            | "dumbbell-pistol-squat"
+            | "kettlebell-pistol-squat"
+            | "trx-pistol-squat"
+            | "muscle-up"
+            | "muscle-ups"
+            | "ring-muscle-up"
+            | "archer-pull-ups"
+            | "archer-push-ups"
+            | "behind-the-neck-press"
+            | "behind-the-neck-pull-ups"
+            | "behind-the-neck-lat-pulldown"
+            | "somersault-squat"
+            | "db-somersault-squat"
+            | "dragon-flag"
+            | "cossack-squat"
+    ) || id.starts_with("handstand-")
+}
+
 fn normalize_exercise(ex: RepDbExercise, ov: Option<&ExerciseOverride>) -> ExerciseSpec {
     let category = match ex.category.as_str() {
         "stretching" => ExerciseCategory::Stretching,
@@ -532,11 +603,22 @@ fn normalize_exercise(ex: RepDbExercise, ov: Option<&ExerciseOverride>) -> Exerc
     let image_start = flat.as_ref().and_then(|f| f.start.clone().or_else(|| f.main.clone()));
     let image_peak = flat.and_then(|f| f.peak);
 
+    let auto_pick_tier = if is_excluded_auto_pick_slug_or_name(&ex.id, &ex.name_en) {
+        AutoPickTier::ManualOnly
+    } else if let Some(tier) = ov.and_then(|o| o.auto_pick_tier) {
+        tier
+    } else if is_advanced_lift(&ex.id, category) {
+        AutoPickTier::Advanced
+    } else {
+        AutoPickTier::ManualOnly
+    };
+
     ExerciseSpec {
         id: ex.id,
         name: ex.name_en,
         category,
         pattern,
+        auto_pick_tier,
         is_compound,
         is_unilateral: ex.is_unilateral,
         is_bodyweight: ex.is_bodyweight,
@@ -615,6 +697,7 @@ mod tests {
             name: "Builtin Squat".into(),
             category: ExerciseCategory::Strength,
             pattern: MovementPattern::Squat,
+            auto_pick_tier: AutoPickTier::Mainstream,
             is_compound: true,
             is_unilateral: false,
             is_bodyweight: false,
@@ -646,6 +729,7 @@ mod tests {
             name: "Pendulum Squat".into(),
             category: ExerciseCategory::Strength,
             pattern: MovementPattern::Squat,
+            auto_pick_tier: AutoPickTier::Mainstream,
             is_compound: true,
             is_unilateral: false,
             is_bodyweight: false,
@@ -691,5 +775,103 @@ mod tests {
         assert_eq!(cat.len(), 1);
         assert_eq!(cat.custom_count(), 0);
         assert!(cat.get("custom-pendulum-squat").is_none());
+    }
+
+    #[test]
+    fn curated_mainstream_allowlist_has_60_to_100_valid_lifts_and_excludes_holds_balance_rehab() {
+        let root = repo_root();
+        let repdb = root.join("data/sources/repdb/exercises.json");
+        let enrich = root.join("data/overrides/enrichment.toml");
+        if !repdb.exists() {
+            return;
+        }
+        // Also ensure every enrichment.toml key corresponds to a real RepDB slug
+        let raw_toml = std::fs::read_to_string(&enrich).expect("read enrichment.toml");
+        let parsed_toml: EnrichmentFile = toml::from_str(&raw_toml).expect("parse enrichment.toml");
+
+        let cat = ExerciseCatalog::from_files(&repdb, Some(&enrich))
+            .expect("RepDB catalog + enrichment must validate cleanly");
+
+        let mut missing_keys = Vec::new();
+        for key in parsed_toml.exercises.keys() {
+            if cat.get(key).is_none() {
+                missing_keys.push(key.clone());
+            }
+        }
+        assert!(
+            missing_keys.is_empty(),
+            "enrichment.toml references unknown RepDB slugs: {missing_keys:?}"
+        );
+
+        let mainstream: Vec<&ExerciseSpec> = cat
+            .all()
+            .filter(|e| e.auto_pick_tier == AutoPickTier::Mainstream)
+            .collect();
+        assert!(
+            (60..=100).contains(&mainstream.len()),
+            "expected 60..=100 mainstream lifts, got {}",
+            mainstream.len()
+        );
+
+        let required_patterns = [
+            MovementPattern::HorizontalPush,
+            MovementPattern::VerticalPush,
+            MovementPattern::HorizontalPull,
+            MovementPattern::VerticalPull,
+            MovementPattern::Squat,
+            MovementPattern::Hinge,
+            MovementPattern::ElbowFlexion,
+            MovementPattern::ElbowExtension,
+            MovementPattern::LateralRaise,
+            MovementPattern::CalfRaise,
+            MovementPattern::Core,
+        ];
+        for pat in required_patterns {
+            assert!(
+                mainstream.iter().any(|e| e.pattern == pat),
+                "missing mainstream coverage for pattern {pat:?}"
+            );
+        }
+
+        let forbidden = [
+            "-hold",
+            "balance-dome",
+            "bosu",
+            "clamshell",
+            "chin-tuck",
+            "crow-pose",
+            "pistol-squat",
+            "isometric",
+            "plank",
+            "wall-sit",
+            "bird-dog",
+            "dead-bug",
+            "wrist-curl",
+            "neck-",
+        ];
+        for ex in &mainstream {
+            for bad in forbidden {
+                assert!(
+                    !ex.id.contains(bad),
+                    "mainstream exercise {} contains forbidden token {bad}",
+                    ex.id
+                );
+            }
+            assert!(
+                !is_excluded_auto_pick_slug_or_name(&ex.id, &ex.name),
+                "mainstream exercise {} triggered exclusion guard",
+                ex.id
+            );
+        }
+
+        // Verify advanced lifts are tagged Advanced (opt-in) rather than Mainstream
+        assert_eq!(cat.get("pistol-squat").unwrap().auto_pick_tier, AutoPickTier::Advanced);
+        assert_eq!(cat.get("clean").unwrap().auto_pick_tier, AutoPickTier::Advanced);
+        assert_eq!(cat.get("muscle-ups").unwrap().auto_pick_tier, AutoPickTier::Advanced);
+        assert_eq!(cat.get("behind-the-neck-press").unwrap().auto_pick_tier, AutoPickTier::Advanced);
+        // Static holds are strictly ManualOnly
+        if let Some(hold) = cat.get("handstand-hold") {
+            assert_eq!(hold.auto_pick_tier, AutoPickTier::ManualOnly);
+        }
     }
 }

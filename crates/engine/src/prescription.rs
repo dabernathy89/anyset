@@ -1,7 +1,7 @@
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    CapAdaptation, CapStrategy, EquipmentConstraint, ExerciseSpec, LoadDisplayMode,
-    LocationEquipment,
+    CapAdaptation, CapStrategy, EquipmentConstraint, ExerciseCategory, ExerciseSpec,
+    LoadDisplayMode, LocationEquipment, MovementPattern,
 };
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,159 @@ pub struct PrescribedExercise {
     pub cap_adaptation: Option<CapAdaptation>,
     pub use_myo_reps: bool,
     pub suggested_band_boost_lb: Option<f32>,
+    pub tempo_cue: Option<String>,
+    /// Best recent e1RM (after any detraining re-acclimation factor).
+    pub working_e1rm_lb: Option<f32>,
+    /// All-time best e1RM across full strength history.
+    pub all_time_pr_lb: Option<f32>,
+    /// Percentage reduction applied for detraining re-acclimation (e.g. `5` = `-5%`).
+    pub reacclimation_pct: Option<u8>,
+    /// Human-readable double-progression cue when applicable.
+    pub progression_cue: Option<String>,
+}
+
+/// Minimum target rep floor (`reps_min`) that qualifies a set as high-rep for automatic tempo cues.
+pub const HIGH_REP_TEMPO_MIN_REPS: u16 = 15;
+
+/// Parsed 4-phase rep tempo (`down-hold-up-top`, in seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TempoPhases {
+    pub down: u8,
+    pub hold: u8,
+    pub up: u8,
+    pub top: u8,
+}
+
+impl TempoPhases {
+    pub fn total_seconds(self) -> usize {
+        (self.down as usize) + (self.hold as usize) + (self.up as usize) + (self.top as usize)
+    }
+}
+
+/// Parses a tempo code such as `"3-1-1-0"` or `"3-0-1-0"` into structured phase durations.
+pub fn parse_tempo_cue(code: &str) -> Option<TempoPhases> {
+    let parts: Vec<&str> = code.split('-').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let down = parts[0].parse::<u8>().ok()?;
+    let hold = parts[1].parse::<u8>().ok()?;
+    let up = parts[2].parse::<u8>().ok()?;
+    let top = parts
+        .get(3)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
+    let phases = TempoPhases {
+        down,
+        hold,
+        up,
+        top,
+    };
+    (phases.total_seconds() > 0).then_some(phases)
+}
+
+/// Automatically selects a biomechanically appropriate tempo cadence for an exercise on
+/// high-rep sets (`reps_min >= HIGH_REP_TEMPO_MIN_REPS`).
+///
+/// - Explosive, ballistic, cardio, conditioning, stretching, carry, and isometric holds never
+///   receive slow tempo prescriptions.
+/// - Stretch-loaded strength lifts (presses, squats, hinges, rows, pulldowns, calf raises, and
+///   stretch-biased triceps/chest isolations) receive `"3-1-1-0"` (3s controlled lowering, 1s
+///   stretch hold, 1s lift).
+/// - Bottom-unloaded / peak-contraction isolations (lateral raises, curls, pushdowns, face pulls,
+///   leg extensions, hip thrusts, shrugs, core) receive `"3-0-1-0"` (3s controlled lowering, no
+///   dead-hang bottom pause, 1s lift).
+pub fn automatic_tempo_for_exercise(exercise: &ExerciseSpec, reps_min: u16) -> Option<String> {
+    if reps_min < HIGH_REP_TEMPO_MIN_REPS {
+        return None;
+    }
+    if exercise.category != ExerciseCategory::Strength {
+        return None;
+    }
+
+    let lower = exercise.name.to_ascii_lowercase();
+    if lower.contains("jump")
+        || lower.contains("swing")
+        || lower.contains("slam")
+        || lower.contains("throw")
+        || lower.contains("sprint")
+        || lower.contains("snatch")
+        || lower.contains("clean")
+        || lower.contains("jerk")
+        || lower.contains("plank")
+        || lower.contains("hold")
+        || lower.contains("wall sit")
+        || lower.contains("dead hang")
+    {
+        return None;
+    }
+
+    match exercise.pattern {
+        MovementPattern::Plyometric
+        | MovementPattern::Conditioning
+        | MovementPattern::Mobility
+        | MovementPattern::Carry => None,
+
+        MovementPattern::Squat => {
+            if lower.contains("leg extension") {
+                Some("3-0-1-0".to_string())
+            } else {
+                Some("3-1-1-0".to_string())
+            }
+        }
+
+        MovementPattern::HorizontalPull | MovementPattern::VerticalPull => {
+            if lower.contains("shrug") || lower.contains("face pull") {
+                Some("3-0-1-0".to_string())
+            } else {
+                Some("3-1-1-0".to_string())
+            }
+        }
+
+        MovementPattern::HorizontalPush
+        | MovementPattern::VerticalPush
+        | MovementPattern::Hinge
+        | MovementPattern::CalfRaise => Some("3-1-1-0".to_string()),
+
+        MovementPattern::ElbowExtension => {
+            if lower.contains("overhead")
+                || lower.contains("skull")
+                || lower.contains("french")
+                || lower.contains("lying")
+                || lower.contains("dip")
+            {
+                Some("3-1-1-0".to_string())
+            } else {
+                Some("3-0-1-0".to_string())
+            }
+        }
+
+        MovementPattern::LateralRaise
+        | MovementPattern::RearDelt
+        | MovementPattern::ElbowFlexion
+        | MovementPattern::HipThrust
+        | MovementPattern::Core => Some("3-0-1-0".to_string()),
+    }
+}
+
+/// Formats a 4-digit eccentric-pause-concentric-top tempo code (e.g. `"3-1-1-0"`)
+/// into a plain-language static cue (e.g. `"3 down · 1 hold · 1 up"`).
+pub fn format_tempo_cue_readable(code: &str) -> String {
+    let parts: Vec<&str> = code.split('-').map(str::trim).collect();
+    if parts.len() >= 3 {
+        let down = parts[0];
+        let pause = parts[1];
+        let up = parts[2];
+        let pause_label = if pause == "0" { "pause" } else { "hold" };
+        if parts.len() >= 4 && !parts[3].is_empty() && parts[3] != "0" {
+            format!("{down} down · {pause} {pause_label} · {up} up · {} top", parts[3])
+        } else {
+            format!("{down} down · {pause} {pause_label} · {up} up")
+        }
+    } else {
+        code.trim().to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +237,11 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: automatic_tempo_for_exercise(exercise, exercise.default_rep_min),
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     };
 
@@ -107,6 +265,11 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: automatic_tempo_for_exercise(exercise, exercise.default_rep_min),
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -125,6 +288,11 @@ pub fn prescribe_exercise(
             cap_adaptation: None,
             use_myo_reps: false,
             suggested_band_boost_lb: None,
+            tempo_cue: automatic_tempo_for_exercise(exercise, exercise.default_rep_min),
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
         };
     }
 
@@ -175,6 +343,8 @@ pub fn prescribe_exercise(
         None
     };
 
+    let tempo_cue = automatic_tempo_for_exercise(exercise, proj_lo);
+
     PrescribedExercise {
         exercise_id: exercise.id.clone(),
         display_setting_lb: snapped_display,
@@ -192,6 +362,11 @@ pub fn prescribe_exercise(
         }),
         use_myo_reps,
         suggested_band_boost_lb,
+        tempo_cue,
+        working_e1rm_lb: None,
+        all_time_pr_lb: None,
+        reacclimation_pct: None,
+        progression_cue: None,
     }
 }
 
