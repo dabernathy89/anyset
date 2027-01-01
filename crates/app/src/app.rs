@@ -1722,6 +1722,11 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    pub fn clear_rename_location_input(&mut self, tx: &mut Tx) {
+        self.rename_location_input = TextEdit::default();
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn commit_rename_location(&mut self, now_ms: i64, tx: &mut Tx) {
         let Some(loc_id) = self.renaming_location_id.clone() else {
             return;
@@ -5068,9 +5073,9 @@ impl State {
     }
 
     pub fn dismiss_current_overlay(&mut self, tx: &mut Tx) {
-        if matches!(self.overlay, Overlay::LocationPicker) {
-            self.renaming_location_id = None;
-            self.rename_location_input = TextEdit::default();
+        if matches!(self.overlay, Overlay::LocationPicker) && self.renaming_location_id.is_some() {
+            self.cancel_rename_location(tx);
+            return;
         }
         self.overlay = match &self.overlay {
             Overlay::Info { return_to, .. } => match return_to {
@@ -6192,6 +6197,10 @@ pub fn start() {
                 s.screen = Screen::EquipmentManager;
                 s.overlay = Overlay::AddEquipment;
                 s.add_eq_category = EquipmentFilterCategory::CardioAndConditioning;
+            }),
+            ("location-picker", |s| {
+                s.screen = Screen::EquipmentManager;
+                s.overlay = Overlay::LocationPicker;
             }),
             ("location-picker-rename", |s| {
                 s.screen = Screen::EquipmentManager;
@@ -10777,15 +10786,30 @@ mod tests {
                 .is_default
         );
 
-        // Open Location Picker, rename Commercial Gym -> "Lifetime Fitness"
+        // Open Location Picker, test clear/empty validation + Back to list, then rename Commercial Gym -> "Lifetime Fitness"
         tap(&mut rt, "location_btn", 0.1);
         assert_eq!(rt.state.overlay, Overlay::LocationPicker);
-        tap(&mut rt, &format!("loc_rename_{}", crate::seed::GYM_LOC_ID), 0.2);
+        tap(&mut rt, &format!("loc_rename_{}", crate::seed::GYM_LOC_ID), 0.15);
         assert_eq!(
             rt.state.renaming_location_id.as_deref(),
             Some(crate::seed::GYM_LOC_ID)
         );
         assert!(rt.find("loc_rename_input").is_some());
+        // Clear button empties the field and surfaces inline validation
+        tap(&mut rt, "loc_rename_clear_btn", 0.18);
+        assert!(rt.state.rename_location_input.text.is_empty());
+        assert!(rt.find("loc_rename_error").is_some());
+        // Header Back returns to the Locations list without closing the sheet
+        tap(&mut rt, "overlay_close_btn", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::LocationPicker);
+        assert_eq!(rt.state.renaming_location_id, None);
+
+        // Re-open Rename for Commercial Gym and save "Lifetime Fitness"
+        tap(&mut rt, &format!("loc_rename_{}", crate::seed::GYM_LOC_ID), 0.22);
+        assert_eq!(
+            rt.state.renaming_location_id.as_deref(),
+            Some(crate::seed::GYM_LOC_ID)
+        );
         rt.state.rename_location_input = TextEdit::new("Lifetime Fitness");
         rt.invalidate();
         rt.frame(0.25);

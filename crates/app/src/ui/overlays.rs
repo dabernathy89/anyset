@@ -21,10 +21,10 @@ use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
 use crate::theme::{
     BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_EDIT, ICON_INFO, ICON_RESET, ICON_SWAP,
-    KEYCAP_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED, STATE_READY, SUPERSET_VIOLET,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, e1rm_bar_sparkline, header_keycap,
-    icon_keycap, keycap, mono, primary_cta, readiness_color, readiness_pips, recovery_gauge, sans,
-    start_peak_faceplate, thumbnail_faceplate,
+    KEYCAP_LIP, ORANGE_LIP, SAFETY_ORANGE, SOLAR_YELLOW, STATE_FATIGUED, STATE_READY,
+    SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, bone_faceplate, e1rm_bar_sparkline,
+    header_keycap, icon_keycap, keycap, mono, primary_cta, readiness_color, readiness_pips,
+    recovery_gauge, sans, start_peak_faceplate, thumbnail_faceplate,
 };
 use crate::ui::equipment::{category_filter_grid, equipment_search_bar};
 
@@ -105,12 +105,6 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
     }
 }
 
-fn close_overlay_btn() -> El {
-    header_keycap("overlay_close_btn", "Close").on_press(|st: &mut State, tx: &mut Tx| {
-        st.dismiss_current_overlay(tx);
-    })
-}
-
 /// Edge-to-edge full-screen sheet respecting Android status bar, gesture bar, and IME keyboard.
 fn modal_shell(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
     modal_shell_with_close_label(key, title, "Close", insets, content)
@@ -162,7 +156,17 @@ fn modal_shell_with_close_label(
 
 /// Compact edge-to-edge bottom sheet with tap-outside scrim dismiss and proper safe-area insets.
 fn bottom_sheet(key: &'static str, title: impl Into<String>, insets: SafeInsets, content: El) -> El {
-    bottom_sheet_with_header_actions(key, title, None, insets, content)
+    bottom_sheet_inner(key, title, None, "Close", insets, content)
+}
+
+fn bottom_sheet_with_close_label(
+    key: &'static str,
+    title: impl Into<String>,
+    close_label: &'static str,
+    insets: SafeInsets,
+    content: El,
+) -> El {
+    bottom_sheet_inner(key, title, None, close_label, insets, content)
 }
 
 fn bottom_sheet_with_header_actions(
@@ -172,11 +176,26 @@ fn bottom_sheet_with_header_actions(
     insets: SafeInsets,
     content: El,
 ) -> El {
+    bottom_sheet_inner(key, title, header_extra, "Close", insets, content)
+}
+
+fn bottom_sheet_inner(
+    key: &'static str,
+    title: impl Into<String>,
+    header_extra: Option<El>,
+    close_label: &'static str,
+    insets: SafeInsets,
+    content: El,
+) -> El {
     let mut actions = row().gap(6.0).items_center();
     if let Some(extra) = header_extra {
         actions = actions.child(extra);
     }
-    actions = actions.child(close_overlay_btn());
+    actions = actions.child(
+        header_keycap("overlay_close_btn", close_label).on_press(|st: &mut State, tx: &mut Tx| {
+            st.dismiss_current_overlay(tx);
+        }),
+    );
 
     col()
         .key(key)
@@ -2068,12 +2087,151 @@ fn rir_help_sheet(insets: SafeInsets) -> El {
 }
 
 fn location_picker_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
+    // Dedicated focused Rename view when renaming a location — zero nested cards,
+    // no competing gym rows or footer CTAs, and clean keyboard-safe layout.
+    if let Some(target_id) = s.renaming_location_id.as_deref() {
+        let current_name = s
+            .locations
+            .iter()
+            .find(|l| l.id == target_id)
+            .map(|l| l.name.as_str())
+            .unwrap_or("Location");
+        let trimmed = s.rename_location_input.text.trim();
+        let is_empty = trimmed.is_empty();
+        let input_border = if is_empty {
+            STATE_FATIGUED
+        } else {
+            SAFETY_ORANGE
+        };
+
+        let mut input_row = row()
+            .key("loc_rename_box")
+            .w_full()
+            .h(52.0)
+            .pl(12.0)
+            .pr(if s.rename_location_input.text.is_empty() {
+                12.0
+            } else {
+                6.0
+            })
+            .gap(6.0)
+            .radius(6.0)
+            .fill(Color::srgb(BG_RECESS))
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(input_border))
+            .items_center()
+            .child(
+                text_input(&s.rename_location_input, sans(16.0, 600.0))
+                    .key("loc_rename_input")
+                    .label("Location name")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .placeholder("e.g. Home Gym, Garage, Work Gym", Color::srgb(TEXT_SECONDARY))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .on_edit(|st: &mut State| &mut st.rename_location_input),
+            );
+
+        if !s.rename_location_input.text.is_empty() {
+            input_row = input_row.child(
+                el().key("loc_rename_clear_btn")
+                    .role("button")
+                    .label("Clear location name")
+                    .focusable(true)
+                    .w(40.0)
+                    .h(40.0)
+                    .radius(6.0)
+                    .center()
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.clear_rename_location_input(tx);
+                    })
+                    .child(
+                        text("×")
+                            .font(mono(18.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    ),
+            );
+        }
+
+        let save_fill = if is_empty { BG_KEYCAP } else { SAFETY_ORANGE };
+        let save_lip = if is_empty { KEYCAP_LIP } else { ORANGE_LIP };
+        let save_fg = if is_empty { TEXT_SECONDARY } else { BG_CANVAS };
+
+        let mut body = col()
+            .key("loc_rename_view")
+            .w_full()
+            .gap(12.0)
+            .child(
+                text(format!("Enter a new name for {current_name}."))
+                    .font(sans(13.5, 400.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            )
+            .child(input_row);
+
+        if is_empty {
+            body = body.child(
+                text("Location name can't be empty.")
+                    .key("loc_rename_error")
+                    .font(sans(12.5, 500.0))
+                    .color(Color::srgb(STATE_FATIGUED))
+                    .wrap(),
+            );
+        }
+
+        body = body.child(
+            row()
+                .key("loc_rename_actions")
+                .w_full()
+                .pt(4.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    keycap("loc_rename_cancel_btn", "Cancel", false, 48.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.cancel_rename_location(tx);
+                        }),
+                )
+                .child(
+                    el().key("loc_rename_save_btn")
+                        .role("button")
+                        .label("Save location name")
+                        .focusable(true)
+                        .grow(1.5)
+                        .min_w(0.0)
+                        .h(48.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(save_fill))
+                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(save_lip))
+                        .center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.commit_rename_location(now_ms, tx);
+                        })
+                        .child(
+                            text("Save Name")
+                                .font(sans(14.0, 700.0))
+                                .color(Color::srgb(save_fg)),
+                        ),
+                ),
+        );
+
+        return bottom_sheet_with_close_label(
+            "location_picker_sheet",
+            "Rename Location",
+            "← Back",
+            insets,
+            body,
+        );
+    }
+
     let can_delete = s.locations.len() > 1;
     let mut list = col()
         .w_full()
         .max_h(440.0)
         .min_h(0.0)
-        .gap(8.0)
+        .gap(10.0)
         .scroll(ScrollSpec::default());
 
     for loc in &s.locations {
@@ -2082,217 +2240,182 @@ fn location_picker_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         let id_default = loc.id.clone();
         let id_del = loc.id.clone();
         let active = loc.id == s.active_location_id;
-        let is_renaming = s.renaming_location_id.as_deref() == Some(loc.id.as_str());
 
-        let slab_border = if active || is_renaming {
+        let slab_border = if active {
             SAFETY_ORANGE
         } else {
             BORDER_HAIRLINE
         };
 
+        let mut tags = row().gap(8.0).items_center();
+        if active {
+            tags = tags.child(
+                text("ACTIVE")
+                    .font(mono(10.5, 700.0))
+                    .color(Color::srgb(SAFETY_ORANGE)),
+            );
+        }
+        if loc.is_default {
+            tags = tags.child(
+                text("DEFAULT")
+                    .key(format!("loc_default_badge_{}", loc.id))
+                    .font(mono(10.5, 700.0))
+                    .color(Color::srgb(STATE_READY)),
+            );
+        }
+
+        let subtitle = if active {
+            "Current gym"
+        } else {
+            "Tap to switch"
+        };
+
+        let mut info_col = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(3.0)
+            .child(
+                text(loc.name.clone())
+                    .font(sans(16.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .wrap(),
+            );
+        if active || loc.is_default {
+            info_col = info_col.child(tags);
+        }
+        info_col = info_col.child(
+            text(subtitle)
+                .font(sans(12.0, 400.0))
+                .color(Color::srgb(TEXT_SECONDARY))
+                .wrap(),
+        );
+
+        let primary_row = row()
+            .key(format!("loc_top_row_{}", loc.id))
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                el().key(format!("loc_pick_{}", loc.id))
+                    .role("button")
+                    .label(format!("Switch to {}", loc.name))
+                    .focusable(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(52.0)
+                    .py(2.0)
+                    .items_center()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.select_location(&id, now_ms, tx);
+                    })
+                    .child(info_col),
+            )
+            .child(
+                icon_keycap(
+                    format!("loc_rename_{}", loc.id),
+                    &ICON_EDIT,
+                    format!("Rename {}", loc.name),
+                    48.0,
+                    18.0,
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.start_rename_location(&id_rename, tx);
+                }),
+            );
+
         let mut slab = col()
             .key(format!("loc_row_{}", loc.id))
             .w_full()
-            .px(10.0)
+            .px(12.0)
             .py(10.0)
             .gap(8.0)
-            .radius(6.0)
+            .radius(8.0)
             .fill(Color::srgb(BG_RECESS))
-            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(slab_border));
+            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(slab_border))
+            .child(primary_row);
 
-        if is_renaming {
-            slab = slab
-                .child(
-                    text("RENAME LOCATION")
-                        .key(format!("loc_rename_lbl_{}", loc.id))
-                        .font(mono(10.0, 700.0))
-                        .color(Color::srgb(SAFETY_ORANGE)),
-                )
-                .child(
-                    el().key(format!("loc_rename_box_{}", loc.id))
-                        .w_full()
-                        .h(48.0)
-                        .px(12.0)
-                        .radius(6.0)
-                        .fill(Color::srgb(BG_CANVAS))
-                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SAFETY_ORANGE))
-                        .items_center()
-                        .child(
-                            text_input(&s.rename_location_input, sans(15.0, 600.0))
-                                .key("loc_rename_input")
-                                .label("Location name")
-                                .w_full()
-                                .single_line()
-                                .placeholder("Location name", Color::srgb(TEXT_SECONDARY))
-                                .color(Color::srgb(TEXT_PRIMARY))
-                                .on_edit(|st: &mut State| &mut st.rename_location_input),
-                        ),
-                )
-                .child(
-                    row()
-                        .key(format!("loc_rename_actions_{}", loc.id))
-                        .w_full()
-                        .gap(6.0)
-                        .items_center()
-                        .child(
-                            el().key("loc_rename_save_btn")
-                                .role("button")
-                                .label("Save location name")
-                                .focusable(true)
-                                .grow(1.2)
-                                .min_w(0.0)
-                                .h(44.0)
-                                .px(10.0)
-                                .radius(6.0)
-                                .fill(Color::srgb(SAFETY_ORANGE))
-                                .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
-                                .center()
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.commit_rename_location(now_ms, tx);
-                                })
-                                .child(
-                                    text("Save")
-                                        .font(sans(13.0, 700.0))
-                                        .color(Color::srgb(BG_CANVAS)),
-                                ),
-                        )
-                        .child(
-                            keycap("loc_rename_cancel_btn", "Cancel", false, 44.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .on_press(|st: &mut State, tx: &mut Tx| {
-                                    st.cancel_rename_location(tx);
-                                }),
-                        ),
-                );
-        } else {
-            let mut top_row = row()
-                .key(format!("loc_top_row_{}", loc.id))
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    keycap(
-                        format!("loc_pick_{}", loc.id),
-                        format!("{}{}", loc.name, if active { "  ✓" } else { "" }),
-                        active,
-                        48.0,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.select_location(&id, now_ms, tx);
-                    }),
-                );
-
-            if loc.is_default {
-                top_row = top_row.child(
-                    el().key(format!("loc_default_badge_{}", loc.id))
-                        .px(8.0)
-                        .py(6.0)
-                        .radius(4.0)
-                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_READY))
-                        .center()
-                        .child(
-                            text("DEFAULT")
-                                .font(mono(10.0, 700.0))
-                                .color(Color::srgb(STATE_READY)),
-                        ),
-                );
-            }
-
-            let mut action_row = row()
+        if !loc.is_default || can_delete {
+            let mut util_row = row()
                 .key(format!("loc_actions_{}", loc.id))
                 .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    keycap(format!("loc_rename_{}", loc.id), "Rename", false, 44.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.start_rename_location(&id_rename, tx);
-                        }),
-                );
+                .pt(8.0)
+                .gap(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+                .justify_between()
+                .items_center();
 
             if !loc.is_default {
-                action_row = action_row.child(
-                    keycap(
-                        format!("loc_set_default_{}", loc.id),
-                        "Set Default",
-                        false,
-                        44.0,
-                    )
-                    .grow(1.2)
-                    .min_w(0.0)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.set_default_location(&id_default, now_ms, tx);
-                    }),
-                );
-            }
-
-            if can_delete {
-                action_row = action_row.child(
-                    el().key(format!("loc_del_{}", loc.id))
+                util_row = util_row.child(
+                    el().key(format!("loc_set_default_{}", loc.id))
                         .role("button")
-                        .label(format!("Delete {}", loc.name))
+                        .label(format!("Set {} as default location", loc.name))
                         .focusable(true)
                         .h(44.0)
                         .px(12.0)
                         .radius(6.0)
                         .fill(Color::srgb(BG_KEYCAP))
-                        .border_sides([1.0, 1.0, 3.0, 1.0], Color::srgb(KEYCAP_LIP))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .center()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.set_default_location(&id_default, now_ms, tx);
+                        })
+                        .child(
+                            text("Set Default")
+                                .font(sans(12.5, 600.0))
+                                .color(Color::srgb(TEXT_PRIMARY)),
+                        ),
+                );
+            } else {
+                util_row = util_row.child(
+                    text("Opens on launch")
+                        .font(sans(12.5, 400.0))
+                        .color(Color::srgb(TEXT_MUTED)),
+                );
+            }
+
+            if can_delete {
+                util_row = util_row.child(
+                    el().key(format!("loc_del_{}", loc.id))
+                        .role("button")
+                        .label(format!("Delete {}", loc.name))
+                        .focusable(true)
+                        .h(44.0)
+                        .px(10.0)
+                        .radius(6.0)
                         .center()
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             st.delete_location_by_id(&id_del, now_ms, tx);
                         })
                         .child(
                             text("Delete")
-                                .font(sans(12.0, 700.0))
+                                .font(sans(12.5, 600.0))
                                 .color(Color::srgb(STATE_FATIGUED)),
                         ),
                 );
             }
 
-            slab = slab.child(top_row).child(action_row);
+            slab = slab.child(util_row);
         }
 
         list = list.child(slab);
     }
 
-    let is_any_renaming = s.renaming_location_id.is_some();
-    let create_loc_btn = if is_any_renaming {
-        keycap("loc_new_btn", "+ CREATE NEW LOCATION", false, 48.0)
-            .w_full()
-            .on_press(|st: &mut State, tx: &mut Tx| {
-                st.renaming_location_id = None;
-                st.rename_location_input = rune::TextEdit::default();
-                st.overlay = Overlay::NewLocation;
-                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-            })
-    } else {
-        primary_cta("loc_new_btn", "+ CREATE NEW LOCATION", false).on_press(
-            |st: &mut State, tx: &mut Tx| {
-                st.renaming_location_id = None;
-                st.rename_location_input = rune::TextEdit::default();
-                st.overlay = Overlay::NewLocation;
-                tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
-            },
-        )
-    };
-
     let footer = col()
         .w_full()
+        .pt(2.0)
         .gap(8.0)
         .child(
-            text("DEFAULT location opens automatically on launch.")
-                .font(mono(11.0, 500.0))
-                .color(Color::srgb(TEXT_SECONDARY))
-                .wrap(),
+            primary_cta("loc_new_btn", "+ CREATE NEW LOCATION", false).on_press(
+                |st: &mut State, tx: &mut Tx| {
+                    st.renaming_location_id = None;
+                    st.rename_location_input = rune::TextEdit::default();
+                    st.overlay = Overlay::NewLocation;
+                    tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
+                },
+            ),
         )
-        .child(create_loc_btn)
         .child(
-            keycap("loc_manage_eq", "Edit Active Gym Equipment →", false, 46.0)
+            keycap("loc_manage_eq", "Edit Active Gym Equipment →", false, 48.0)
                 .w_full()
                 .on_press(|st: &mut State, tx: &mut Tx| st.open_equipment_manager(tx)),
         );
@@ -2303,7 +2426,7 @@ fn location_picker_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
         insets,
         col()
             .w_full()
-            .gap(10.0)
+            .gap(12.0)
             .child(list)
             .child(footer),
     )
