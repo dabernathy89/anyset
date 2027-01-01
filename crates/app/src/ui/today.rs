@@ -193,11 +193,17 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     let mut gauges = col()
         .w_full()
         .px(12.0)
-        .py(10.0)
-        .gap(6.0)
+        .py(8.0)
+        .gap(4.0)
         .radius(8.0)
         .fill(Color::srgb(BG_SLAB))
-        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP));
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
+        .child(
+            text("MUSCLE RECOVERY")
+                .key("today_recovery_heading")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        );
     for (label, m) in gauge_muscles {
         let ready = s
             .recovery
