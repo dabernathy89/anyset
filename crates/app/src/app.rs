@@ -25,7 +25,11 @@ use anyset_engine::{
     display_to_total_load, plan_workout, prescribe_exercise, prescribe_for_history,
     rank_similar_swaps,
 };
-use anyset_openset::{export_workout, import_workout_json};
+use anyset_openset::{
+    BuiltHistoryImportBatch, OPENSET_HISTORY_AI_PROMPT, ParsedOpenSetHistory,
+    SAMPLE_OPENSET_HISTORY_JSON, build_history_import_batch, export_workout, import_workout_json,
+    parse_openset_history_json,
+};
 use anyset_storage::LocalStore;
 use anyset_sync::{
     SyncClient, SyncConfig, SyncError, SyncResponse, build_sync_request, commit_sync_response,
@@ -203,6 +207,13 @@ pub enum HistoryPrSort {
     BestE1rm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryImportStep {
+    Source,
+    Mapping,
+    Preview,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Overlay {
     None,
@@ -235,6 +246,9 @@ pub enum Overlay {
         session_id: String,
     },
     ImportOpenSet,
+    ImportHistory {
+        step: HistoryImportStep,
+    },
     Info {
         exercise_id: String,
         block_idx: Option<usize>,
@@ -557,9 +571,16 @@ pub struct State {
     pub vision_store_for_eval: bool,
     pub vision_rx: Option<mpsc::Receiver<Result<VisionScanResponse, VisionError>>>,
     pub last_vision_eval: Option<ScanEvalSummary>,
-    // Phase 5: OpenSet v1 JSON importer state
+    // Phase 5: OpenSet v1 JSON importer state (single-workout template + multi-session history wizard)
     pub openset_import_input: TextEdit,
     pub openset_import_error: Option<String>,
+    pub history_import_input: TextEdit,
+    pub history_import_error: Option<String>,
+    pub history_import_parsed: Option<ParsedOpenSetHistory>,
+    pub history_import_overrides: HashMap<String, Option<String>>,
+    pub history_import_show_exact: bool,
+    pub history_import_notice: Option<String>,
+    pub history_import_result: Option<String>,
     // Add-exercise picker scratch search & filters
     pub add_exercise_search: TextEdit,
     pub add_exercise_available_only: bool,
@@ -986,6 +1007,13 @@ impl State {
             last_vision_eval: None,
             openset_import_input: TextEdit::default(),
             openset_import_error: None,
+            history_import_input: TextEdit::default(),
+            history_import_error: None,
+            history_import_parsed: None,
+            history_import_overrides: HashMap::new(),
+            history_import_show_exact: false,
+            history_import_notice: None,
+            history_import_result: None,
             add_exercise_search: TextEdit::default(),
             add_exercise_available_only: true,
             add_exercise_category: None,
@@ -4153,6 +4181,153 @@ impl State {
         self.openset_import_input = TextEdit::new(sample);
         self.openset_import_error = None;
         tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // OpenSet v1 History Importer Wizard (3-Step Guided Import)
+    // -------------------------------------------------------------------------
+
+    pub fn open_history_importer(&mut self, tx: &mut Tx) {
+        self.history_import_error = None;
+        self.history_import_notice = None;
+        self.history_import_parsed = None;
+        self.history_import_overrides.clear();
+        self.history_import_show_exact = false;
+        self.overlay = Overlay::ImportHistory {
+            step: HistoryImportStep::Source,
+        };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn share_history_ai_prompt(&mut self, tx: &mut Tx) {
+        self.history_import_notice = Some(
+            "Shared the OpenSet v1 AI translation prompt — give it + your export to any AI and paste the JSON below."
+                .into(),
+        );
+        tx.haptic(Haptic::Selection);
+        tx.share(
+            Share::new()
+                .title("Anyset OpenSet v1 History Prompt")
+                .text(OPENSET_HISTORY_AI_PROMPT.to_string()),
+            "hist_share_schema_btn",
+            |st: &mut State, res, _| {
+                if let Err(e) = res {
+                    st.history_import_notice = Some(format!("Could not open share sheet: {e:?}"));
+                }
+            },
+        );
+    }
+
+    pub fn load_sample_openset_history(&mut self, tx: &mut Tx) {
+        self.history_import_input = TextEdit::new(SAMPLE_OPENSET_HISTORY_JSON.to_string());
+        self.history_import_error = None;
+        self.history_import_notice = Some(
+            "Loaded 4 sample OpenSet v1 sessions (lb, kg, RIR, RPE, warm-up, RowErg & 3 names to map)."
+                .into(),
+        );
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn parse_openset_history_and_advance(&mut self, now_ms: i64, tx: &mut Tx) {
+        let raw = self.history_import_input.text.clone();
+        match parse_openset_history_json(&raw, &self.catalog, now_ms / 1000) {
+            Ok(parsed) => {
+                self.history_import_parsed = Some(parsed);
+                self.history_import_overrides.clear();
+                self.history_import_error = None;
+                self.history_import_notice = None;
+                self.history_import_show_exact = false;
+                self.overlay = Overlay::ImportHistory {
+                    step: HistoryImportStep::Mapping,
+                };
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+            }
+            Err(err) => {
+                self.history_import_error = Some(err);
+                tx.haptic(Haptic::Notify(HapticOutcome::Error));
+            }
+        }
+    }
+
+    pub fn set_history_mapping(&mut self, raw_name: String, target_id: Option<String>, tx: &mut Tx) {
+        self.history_import_overrides.insert(raw_name, target_id);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_history_mapping(&mut self, raw_name: &str, tx: &mut Tx) {
+        self.history_import_overrides.remove(raw_name);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_history_exact_matches(&mut self, tx: &mut Tx) {
+        self.history_import_show_exact = !self.history_import_show_exact;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn go_history_import_step(&mut self, step: HistoryImportStep, tx: &mut Tx) {
+        self.overlay = Overlay::ImportHistory { step };
+        tx.haptic(Haptic::Selection);
+    }
+
+    /// Builds a dry-run [`BuiltHistoryImportBatch`] checked against existing SQLite set IDs.
+    pub fn build_history_import_preview(&self) -> Option<BuiltHistoryImportBatch> {
+        let parsed = self.history_import_parsed.as_ref()?;
+        let dry = build_history_import_batch(
+            parsed,
+            &self.catalog,
+            &self.history_import_overrides,
+            &self.active_location_id,
+            &HashSet::new(),
+        );
+        let candidate_ids: Vec<String> = dry.sets.iter().map(|s| s.id.clone()).collect();
+        let existing = self.store.existing_set_ids(&candidate_ids).unwrap_or_default();
+        Some(build_history_import_batch(
+            parsed,
+            &self.catalog,
+            &self.history_import_overrides,
+            &self.active_location_id,
+            &existing,
+        ))
+    }
+
+    pub fn commit_history_import(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(batch) = self.build_history_import_preview() else {
+            return;
+        };
+        if batch.preview.new_sets_count == 0 {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        match self
+            .store
+            .import_history_batch(&batch.sessions, &batch.blocks, &batch.sets)
+        {
+            Ok((inserted, skipped)) => {
+                self.recompute_plan(now_ms);
+                self.history_import_result = Some(if skipped > 0 {
+                    format!(
+                        "Imported {inserted} sets ({} sessions) · {skipped} duplicates skipped",
+                        batch.sessions.len()
+                    )
+                } else {
+                    format!(
+                        "Imported {inserted} sets across {} sessions · Today's plan updated",
+                        batch.sessions.len()
+                    )
+                });
+                self.history_import_parsed = None;
+                self.history_import_overrides.clear();
+                self.history_import_error = None;
+                self.history_import_notice = None;
+                self.history_tab = HistoryTab::Sessions;
+                self.overlay = Overlay::History;
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            }
+            Err(e) => {
+                self.history_import_error = Some(format!("Failed to save history: {e}"));
+                tx.haptic(Haptic::Notify(HapticOutcome::Error));
+            }
+        }
     }
 
     pub fn import_and_start_openset(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -7808,6 +7983,44 @@ pub fn start() {
                 s.custom_ex_equipment = "leg_press".into();
                 s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
                 s.custom_ex_notes = TextEdit::new("Full depth with controlled 3s eccentric.\nDrive knees over toes smoothly.");
+            }),
+            ("openset-history-step1", |s| {
+                let mut tx = Tx::default();
+                s.open_history_importer(&mut tx);
+                s.load_sample_openset_history(&mut tx);
+            }),
+            ("openset-history-step2", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.open_history_importer(&mut tx);
+                s.load_sample_openset_history(&mut tx);
+                s.parse_openset_history_and_advance(now, &mut tx);
+            }),
+            ("openset-history-step3", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                let _ = s.store.clear_workout_history();
+                s.open_history_importer(&mut tx);
+                s.load_sample_openset_history(&mut tx);
+                s.parse_openset_history_and_advance(now, &mut tx);
+                let ohp_id = if s.catalog.get("seated-db-press").is_some() {
+                    "seated-db-press"
+                } else {
+                    "seated-dumbbell-shoulder-press"
+                };
+                let curl_id = if s.catalog.get("bicep-curl").is_some() {
+                    "bicep-curl"
+                } else {
+                    "dumbbell-bicep-curl"
+                };
+                s.set_history_mapping(
+                    "Incline DB Bench".into(),
+                    Some("incline-db-press".into()),
+                    &mut tx,
+                );
+                s.set_history_mapping("Seated DB OHP".into(), Some(ohp_id.into()), &mut tx);
+                s.set_history_mapping("DB Curl".into(), Some(curl_id.into()), &mut tx);
+                s.go_history_import_step(HistoryImportStep::Preview, &mut tx);
             }),
             ("add-exercise-custom", |s| {
                 let mut tx = Tx::default();
@@ -14256,5 +14469,158 @@ mod tests {
             .discard_active_workout(base_ms + (((t + 2.0) * 1000.0) as i64), &mut tx);
         assert!(!rt.state.include_pre_set_warmups);
         assert_eq!(rt.state.pre_set_warmup_mode, PreSetWarmupMode::SmartPerLift);
+    }
+
+    #[test]
+    fn openset_history_importer_updates_e1rm_and_today_prescriptions_and_dedups_reimport() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::new_in_memory(base_ms);
+        state.store.clear_workout_history().unwrap();
+        state.recompute_plan(base_ms);
+        assert!(state.history.is_empty());
+
+        // Verify at narrow 360x800 viewport for zero overflow
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Open History empty state -> tap Import OpenSet v1 History
+        tap(&mut rt, "history_btn", 0.1);
+        assert!(rt.find("history_empty_import_btn").is_some());
+        tap(&mut rt, "history_empty_import_btn", 0.2);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Source
+            }
+        );
+
+        // Load sample OpenSet v1 history JSON and advance to Step 2
+        tap(&mut rt, "hist_load_sample_btn", 0.3);
+        tap(&mut rt, "hist_parse_btn", 0.4);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Mapping
+            }
+        );
+        assert!(rt.find("hist_mapping_summary").is_some());
+
+        // Map the first unmapped exercise via real tap and remaining via action
+        let ohp_id = if rt.state.catalog.get("seated-db-press").is_some() {
+            "seated-db-press"
+        } else {
+            "seated-dumbbell-shoulder-press"
+        };
+        let curl_id = if rt.state.catalog.get("bicep-curl").is_some() {
+            "bicep-curl"
+        } else {
+            "dumbbell-bicep-curl"
+        };
+        tap(&mut rt, "hist_map_pick_0_0", 0.5);
+        {
+            let mut tx = Tx::default();
+            rt.state.set_history_mapping(
+                "Incline DB Bench".into(),
+                Some("incline-db-press".into()),
+                &mut tx,
+            );
+            rt.state
+                .set_history_mapping("Seated DB OHP".into(), Some(ohp_id.into()), &mut tx);
+            rt.state
+                .set_history_mapping("DB Curl".into(), Some(curl_id.into()), &mut tx);
+        }
+        rt.frame(0.55);
+
+        // Advance to Step 3 Preview -> verify 4 sessions, 19 new sets, 0 duplicates, and top e1RM baselines
+        tap(&mut rt, "hist_to_preview_btn", 0.6);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Preview
+            }
+        );
+        let batch = rt
+            .state
+            .build_history_import_preview()
+            .expect("preview batch built");
+        assert_eq!(batch.preview.sessions_count, 4);
+        assert_eq!(batch.preview.new_sets_count, 19);
+        assert_eq!(batch.preview.duplicate_sets_skipped, 0);
+        assert!(batch.preview.top_e1rms.iter().any(|(id, _, _)| id == "squat"));
+        assert!(rt.find("hist_preview_telemetry").is_some());
+
+        // Commit import -> returns to History with result banner and populates history & e1RMs immediately
+        tap(&mut rt, "hist_commit_btn", 0.7);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        assert!(rt.state.history_import_result.is_some());
+        assert_eq!(rt.state.history.len(), 19);
+        assert!(
+            anyset_engine::best_exercise_e1rm_lb("squat", &rt.state.history)
+                .unwrap_or(0.0)
+                > 330.0
+        );
+        assert!(
+            anyset_engine::best_exercise_e1rm_lb("romanian-deadlift", &rt.state.history)
+                .unwrap_or(0.0)
+                > 270.0
+        );
+        assert!(
+            rt.state
+                .history
+                .iter()
+                .any(|s| s.exercise_id == "rowing-machine" && s.actual_watts == Some(215.0))
+        );
+
+        // Re-import the exact same OpenSet v1 JSON -> 0 new sets, 19 duplicates skipped!
+        let ohp_id = if rt.state.catalog.get("seated-db-press").is_some() {
+            "seated-db-press"
+        } else {
+            "seated-dumbbell-shoulder-press"
+        };
+        let curl_id = if rt.state.catalog.get("bicep-curl").is_some() {
+            "bicep-curl"
+        } else {
+            "dumbbell-bicep-curl"
+        };
+        {
+            let mut tx = Tx::default();
+            rt.state.open_history_importer(&mut tx);
+            rt.state.load_sample_openset_history(&mut tx);
+            rt.state.parse_openset_history_and_advance(base_ms, &mut tx);
+            rt.state.set_history_mapping(
+                "Incline DB Bench".into(),
+                Some("incline-db-press".into()),
+                &mut tx,
+            );
+            rt.state
+                .set_history_mapping("Seated DB OHP".into(), Some(ohp_id.into()), &mut tx);
+            rt.state
+                .set_history_mapping("DB Curl".into(), Some(curl_id.into()), &mut tx);
+            rt.state
+                .go_history_import_step(HistoryImportStep::Preview, &mut tx);
+        }
+        rt.frame(0.8);
+        let re_batch = rt
+            .state
+            .build_history_import_preview()
+            .expect("re-import preview built");
+        assert_eq!(re_batch.preview.new_sets_count, 0);
+        assert_eq!(re_batch.preview.duplicate_sets_skipped, 19);
+        // Zero horizontal overflow at 360dp
+        for el in rt.elements() {
+            if el.key.as_deref().is_some_and(|k| k.starts_with("hist_")) {
+                assert!(
+                    el.rect[0] + el.rect[2] <= 361.0,
+                    "element {:?} overflowed 360dp: {:?}",
+                    el.key,
+                    el.rect
+                );
+            }
+        }
     }
 }

@@ -606,6 +606,144 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Returns the subset of `candidate_ids` already persisted in `workout_sets`.
+    /// Chunked in batches of 400 to stay comfortably under SQLite bind-parameter limits.
+    pub fn existing_set_ids(
+        &self,
+        candidate_ids: &[String],
+    ) -> Result<HashSet<String>, StorageError> {
+        let mut found = HashSet::new();
+        if candidate_ids.is_empty() {
+            return Ok(found);
+        }
+        for chunk in candidate_ids.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("SELECT id FROM workout_sets WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params = rusqlite::params_from_iter(chunk.iter().map(String::as_str));
+            let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+            for id in rows {
+                found.insert(id?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Atomically commits an imported history batch (sessions, blocks, and sets) into local SQLite
+    /// using `INSERT OR IGNORE` so re-importing the same batch is 100% idempotent with zero duplicates.
+    /// Returns `(inserted_sets, skipped_duplicate_sets)`.
+    pub fn import_history_batch(
+        &mut self,
+        sessions: &[WorkoutSession],
+        blocks: &[ExerciseBlock],
+        sets: &[WorkoutSet],
+    ) -> Result<(usize, usize), StorageError> {
+        let tx = self.conn.transaction()?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO workout_sessions
+                 (id, location_id, started_at, ended_at, target_duration_min, recommended_split, chosen_split, include_warmup, include_plyo, include_cardio, include_stretch, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for session in sessions {
+                let rec_split = enum_to_snake(&session.recommended_split)?;
+                let chosen_split = enum_to_snake(&session.chosen_split)?;
+                stmt.execute(params![
+                    session.id,
+                    session.location_id,
+                    session.started_at,
+                    session.ended_at,
+                    session.target_duration_min,
+                    rec_split,
+                    chosen_split,
+                    if session.include_warmup { 1 } else { 0 },
+                    if session.include_plyo { 1 } else { 0 },
+                    if session.include_cardio { 1 } else { 0 },
+                    if session.include_stretch { 1 } else { 0 },
+                    session.status,
+                ])?;
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO exercise_blocks
+                 (id, session_id, block_order, execution_mode, group_label, group_slot, transition_sec, planned_exercise_id, cap_adaptation_json, tempo_cue, burst_target_count, block_time_cap_sec, rest_between_sets_sec, intra_set_rest_sec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            for block in blocks {
+                let execution_mode = enum_to_snake(&block.execution_mode)?;
+                let cap_adaptation_json = match &block.cap_adaptation {
+                    Some(c) => Some(serde_json::to_string(c)?),
+                    None => None,
+                };
+                stmt.execute(params![
+                    block.id,
+                    block.session_id,
+                    block.block_order,
+                    execution_mode,
+                    block.group_label,
+                    block.group_slot,
+                    block.transition_sec,
+                    block.planned_exercise_id,
+                    cap_adaptation_json,
+                    block.tempo_cue,
+                    block.burst_target_count,
+                    block.block_time_cap_sec,
+                    block.rest_between_sets_sec,
+                    block.intra_set_rest_sec,
+                ])?;
+            }
+        }
+
+        let mut inserted_sets = 0usize;
+        let mut skipped_duplicates = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO workout_sets
+                 (id, block_id, exercise_id, set_index, set_kind, target_weight_lb, target_reps_min, target_reps_max, target_rir, actual_weight_lb, actual_reps, actual_rir, target_distance_m, target_duration_sec, target_pace_sec_per_km, actual_distance_m, actual_duration_sec, actual_pace_sec_per_km, actual_watts, actual_calories, actual_rpe, actual_rest_sec, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            )?;
+            for set in sets {
+                let set_kind = enum_to_snake(&set.set_kind)?;
+                let changed = stmt.execute(params![
+                    set.id,
+                    set.block_id,
+                    set.exercise_id,
+                    set.set_index,
+                    set_kind,
+                    set.target_weight_lb,
+                    set.target_reps_min,
+                    set.target_reps_max,
+                    set.target_rir,
+                    set.actual_weight_lb,
+                    set.actual_reps,
+                    set.actual_rir,
+                    set.target_distance_m,
+                    set.target_duration_sec,
+                    set.target_pace_sec_per_km,
+                    set.actual_distance_m,
+                    set.actual_duration_sec,
+                    set.actual_pace_sec_per_km,
+                    set.actual_watts,
+                    set.actual_calories,
+                    set.actual_rpe,
+                    set.actual_rest_sec,
+                    set.completed_at,
+                ])?;
+                if changed > 0 {
+                    inserted_sets += 1;
+                } else {
+                    skipped_duplicates += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((inserted_sets, skipped_duplicates))
+    }
+
     /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
     /// into local SQLite without re-enqueuing them into `local_outbox`.
     ///
@@ -2500,5 +2638,112 @@ mod tests {
 
         store.delete_custom_exercise("custom-pendulum-squat").unwrap();
         assert!(store.list_custom_exercises().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_history_batch_is_idempotent_with_zero_duplicates() {
+        let mut store = LocalStore::open_in_memory("test-client").unwrap();
+        let sess = WorkoutSession {
+            id: "imp-os-sess-1".into(),
+            location_id: "loc-home".into(),
+            started_at: 1_795_000_000,
+            ended_at: Some(1_795_002_700),
+            target_duration_min: 45,
+            recommended_split: SplitKind::Upper,
+            chosen_split: SplitKind::Upper,
+            include_warmup: false,
+            include_plyo: false,
+            include_cardio: false,
+            include_stretch: false,
+            status: "completed".into(),
+        };
+        let blk = ExerciseBlock {
+            id: "imp-os-blk-1".into(),
+            session_id: "imp-os-sess-1".into(),
+            block_order: 0,
+            execution_mode: ExecutionMode::Sequential,
+            group_label: None,
+            group_slot: None,
+            transition_sec: None,
+            planned_exercise_id: "db-bench-press".into(),
+            cap_adaptation: None,
+            tempo_cue: None,
+            burst_target_count: None,
+            block_time_cap_sec: None,
+            rest_between_sets_sec: 120,
+            intra_set_rest_sec: None,
+        };
+        let sets = vec![
+            WorkoutSet {
+                id: "imp-os-set-1".into(),
+                block_id: "imp-os-blk-1".into(),
+                exercise_id: "db-bench-press".into(),
+                set_index: 0,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(140.0),
+                target_reps_min: Some(10),
+                target_reps_max: Some(10),
+                target_rir: Some(2.0),
+                actual_weight_lb: Some(140.0),
+                actual_reps: Some(10),
+                actual_rir: Some(2.0),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: None,
+                completed_at: Some(1_795_000_100),
+            },
+            WorkoutSet {
+                id: "imp-os-set-2".into(),
+                block_id: "imp-os-blk-1".into(),
+                exercise_id: "db-bench-press".into(),
+                set_index: 1,
+                set_kind: SetKind::Working,
+                target_weight_lb: Some(140.0),
+                target_reps_min: Some(9),
+                target_reps_max: Some(9),
+                target_rir: Some(1.0),
+                actual_weight_lb: Some(140.0),
+                actual_reps: Some(9),
+                actual_rir: Some(1.0),
+                target_distance_m: None,
+                target_duration_sec: None,
+                target_pace_sec_per_km: None,
+                actual_distance_m: None,
+                actual_duration_sec: None,
+                actual_pace_sec_per_km: None,
+                actual_watts: None,
+                actual_calories: None,
+                actual_rpe: None,
+                actual_rest_sec: None,
+                completed_at: Some(1_795_000_250),
+            },
+        ];
+
+        assert!(store
+            .existing_set_ids(&["imp-os-set-1".into(), "imp-os-set-2".into()])
+            .unwrap()
+            .is_empty());
+
+        let (ins1, skip1) = store.import_history_batch(&[sess.clone()], &[blk.clone()], &sets).unwrap();
+        assert_eq!((ins1, skip1), (2, 0));
+        assert_eq!(store.list_all_completed_sets().unwrap().len(), 2);
+
+        let existing = store
+            .existing_set_ids(&["imp-os-set-1".into(), "imp-os-set-2".into(), "other".into()])
+            .unwrap();
+        assert_eq!(existing.len(), 2);
+        assert!(existing.contains("imp-os-set-1"));
+        assert!(existing.contains("imp-os-set-2"));
+
+        let (ins2, skip2) = store.import_history_batch(&[sess], &[blk], &sets).unwrap();
+        assert_eq!((ins2, skip2), (0, 2));
+        assert_eq!(store.list_all_completed_sets().unwrap().len(), 2);
     }
 }
