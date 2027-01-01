@@ -314,7 +314,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                     .items_center()
                     .gap(8.0)
                     .child(
-                        text(format!("Ramp {}: {ex_name}", idx + 1))
+                        text(format!("Warm-up {}: {ex_name}", idx + 1))
                             .font(sans(13.0, 600.0))
                             .color(Color::srgb(TEXT_PRIMARY))
                             .grow(1.0)
@@ -332,7 +332,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         let cta_label = if active.warmup_drill_idx + 1 < drills_len {
             "DONE — NEXT DRILL"
         } else if ramps_len > 0 {
-            "START LOAD RAMPS"
+            "START WARM-UP SETS"
         } else {
             "START WORKING SETS"
         };
@@ -454,7 +454,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("WARM-UP · LOAD RAMP")
+                            text("WARM-UP · SETS")
                                 .font(mono(12.0, 700.0))
                                 .color(Color::srgb(SAFETY_ORANGE)),
                         )
@@ -469,7 +469,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(
             text(format!(
-                "RAMP {} OF {}  ·  STEP {current_step_1based} OF {total_steps}",
+                "SET {} OF {}  ·  STEP {current_step_1based} OF {total_steps}",
                 active.warmup_idx + 1,
                 ramps_len
             ))
@@ -522,9 +522,9 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(
             text(if dropped_90_note {
-                "90% ramp omitted automatically — working reps are 15+ under Home Gym cap."
+                "90% warm-up set skipped — working sets are already 15+ reps at the equipment cap."
             } else {
-                "Keep warm-up sets snappy with zero grind; move straight into working sets."
+                "Light, controlled reps — save your effort for the working sets."
             })
             .font(sans(13.0, 400.0))
             .color(Color::srgb(TEXT_SECONDARY))
@@ -536,7 +536,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 "log_warmup_btn",
                 if active.warmup_idx + 1 < ramps_len {
                     format!(
-                        "LOG RAMP {}  —  {} × {}",
+                        "LOG WARM-UP {}  —  {} × {}",
                         active.warmup_idx + 1,
                         format_lb(ramp.display_setting_lb),
                         ramp.reps

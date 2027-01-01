@@ -2298,7 +2298,7 @@ fn rir_help_sheet(insets: SafeInsets) -> El {
                 .child(text("0 RIR  — True muscular failure").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY)))
                 .child(text("1 RIR  — One hard rep left").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY)))
                 .child(text("2 RIR  — Target hypertrophy zone").font(mono(13.0, 600.0)).color(Color::srgb(STATE_READY)))
-                .child(text("3 RIR  — Controlled volume / ramp").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY))),
+                .child(text("3 RIR  — Light / controlled volume").font(mono(13.0, 600.0)).color(Color::srgb(TEXT_PRIMARY))),
         );
     bottom_sheet("rir_help_sheet", "What is RIR?", insets, body)
 }
