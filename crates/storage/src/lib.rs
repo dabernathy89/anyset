@@ -561,6 +561,12 @@ impl LocalStore {
         Ok(op)
     }
 
+    pub fn delete_workout_set(&mut self, set_id: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM workout_sets WHERE id = ?1", params![set_id])?;
+        Ok(())
+    }
+
     /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
     /// into local SQLite without re-enqueuing them into `local_outbox`.
     ///
@@ -2356,5 +2362,45 @@ mod tests {
         let defaults: Vec<&Location> = locs2.iter().filter(|l| l.is_default).collect();
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].id, "loc-a");
+    }
+
+    #[test]
+    fn delete_workout_set_removes_row_from_sqlite() {
+        let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
+
+        let mk_set = |id: &str, idx: u16| WorkoutSet {
+            id: id.into(),
+            block_id: "blk-del".into(),
+            exercise_id: "db-bench-press".into(),
+            set_index: idx,
+            set_kind: SetKind::Working,
+            target_weight_lb: Some(110.0),
+            target_reps_min: Some(10),
+            target_reps_max: Some(12),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(110.0),
+            actual_reps: Some(12),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: None,
+            completed_at: Some(2000 + idx as i64),
+        };
+
+        store.upsert_workout_set(&mk_set("set-a", 0), 2000).unwrap();
+        store.upsert_workout_set(&mk_set("set-b", 1), 2001).unwrap();
+        assert_eq!(store.list_sets_for_block("blk-del").unwrap().len(), 2);
+
+        store.delete_workout_set("set-a").unwrap();
+        let remaining = store.list_sets_for_block("blk-del").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "set-b");
     }
 }
