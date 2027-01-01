@@ -8172,11 +8172,15 @@ fn import_history_sheet(
                                 .get(id)
                                 .map(|e| e.name.as_str())
                                 .unwrap_or(id);
-                            format!("MAPPED → {cname}")
+                            if s.catalog.is_custom(id) {
+                                format!("CUSTOM → {cname}")
+                            } else {
+                                format!("MAPPED → {cname}")
+                            }
                         } else if is_skipped {
                             "SKIPPED".to_string()
                         } else {
-                            "PICK MATCH OR SKIP".to_string()
+                            "PICK MATCH, CREATE CUSTOM, OR SKIP".to_string()
                         };
                         let status_col = if mapped_id.is_some() {
                             STATE_READY
@@ -8271,6 +8275,34 @@ fn import_history_sheet(
                                 }),
                             );
                         }
+
+                        let custom_mapped_name = mapped_id
+                            .filter(|id| s.catalog.is_custom(id))
+                            .and_then(|id| s.catalog.get(id))
+                            .map(|e| e.name.clone());
+                        let raw_for_custom = raw_name.clone();
+                        card = card.child(
+                            keycap(
+                                format!("hist_map_custom_{i}"),
+                                match &custom_mapped_name {
+                                    Some(cname) => format!("✓ Custom: {cname}"),
+                                    None => "+ Create Custom Exercise".to_string(),
+                                },
+                                custom_mapped_name.is_some(),
+                                44.0,
+                            )
+                            .w_full()
+                            .px(10.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_new_custom_exercise(
+                                    Some(raw_for_custom.clone()),
+                                    crate::app::CustomEditorReturn::HistoryImport {
+                                        raw_name: raw_for_custom.clone(),
+                                    },
+                                    tx,
+                                );
+                            }),
+                        );
                         scroll_body = scroll_body.child(card);
                     }
                 }

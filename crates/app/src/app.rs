@@ -182,10 +182,11 @@ pub enum InfoReturn {
     AddExercise(AddExerciseTarget),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CustomEditorReturn {
     Catalog,
     AddExercise(AddExerciseTarget),
+    HistoryImport { raw_name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6449,6 +6450,9 @@ impl State {
                 CustomEditorReturn::AddExercise(target) => {
                     Overlay::AddExercisePicker { target: *target }
                 }
+                CustomEditorReturn::HistoryImport { .. } => Overlay::ImportHistory {
+                    step: HistoryImportStep::Mapping,
+                },
             },
             Overlay::ConfirmDeleteCustomExercise { exercise_id } => {
                 Overlay::CustomExerciseEditor {
@@ -6630,7 +6634,7 @@ impl State {
             Overlay::CustomExerciseEditor {
                 editing_id,
                 return_to,
-            } => (editing_id.clone(), *return_to),
+            } => (editing_id.clone(), return_to.clone()),
             _ => (None, CustomEditorReturn::Catalog),
         };
 
@@ -6719,6 +6723,7 @@ impl State {
             tx.haptic(Haptic::Notify(HapticOutcome::Error));
             return;
         }
+        let saved_id = spec.id.clone();
         let saved_name_lower = spec.name.to_lowercase();
         let saved_available = anyset_engine::exercise_available(&spec, &self.location_equipment);
         self.catalog.upsert_custom(spec);
@@ -6735,6 +6740,13 @@ impl State {
                     self.add_exercise_search = TextEdit::default();
                 }
                 Overlay::AddExercisePicker { target }
+            }
+            CustomEditorReturn::HistoryImport { raw_name } => {
+                self.history_import_overrides
+                    .insert(raw_name, Some(saved_id));
+                Overlay::ImportHistory {
+                    step: HistoryImportStep::Mapping,
+                }
             }
         };
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
@@ -14711,5 +14723,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn openset_history_importer_creates_custom_exercise_inline_and_auto_maps() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut state = State::new_in_memory(base_ms);
+        state.store.clear_workout_history().unwrap();
+        state.recompute_plan(base_ms);
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let custom_json = r#"{
+          "openset_version": "1.0",
+          "type": "history",
+          "sessions": [
+            {
+              "name": "Legs",
+              "started_at": "2026-12-20T09:00:00Z",
+              "blocks": [
+                {
+                  "execution_mode": "SEQUENTIAL",
+                  "sets": [
+                    { "exercise_id": "Pendulum Squat", "load_lb": 225, "reps": 8, "rir": 1 },
+                    { "exercise_id": "Pendulum Squat", "load_lb": 225, "reps": 8, "rir": 0 }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"#;
+
+        // Open importer from empty History, paste JSON with novel exercise, advance to Step 2
+        tap(&mut rt, "history_btn", 0.1);
+        tap(&mut rt, "history_empty_import_btn", 0.15);
+        rt.state.history_import_input = TextEdit::new(custom_json);
+        tap(&mut rt, "hist_parse_btn", 0.2);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Mapping
+            }
+        );
+
+        // Tapping + Create Custom Exercise opens the Custom Exercise editor pre-filled with the imported name
+        tap(&mut rt, "hist_map_custom_0", 0.3);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::CustomExerciseEditor {
+                editing_id: None,
+                return_to: CustomEditorReturn::HistoryImport {
+                    raw_name: "Pendulum Squat".into(),
+                },
+            }
+        );
+        assert_eq!(rt.state.custom_ex_name.text, "Pendulum Squat");
+
+        // Closing the editor without saving returns cleanly to Step 2 without losing parsed import state
+        tap(&mut rt, "overlay_close_btn", 0.4);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Mapping
+            }
+        );
+        assert!(rt.state.history_import_parsed.is_some());
+
+        // Re-open + Create Custom Exercise, pick Quads, and save -> auto-maps and returns to Step 2
+        tap(&mut rt, "hist_map_custom_0", 0.5);
+        rt.state.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+        rt.state.custom_ex_pattern = MovementPattern::Squat;
+        rt.state.custom_ex_equipment = "leg_press".into();
+        tap(&mut rt, "custom_ex_save_btn", 0.6);
+
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::ImportHistory {
+                step: HistoryImportStep::Mapping
+            }
+        );
+        assert_eq!(
+            rt.state.history_import_overrides.get("Pendulum Squat"),
+            Some(&Some("custom-pendulum-squat".into()))
+        );
+        assert!(rt.state.catalog.is_custom("custom-pendulum-squat"));
+
+        // Advance to Step 3 Preview -> Pendulum Squat shows computed e1RM -> commit import
+        tap(&mut rt, "hist_to_preview_btn", 0.7);
+        let batch = rt
+            .state
+            .build_history_import_preview()
+            .expect("preview built");
+        assert_eq!(batch.preview.new_sets_count, 2);
+        assert!(
+            batch
+                .preview
+                .top_e1rms
+                .iter()
+                .any(|(id, name, _)| id == "custom-pendulum-squat" && name == "Pendulum Squat")
+        );
+
+        tap(&mut rt, "hist_commit_btn", 0.8);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        assert_eq!(rt.state.history.len(), 2);
+        assert!(
+            rt.state
+                .history
+                .iter()
+                .all(|s| s.exercise_id == "custom-pendulum-squat")
+        );
+
+        // Re-parsing the same JSON now auto-matches "Pendulum Squat" as an exact match against the custom exercise
+        let reparsed = parse_openset_history_json(custom_json, &rt.state.catalog, base_ms / 1000)
+            .expect("reparsed");
+        let (exact_n, needs_n, _) = reparsed.mapping_counts(&HashMap::new());
+        assert_eq!(exact_n, 1);
+        assert_eq!(needs_n, 0);
     }
 }
