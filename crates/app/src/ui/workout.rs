@@ -459,7 +459,6 @@ fn conditioning_station_body(
     let eq = spec.map(|e| e.primary_equipment.as_str()).unwrap_or("");
     let is_loaded = is_loaded_conditioning_equipment(eq);
     let is_erg = is_erg_equipment(eq);
-    let is_500m_erg = matches!(eq, "ski_erg" | "rower");
     let b_idx = active.block_idx;
 
     let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
@@ -470,25 +469,10 @@ fn conditioning_station_body(
         base_mode_tag.to_string()
     };
 
-    let pace_text = if blk.execution_mode == ExecutionMode::Interval {
-        if active.input_distance_m > 0.0 {
-            format!("{}m target", format_lb(active.input_distance_m))
-        } else {
-            format!("RPE {:.1}", active.input_rpe)
-        }
-    } else if active.input_distance_m > 0.0 && elapsed_sec > 0 {
-        let unit_dist = if is_500m_erg { 500.0 } else { 1000.0 };
-        let sec_per_unit =
-            ((elapsed_sec as f32) * (unit_dist / active.input_distance_m)).round() as i64;
-        format!(
-            "{} {}",
-            format_mmss(sec_per_unit),
-            if is_500m_erg { "/500m" } else { "/km" }
-        )
-    } else if active.input_distance_m > 0.0 {
+    let distance_target_label = if active.input_distance_m > 0.0 {
         format!("{}m target", format_lb(active.input_distance_m))
     } else {
-        format!("RPE {:.1}", active.input_rpe)
+        String::new()
     };
 
     // Mode-specific timer band state
@@ -597,7 +581,7 @@ fn conditioning_station_body(
                 } else {
                     SAFETY_ORANGE
                 },
-                pace_text,
+                distance_target_label,
                 STATE_READY,
                 format_mmss(rem_sec),
                 format!("LOG INT {} → REST", blk.current_round),
@@ -611,7 +595,7 @@ fn conditioning_station_body(
             SAFETY_ORANGE,
             mode_tag,
             SAFETY_ORANGE,
-            pace_text,
+            distance_target_label,
             STATE_READY,
             format_mmss(elapsed_sec),
             format!("LAP / COMPLETE STATION {}", blk.current_round),
@@ -662,6 +646,28 @@ fn conditioning_station_body(
         )
         .child(header_actions);
 
+    let mut band_header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(band_left_label)
+                .font(mono(12.0, 700.0))
+                .color(Color::srgb(band_left_color))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if !band_right_label.is_empty() {
+        band_header = band_header.child(
+            text(band_right_label)
+                .key("cond_band_right")
+                .font(mono(13.0, 700.0))
+                .color(Color::srgb(band_right_color)),
+        );
+    }
+
     let mut stopwatch_band = col()
         .w_full()
         .px(14.0)
@@ -670,26 +676,7 @@ fn conditioning_station_body(
         .radius(10.0)
         .fill(Color::srgb(BG_RECESS))
         .border_sides([3.0, 1.0, 1.0, 1.0], Color::srgb(band_border))
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(band_left_label)
-                        .font(mono(12.0, 700.0))
-                        .color(Color::srgb(band_left_color))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    text(band_right_label)
-                        .font(mono(13.0, 700.0))
-                        .color(Color::srgb(band_right_color)),
-                ),
-        )
+        .child(band_header)
         .child(
             text(hero_timer_str)
                 .font(mono(78.0, 700.0))
