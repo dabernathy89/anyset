@@ -8,14 +8,16 @@ pub mod recovery;
 
 pub use planner::{
     BlockRole, HARD_SESSION_MUSCLE_CAP, PlanRequest, PlannedBlock, PlannedWorkout, SwapCandidate,
-    WarmupMobilityDrill, build_reason_summary, effective_session_muscle_cap, exercise_available,
-    per_session_muscle_cap, plan_workout, prescribe_for_history, rank_similar_swaps,
-    recommend_split,
+    WarmupMobilityDrill, assign_pre_set_warmups, build_reason_summary,
+    compute_slot_pre_set_warmups, effective_session_muscle_cap, estimate_pre_set_warmup_min,
+    exercise_available, per_session_muscle_cap, plan_workout, prescribe_for_history,
+    rank_similar_swaps, recommend_split,
 };
 pub use prescription::{
     HIGH_REP_TEMPO_MIN_REPS, PrescribedExercise, TempoPhases, WarmupRampSet,
-    automatic_tempo_for_exercise, calculate_warmup_ramp, display_to_total_load,
-    format_tempo_cue_readable, parse_tempo_cue, prescribe_exercise, total_to_display_setting,
+    automatic_tempo_for_exercise, calculate_feeler_warmup, calculate_warmup_ramp,
+    display_to_total_load, format_tempo_cue_readable, parse_tempo_cue, prescribe_exercise,
+    total_to_display_setting,
 };
 pub use recovery::{
     ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
@@ -32,8 +34,8 @@ mod tests {
     use anyset_catalog::ExerciseCatalog;
     use anyset_domain::{
         AutoPickTier, BandSpec, BandUses, CapStrategy, EquipmentConstraint, ExerciseCategory,
-        ExercisePreference, LocationEquipment, MovementPattern, MuscleGroup, MuscleTarget,
-        PulleyRatio, SetKind, SplitKind, WorkoutSet,
+        ExercisePreference, ExecutionMode, LocationEquipment, MovementPattern, MuscleGroup,
+        MuscleTarget, PreSetWarmupMode, PulleyRatio, SetKind, SplitKind, WorkoutSet,
     };
     use proptest::prelude::*;
 
@@ -262,6 +264,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: true,
@@ -516,6 +520,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Lower),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: true,
                 include_cardio: true,
                 include_stretch: false,
@@ -560,6 +566,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Conditioning),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -611,6 +619,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: true,
                 include_cardio: false,
                 include_stretch: false,
@@ -638,6 +648,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Lower),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: true,
                 include_cardio: false,
                 include_stretch: false,
@@ -680,6 +692,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: true,
@@ -729,6 +743,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -751,6 +767,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -773,6 +791,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1408,6 +1428,8 @@ mod tests {
                     target_duration_min: 75,
                     split_override: Some(split),
                     include_warmup: false,
+                    include_pre_set_warmups: false,
+                    pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                     include_plyo: false,
                     include_cardio: false,
                     include_stretch: false,
@@ -1459,6 +1481,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1494,6 +1518,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1540,6 +1566,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1649,6 +1677,8 @@ mod tests {
                 target_duration_min: 75,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1683,6 +1713,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1713,6 +1745,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1767,6 +1801,8 @@ mod tests {
                         target_duration_min: duration,
                         split_override: Some(split),
                         include_warmup: true,
+                        include_pre_set_warmups: false,
+                        pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                         include_plyo: false,
                         include_cardio: false,
                         include_stretch: true,
@@ -1814,6 +1850,8 @@ mod tests {
                 target_duration_min: 90,
                 split_override: Some(SplitKind::ArmsDelts),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1856,6 +1894,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Conditioning),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -1920,6 +1960,8 @@ mod tests {
                         target_duration_min: duration,
                         split_override: Some(SplitKind::Push),
                         include_warmup: true,
+                        include_pre_set_warmups: false,
+                        pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                         include_plyo: false,
                         include_cardio: false,
                         include_stretch: false,
@@ -2030,6 +2072,8 @@ mod tests {
                 target_duration_min: 75,
                 split_override: Some(SplitKind::Push),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -2082,6 +2126,8 @@ mod tests {
                 target_duration_min: 60,
                 split_override: Some(SplitKind::Upper),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: true,
@@ -2151,6 +2197,8 @@ mod tests {
                     target_duration_min: duration,
                     split_override: Some(split),
                     include_warmup: true,
+                    include_pre_set_warmups: false,
+                    pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                     include_plyo: false,
                     include_cardio: false,
                     include_stretch: true,
@@ -2424,6 +2472,8 @@ mod tests {
                 target_duration_min: 90,
                 split_override: Some(SplitKind::ArmsDelts),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: true,
@@ -2469,6 +2519,8 @@ mod tests {
                 target_duration_min: 90,
                 split_override: Some(SplitKind::ChestBack),
                 include_warmup: true,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: true,
@@ -2526,6 +2578,8 @@ mod tests {
                     target_duration_min: 45,
                     split_override: Some(split),
                     include_warmup: true,
+                    include_pre_set_warmups: false,
+                    pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                     include_plyo: false,
                     include_cardio: false,
                     include_stretch: true,
@@ -2681,6 +2735,8 @@ mod tests {
                 target_duration_min: 45,
                 split_override: Some(SplitKind::Push),
                 include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
                 include_plyo: false,
                 include_cardio: false,
                 include_stretch: false,
@@ -2702,5 +2758,304 @@ mod tests {
                 .all(|e| e.tempo_cue.is_none()),
             "plan should suppress all tempo cues when global setting is off"
         );
+    }
+
+    fn pre_set_warmup_catalog() -> ExerciseCatalog {
+        use anyset_domain::{ExerciseSpec, LoadDisplayMode, MuscleContribution};
+        let mc = |muscle, weight| MuscleContribution { muscle, weight };
+        let mk = |id: &str,
+                  name: &str,
+                  pattern: MovementPattern,
+                  is_compound: bool,
+                  warmup_eligible: bool,
+                  muscles: Vec<MuscleContribution>| ExerciseSpec {
+            id: id.into(),
+            name: name.into(),
+            category: ExerciseCategory::Strength,
+            pattern,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::PerHandPair,
+            primary_equipment: "dumbbell_pair".into(),
+            extra_equipment: vec![],
+            muscles,
+            cap_escalation_chain: vec![],
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 120,
+            fatigue_cost: 1.0,
+            warmup_eligible,
+            instructions: vec![],
+            tips: vec![],
+            image_start: None,
+            image_peak: None,
+        };
+        ExerciseCatalog::from_specs(vec![
+            mk(
+                "db-bench-press",
+                "DB Bench Press",
+                MovementPattern::HorizontalPush,
+                true,
+                true,
+                vec![
+                    mc(MuscleGroup::Chest, 1.0),
+                    mc(MuscleGroup::FrontDelts, 0.5),
+                    mc(MuscleGroup::Triceps, 0.5),
+                ],
+            ),
+            mk(
+                "incline-db-press",
+                "Incline DB Press",
+                MovementPattern::HorizontalPush,
+                true,
+                true,
+                vec![
+                    mc(MuscleGroup::Chest, 1.0),
+                    mc(MuscleGroup::FrontDelts, 0.5),
+                    mc(MuscleGroup::Triceps, 0.5),
+                ],
+            ),
+            mk(
+                "one-arm-dumbbell-row",
+                "One-Arm DB Row",
+                MovementPattern::HorizontalPull,
+                true,
+                true,
+                vec![
+                    mc(MuscleGroup::UpperBack, 1.0),
+                    mc(MuscleGroup::Lats, 1.0),
+                    mc(MuscleGroup::Biceps, 0.5),
+                ],
+            ),
+            mk(
+                "db-lateral-raise",
+                "DB Lateral Raise",
+                MovementPattern::LateralRaise,
+                false,
+                false,
+                vec![mc(MuscleGroup::SideDelts, 1.0)],
+            ),
+        ])
+    }
+
+    #[test]
+    fn pre_set_warmups_smart_per_lift_vs_per_movement_pattern() {
+        let cat = pre_set_warmup_catalog();
+        let home = home_gym_equipment();
+
+        let mk_block = |ex_id: &str, working_lb: f32, reps_min: u16| PlannedBlock {
+            execution_mode: ExecutionMode::Sequential,
+            role: BlockRole::Main,
+            group_label: None,
+            exercises: vec![PrescribedExercise {
+                exercise_id: ex_id.to_string(),
+                display_setting_lb: working_lb,
+                total_load_lb: working_lb * 2.0,
+                reps_min,
+                reps_max: reps_min + 2,
+                target_rir: 2.0,
+                cap_adaptation: None,
+                use_myo_reps: false,
+                suggested_band_boost_lb: None,
+                tempo_cue: None,
+                working_e1rm_lb: None,
+                all_time_pr_lb: None,
+                reacclimation_pct: None,
+                progression_cue: None,
+                warmup_sets: Vec::new(),
+            }],
+            sets: 3,
+            rest_between_sets_sec: 120,
+            block_time_cap_sec: None,
+            work_interval_sec: None,
+        };
+
+        // Sequence:
+        // 0: Flat DB Press (HorizontalPush, Chest primary, FrontDelts/Triceps secondary) -> cold compound
+        // 1: Incline DB Press (HorizontalPush, Chest primary) -> same pattern + already warm muscle
+        // 2: One-Arm DB Row (HorizontalPull, UpperBack/Lats primary) -> new pattern + cold muscle
+        // 3: DB Lateral Raise (Isolation, SideDelts primary) -> cold isolation
+        let mut smart_blocks = vec![
+            mk_block("db-bench-press", 55.0, 10),
+            mk_block("incline-db-press", 45.0, 10),
+            mk_block("one-arm-dumbbell-row", 55.0, 10),
+            mk_block("db-lateral-raise", 20.0, 12),
+        ];
+
+        let smart_min = assign_pre_set_warmups(
+            &cat,
+            &home,
+            &mut smart_blocks,
+            PreSetWarmupMode::SmartPerLift,
+        );
+        assert!(smart_min > 0);
+        // Block 0 (cold compound): full 3-set ramp (50%, 75%, 90%)
+        assert_eq!(smart_blocks[0].exercises[0].warmup_sets.len(), 3);
+        // Block 1 (already warm primary muscle): 1 feeler set (~65% x 5)
+        assert_eq!(smart_blocks[1].exercises[0].warmup_sets.len(), 1);
+        assert_eq!(smart_blocks[1].exercises[0].warmup_sets[0].reps, 5);
+        // Block 2 (cold compound in a new muscle group): full 3-set ramp
+        assert_eq!(smart_blocks[2].exercises[0].warmup_sets.len(), 3);
+        // Block 3 (isolation): 1 feeler set
+        assert_eq!(smart_blocks[3].exercises[0].warmup_sets.len(), 1);
+        assert_eq!(smart_blocks[3].exercises[0].warmup_sets[0].reps, 5);
+
+        // Same sequence under PerMovementPattern:
+        let mut pattern_blocks = vec![
+            mk_block("db-bench-press", 55.0, 10),
+            mk_block("incline-db-press", 45.0, 10),
+            mk_block("one-arm-dumbbell-row", 55.0, 10),
+            mk_block("db-lateral-raise", 20.0, 12),
+        ];
+        let pattern_min = assign_pre_set_warmups(
+            &cat,
+            &home,
+            &mut pattern_blocks,
+            PreSetWarmupMode::PerMovementPattern,
+        );
+        assert!(pattern_min > 0);
+        // Block 0: first HorizontalPush compound -> full ramp
+        assert_eq!(pattern_blocks[0].exercises[0].warmup_sets.len(), 3);
+        // Block 1: second HorizontalPush -> NONE
+        assert!(pattern_blocks[1].exercises[0].warmup_sets.is_empty());
+        // Block 2: first HorizontalPull compound -> full ramp
+        assert_eq!(pattern_blocks[2].exercises[0].warmup_sets.len(), 3);
+        // Block 3: isolation -> NONE
+        assert!(pattern_blocks[3].exercises[0].warmup_sets.is_empty());
+    }
+
+    #[test]
+    fn pre_set_warmups_avoid_double_ramping_with_pre_workout_warmup() {
+        let cat = pre_set_warmup_catalog();
+        let home = home_gym_equipment();
+        let now = 1_798_500_000;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let rec = compute_recovery(&cat, &targets, &[], now);
+        let prefs = HashMap::new();
+
+        // Both pre-workout warmup AND pre-set warmups enabled:
+        // opening lift ramp moves to Block 0 so it is never performed twice.
+        let plan_both = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: true,
+                include_pre_set_warmups: true,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &prefs,
+                include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        assert!(
+            plan_both.warmup_ramp.is_empty(),
+            "session warmup_ramp must be empty when pre-set warmups handle the opening lift"
+        );
+        assert_eq!(plan_both.warmup_min, 3);
+        assert!(plan_both.pre_set_warmup_min > 0);
+        assert!(
+            !plan_both.blocks[0].exercises[0].warmup_sets.is_empty(),
+            "first main lift should have per-lift warm-up sets"
+        );
+
+        // Pre-workout warmup OFF, pre-set warmups ON:
+        let plan_preset_only = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &[],
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Upper),
+                include_warmup: false,
+                include_pre_set_warmups: true,
+                pre_set_warmup_mode: PreSetWarmupMode::PerMovementPattern,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &prefs,
+                include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        assert_eq!(plan_preset_only.warmup_min, 0);
+        assert!(plan_preset_only.warmup_drills.is_empty());
+        assert!(plan_preset_only.warmup_ramp.is_empty());
+        assert!(plan_preset_only.pre_set_warmup_min > 0);
+        assert!(!plan_preset_only.blocks[0].exercises[0].warmup_sets.is_empty());
+    }
+
+    #[test]
+    fn pre_set_warmups_superset_antagonists_both_get_full_ramps_when_cold() {
+        let cat = pre_set_warmup_catalog();
+        let home = home_gym_equipment();
+
+        let mk_slot = |ex_id: &str, working_lb: f32| PrescribedExercise {
+            exercise_id: ex_id.to_string(),
+            display_setting_lb: working_lb,
+            total_load_lb: working_lb * 2.0,
+            reps_min: 10,
+            reps_max: 12,
+            target_rir: 2.0,
+            cap_adaptation: None,
+            use_myo_reps: false,
+            suggested_band_boost_lb: None,
+            tempo_cue: None,
+            working_e1rm_lb: None,
+            all_time_pr_lb: None,
+            reacclimation_pct: None,
+            progression_cue: None,
+            warmup_sets: Vec::new(),
+        };
+
+        let mut blocks = vec![PlannedBlock {
+            execution_mode: ExecutionMode::Superset,
+            role: BlockRole::Main,
+            group_label: Some("A".to_string()),
+            exercises: vec![
+                mk_slot("db-bench-press", 55.0),
+                mk_slot("one-arm-dumbbell-row", 55.0),
+            ],
+            sets: 3,
+            rest_between_sets_sec: 90,
+            block_time_cap_sec: None,
+            work_interval_sec: None,
+        }];
+
+        assign_pre_set_warmups(&cat, &home, &mut blocks, PreSetWarmupMode::SmartPerLift);
+        assert_eq!(blocks[0].exercises[0].warmup_sets.len(), 3);
+        assert_eq!(blocks[0].exercises[1].warmup_sets.len(), 3);
+
+        assign_pre_set_warmups(
+            &cat,
+            &home,
+            &mut blocks,
+            PreSetWarmupMode::PerMovementPattern,
+        );
+        assert_eq!(blocks[0].exercises[0].warmup_sets.len(), 3);
+        assert_eq!(blocks[0].exercises[1].warmup_sets.len(), 3);
     }
 }

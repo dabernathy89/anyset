@@ -5,7 +5,7 @@
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{
     EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, LoadDisplayMode,
-    MovementPattern, MuscleGroup, MuscleTarget, SetKind,
+    MovementPattern, MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind,
 };
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
@@ -5418,6 +5418,93 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
         );
     }
 
+    let mut pre_set_mode_row = row().w_full().gap(6.0);
+    for (mode, key, label) in [
+        (
+            PreSetWarmupMode::SmartPerLift,
+            "pref_pre_set_warmup_smart",
+            "Smart Per-Lift",
+        ),
+        (
+            PreSetWarmupMode::PerMovementPattern,
+            "pref_pre_set_warmup_pattern",
+            "Per Pattern",
+        ),
+    ] {
+        let active = s.default_pre_set_warmup_mode == mode;
+        pre_set_mode_row = pre_set_mode_row.child(
+            keycap(key, label, active, 48.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_default_pre_set_warmup_mode(mode, now_ms, tx);
+                }),
+        );
+    }
+
+    let info_open = s.show_pre_set_warmup_style_info;
+    let mut pre_set_style_block = col()
+        .w_full()
+        .pt(8.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER_HAIRLINE))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text("Pre-Set Warm-up Style")
+                        .font(sans(14.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY)),
+                )
+                .child(
+                    el().key("pref_pre_set_warmup_style_info")
+                        .role("button")
+                        .label("Explain pre-set warm-up styles")
+                        .focusable(true)
+                        .w(28.0)
+                        .h(28.0)
+                        .center()
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.toggle_pre_set_warmup_style_info(tx);
+                        })
+                        .child(icon(&ICON_INFO, 16.0).color(Color::srgb(if info_open {
+                            SAFETY_ORANGE
+                        } else {
+                            TEXT_SECONDARY
+                        }))),
+                ),
+        )
+        .child(pre_set_mode_row);
+
+    if info_open {
+        pre_set_style_block = pre_set_style_block.child(
+            col()
+                .key("pre_set_warmup_style_info_card")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_SLAB))
+                .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                .child(
+                    text("Smart Per-Lift: Full warm-up sets for cold compounds, and 1 quick feeler set for isolations or muscles already warm from earlier in the workout.")
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    text("Per Pattern: Full warm-up sets only before the first compound of each new movement pattern, skipping follow-up lifts and isolations.")
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                ),
+        );
+    }
+
     col()
         .key("training_preferences_section")
         .w_full()
@@ -5486,6 +5573,14 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
             s.show_high_rep_tempo_cues,
             move |st: &mut State, tx: &mut Tx| st.toggle_show_high_rep_tempo_cues(now_ms, tx),
         ))
+        .child(pref_toggle_row(
+            "pref_pre_set_warmups_toggle",
+            "Pre-Set Warm-ups",
+            "Warm-up sets before lifts (separate from pre-workout warm-up)",
+            s.default_pre_set_warmups,
+            move |st: &mut State, tx: &mut Tx| st.toggle_default_pre_set_warmups(now_ms, tx),
+        ))
+        .child(pre_set_style_block)
         .child(pref_toggle_row(
             "pref_advanced_lifts_toggle",
             "Advanced Lifts in Auto-Picks",

@@ -1,6 +1,6 @@
 //! Today Launchpad — "Recommend, Never Force" (DESIGN.md §6.D).
 
-use anyset_domain::{ExecutionMode, MuscleGroup, SplitKind};
+use anyset_domain::{ExecutionMode, MuscleGroup, PreSetWarmupMode, SplitKind};
 use anyset_engine::BlockRole;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -437,6 +437,12 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             };
 
             let has_cap_note = cap_note.is_some();
+            let warmup_suffix = if ex.warmup_sets.is_empty() {
+                String::new()
+            } else {
+                format!(" · +{} warm-up", ex.warmup_sets.len())
+            };
+            let detail_line = format!("{}{warmup_suffix}", cap_note.unwrap_or(target));
             let row_el = row()
                 .key(format!("plan_ex_{b_idx}_{s_idx}"))
                 .w_full()
@@ -462,7 +468,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                                 .wrap(),
                         )
                         .child(
-                            text(cap_note.unwrap_or(target))
+                            text(detail_line)
                                 .font(mono(12.0, 500.0))
                                 .color(Color::srgb(if has_cap_note {
                                     SAFETY_ORANGE
@@ -570,7 +576,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let warmup_sub = if s.include_warmup {
-        format!("{}m", s.plan.warmup_min.max(6))
+        let min_floor = if s.include_pre_set_warmups { 3 } else { 6 };
+        format!("{}m", s.plan.warmup_min.max(min_floor))
     } else {
         "OFF".to_string()
     };
@@ -598,27 +605,129 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         "OFF".to_string()
     };
 
-    let mut toggles = col().w_full().gap(4.0).child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .child(
-                toggle_cap("toggle_warmup", "Warm-up", warmup_sub, s.include_warmup)
-                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_warmup(now_ms, tx)),
-            )
-            .child(
-                toggle_cap("toggle_plyo", "Plyo", plyo_sub, s.include_plyo)
-                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_plyo(now_ms, tx)),
-            )
-            .child(
-                toggle_cap("toggle_cardio", "Cardio", cardio_sub, s.include_cardio)
-                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_cardio(now_ms, tx)),
-            )
-            .child(
-                toggle_cap("toggle_stretch", "Stretch", stretch_sub, s.include_stretch)
-                    .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_stretch(now_ms, tx)),
+    let pre_set_warmup_count: usize = s
+        .plan
+        .blocks
+        .iter()
+        .flat_map(|b| b.exercises.iter())
+        .map(|e| e.warmup_sets.len())
+        .sum();
+    let pre_set_sub = if s.include_pre_set_warmups {
+        let sets_word = if pre_set_warmup_count == 1 {
+            "set"
+        } else {
+            "sets"
+        };
+        if s.plan.pre_set_warmup_min > 0 {
+            format!("{pre_set_warmup_count} {sets_word} · {}m", s.plan.pre_set_warmup_min)
+        } else {
+            "ON".to_string()
+        }
+    } else {
+        "OFF".to_string()
+    };
+    let pre_set_fill = if s.include_pre_set_warmups {
+        BG_KEYCAP_PRESSED
+    } else {
+        BG_KEYCAP
+    };
+    let pre_set_border = if s.include_pre_set_warmups {
+        SAFETY_ORANGE
+    } else {
+        KEYCAP_LIP
+    };
+    let pre_set_lip = if s.include_pre_set_warmups { 1.0 } else { 3.0 };
+
+    let mut toggles = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    toggle_cap("toggle_warmup", "Warm-up", warmup_sub, s.include_warmup)
+                        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_warmup(now_ms, tx)),
+                )
+                .child(
+                    toggle_cap("toggle_plyo", "Plyo", plyo_sub, s.include_plyo)
+                        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_plyo(now_ms, tx)),
+                )
+                .child(
+                    toggle_cap("toggle_cardio", "Cardio", cardio_sub, s.include_cardio)
+                        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_cardio(now_ms, tx)),
+                )
+                .child(
+                    toggle_cap("toggle_stretch", "Stretch", stretch_sub, s.include_stretch)
+                        .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_stretch(now_ms, tx)),
+                ),
+        )
+        .child(
+            row()
+                .key("toggle_pre_set_warmups")
+                .role("button")
+                .label(format!("Pre-Set Warm-ups {pre_set_sub}"))
+                .focusable(true)
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .radius(6.0)
+                .fill(Color::srgb(pre_set_fill))
+                .border_sides(
+                    [1.0, 1.0, pre_set_lip, 1.0],
+                    Color::srgb(pre_set_border),
+                )
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.toggle_pre_set_warmups(now_ms, tx))
+                .child(
+                    text("Pre-Set Warm-ups")
+                        .font(sans(12.0, 700.0))
+                        .color(Color::srgb(if s.include_pre_set_warmups {
+                            SAFETY_ORANGE
+                        } else {
+                            TEXT_PRIMARY
+                        })),
+                )
+                .child(
+                    text(pre_set_sub)
+                        .font(mono(11.0, 700.0))
+                        .color(Color::srgb(if s.include_pre_set_warmups {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        })),
+                ),
+        );
+
+    if s.include_pre_set_warmups {
+        let mut mode_row = row().key("today_pre_set_warmup_modes").w_full().gap(6.0);
+        for (mode, key, label) in [
+            (
+                PreSetWarmupMode::SmartPerLift,
+                "today_preset_warmup_smart",
+                "Smart Per-Lift",
             ),
-    );
+            (
+                PreSetWarmupMode::PerMovementPattern,
+                "today_preset_warmup_pattern",
+                "Per Pattern",
+            ),
+        ] {
+            let active = s.pre_set_warmup_mode == mode;
+            mode_row = mode_row.child(
+                keycap(key, label, active, 42.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.set_workout_pre_set_warmup_mode(mode, now_ms, tx);
+                    }),
+            );
+        }
+        toggles = toggles.child(mode_row);
+    }
 
     if let Some(note) = &s.plan.plyo_note {
         toggles = toggles.child(
@@ -696,6 +805,7 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                 let rem_sec = (active.rest_duration_sec - rest_elapsed).max(0);
                 Some((format!("PAUSE {rem_sec}s"), SOLAR_YELLOW))
             }
+            WorkoutPhase::WarmupSet => Some(("WARM-UP".to_string(), SAFETY_ORANGE)),
             WorkoutPhase::ActiveSet => None,
         };
 
