@@ -7,7 +7,6 @@ use anyset_domain::{
     EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, MuscleGroup,
     MuscleTarget, SetKind,
 };
-use anyset_engine::format_tempo_cue_readable;
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
@@ -1066,50 +1065,6 @@ fn info_sheet(
                 );
             }
             body = body.child(cap_box);
-        }
-    }
-
-    // Tempo Cue selector (available whenever viewing an active/planned block slot)
-    if let (Some(b_idx), Some(s_idx)) = (block_idx, slot_idx) {
-        if prescribed.is_some() {
-            let current_tempo = prescribed.and_then(|p| p.tempo_cue.as_deref());
-            let mut tempo_row = row().w_full().gap(6.0);
-            for (opt_key, label, value) in [
-                ("tempo_opt_none", "None", None),
-                ("tempo_opt_3110", "3-1-1-0", Some("3-1-1-0")),
-                ("tempo_opt_3010", "3-0-1-0", Some("3-0-1-0")),
-                ("tempo_opt_4110", "4-1-1-0", Some("4-1-1-0")),
-            ] {
-                let selected = current_tempo == value;
-                let owned = value.map(str::to_string);
-                tempo_row = tempo_row.child(
-                    keycap(opt_key, label, selected, 48.0)
-                        .px(6.0)
-                        .grow(1.0)
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            st.set_slot_tempo_cue(b_idx, s_idx, owned.clone(), now_ms, tx);
-                        }),
-                );
-            }
-            let mut tempo_section = col()
-                .key("info_tempo_section")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text("TEMPO CUE")
-                        .font(mono(12.0, 700.0))
-                        .color(Color::srgb(TEXT_SECONDARY)),
-                )
-                .child(tempo_row);
-            if let Some(code) = current_tempo {
-                tempo_section = tempo_section.child(
-                    text(format_tempo_cue_readable(code))
-                        .font(mono(12.0, 600.0))
-                        .color(Color::srgb(TEXT_SECONDARY))
-                        .wrap(),
-                );
-            }
-            body = body.child(tempo_section);
         }
     }
 
@@ -5402,6 +5357,13 @@ fn training_preferences_section(s: &State, now_ms: i64) -> El {
             "Auto-cues GO at 0s during Short Pause",
             s.default_hands_free_myo_reps,
             |st: &mut State, tx: &mut Tx| st.toggle_default_hands_free_myo_reps(tx),
+        ))
+        .child(pref_toggle_row(
+            "pref_high_rep_tempo_toggle",
+            "Tempo Cues on High-Rep Sets",
+            "Shows pacing guide on sets of 15+ reps",
+            s.show_high_rep_tempo_cues,
+            move |st: &mut State, tx: &mut Tx| st.toggle_show_high_rep_tempo_cues(now_ms, tx),
         ))
         .child(pref_toggle_row(
             "pref_advanced_lifts_toggle",

@@ -13,8 +13,9 @@ pub use planner::{
     recommend_split,
 };
 pub use prescription::{
-    PrescribedExercise, WarmupRampSet, calculate_warmup_ramp, display_to_total_load,
-    format_tempo_cue_readable, prescribe_exercise, total_to_display_setting,
+    HIGH_REP_TEMPO_MIN_REPS, PrescribedExercise, TempoPhases, WarmupRampSet,
+    automatic_tempo_for_exercise, calculate_warmup_ramp, display_to_total_load,
+    format_tempo_cue_readable, parse_tempo_cue, prescribe_exercise, total_to_display_setting,
 };
 pub use recovery::{
     ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
@@ -30,8 +31,9 @@ mod tests {
 
     use anyset_catalog::ExerciseCatalog;
     use anyset_domain::{
-        AutoPickTier, BandSpec, BandUses, CapStrategy, EquipmentConstraint, ExercisePreference,
-        LocationEquipment, MuscleGroup, MuscleTarget, PulleyRatio, SetKind, SplitKind, WorkoutSet,
+        AutoPickTier, BandSpec, BandUses, CapStrategy, EquipmentConstraint, ExerciseCategory,
+        ExercisePreference, LocationEquipment, MovementPattern, MuscleGroup, MuscleTarget,
+        PulleyRatio, SetKind, SplitKind, WorkoutSet,
     };
     use proptest::prelude::*;
 
@@ -268,6 +270,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -521,6 +524,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -564,6 +568,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -614,6 +619,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -640,6 +646,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -681,6 +688,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -729,6 +737,7 @@ mod tests {
                 rest_duration_scale: 0.75,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -750,6 +759,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -771,6 +781,7 @@ mod tests {
                 rest_duration_scale: 1.25,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1405,6 +1416,7 @@ mod tests {
                     rest_duration_scale: 1.0,
                     exercise_preferences: &empty_prefs,
                     include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
                 },
@@ -1455,6 +1467,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &fav_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1489,6 +1502,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &adv_fav,
                 include_advanced_lifts: true,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1534,6 +1548,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1642,6 +1657,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1675,6 +1691,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1704,6 +1721,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1757,6 +1775,7 @@ mod tests {
                         rest_duration_scale: 1.0,
                         exercise_preferences: &empty_prefs,
                         include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
                     },
@@ -1803,6 +1822,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1844,6 +1864,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -1907,6 +1928,7 @@ mod tests {
                         rest_duration_scale: 1.0,
                         exercise_preferences: &empty_prefs,
                         include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
                     },
@@ -2016,6 +2038,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -2067,6 +2090,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -2135,6 +2159,7 @@ mod tests {
                     rest_duration_scale: 1.0,
                     exercise_preferences: &empty_prefs,
                     include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
                 },
@@ -2407,6 +2432,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -2451,6 +2477,7 @@ mod tests {
                 rest_duration_scale: 1.0,
                 exercise_preferences: &empty_prefs,
                 include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
             },
@@ -2507,6 +2534,7 @@ mod tests {
                     rest_duration_scale: 1.0,
                     exercise_preferences: &empty_prefs,
                     include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
                 },
@@ -2541,32 +2569,138 @@ mod tests {
     }
 
     #[test]
-    fn weight_cap_21_to_25_projected_reps_attaches_static_tempo_cue() {
+    fn high_rep_sets_assign_automatic_tempo_by_exercise_category() {
         let cat = load_real_catalog();
         let home = home_gym_equipment();
         let press = cat.get("db-bench-press").unwrap();
 
-        // Pick an e1RM that projects 21..=25 reps at 55 lb each (110 lb total) @ 2 RIR.
-        let e1rm = 199.83;
-        let p = prescribe_exercise(&cat, press, &home, e1rm, 2.0);
-        assert!(p.cap_adaptation.is_some());
-        assert_eq!(p.display_setting_lb, 55.0);
-        assert_eq!(p.tempo_cue.as_deref(), Some("3-1-1-0"));
+        // Standard 8-12 rep set: no tempo cue.
+        let p_normal = prescribe_exercise(&cat, press, &home, 140.0, 2.0);
+        assert!(p_normal.reps_min < HIGH_REP_TEMPO_MIN_REPS);
+        assert!(p_normal.tempo_cue.is_none());
+
+        // High-rep set (15+ reps): stretch-loaded compound receives 3-1-1-0.
+        let p_high = prescribe_exercise(&cat, press, &home, 199.83, 2.0);
+        assert!(p_high.reps_min >= HIGH_REP_TEMPO_MIN_REPS);
+        assert_eq!(p_high.tempo_cue.as_deref(), Some("3-1-1-0"));
         assert_eq!(
-            format_tempo_cue_readable("3-1-1-0"),
-            "3 down · 1 hold · 1 up"
+            parse_tempo_cue("3-1-1-0"),
+            Some(TempoPhases {
+                down: 3,
+                hold: 1,
+                up: 1,
+                top: 0
+            })
         );
         assert_eq!(
-            format_tempo_cue_readable("4-1-1-0"),
-            "4 down · 1 hold · 1 up"
-        );
-        assert_eq!(
-            format_tempo_cue_readable("3-0-1-0"),
-            "3 down · 0 pause · 1 up"
+            parse_tempo_cue("3-0-1-0"),
+            Some(TempoPhases {
+                down: 3,
+                hold: 0,
+                up: 1,
+                top: 0
+            })
         );
 
-        let p_uncapped = prescribe_exercise(&cat, press, &home, 140.0, 2.0);
-        assert!(p_uncapped.cap_adaptation.is_none());
-        assert!(p_uncapped.tempo_cue.is_none());
+        // Stretch-loaded lifts (compound + calf raises) get 3-1-1-0 at 15+ reps.
+        assert_eq!(
+            automatic_tempo_for_exercise(press, 14),
+            None,
+            "below high-rep threshold should not get tempo"
+        );
+        assert_eq!(
+            automatic_tempo_for_exercise(press, 15).as_deref(),
+            Some("3-1-1-0")
+        );
+        if let Some(calves) = cat.all().find(|e| e.pattern == MovementPattern::CalfRaise) {
+            assert_eq!(
+                automatic_tempo_for_exercise(calves, 15).as_deref(),
+                Some("3-1-1-0")
+            );
+        }
+
+        // Bottom-unloaded isolations (lateral raise, curl) get 3-0-1-0 (no dead-hang pause).
+        if let Some(lat) = cat.get("lateral-raise") {
+            assert_eq!(
+                automatic_tempo_for_exercise(lat, 12),
+                None,
+                "normal 12-15 isolation should stay uncued"
+            );
+            assert_eq!(
+                automatic_tempo_for_exercise(lat, 15).as_deref(),
+                Some("3-0-1-0")
+            );
+        }
+
+        // Explosive / plyometric / cardio / stretching moves never receive slow tempos.
+        for ex in cat.all().filter(|e| {
+            matches!(
+                e.category,
+                ExerciseCategory::Plyometrics
+                    | ExerciseCategory::Cardio
+                    | ExerciseCategory::Stretching
+                    | ExerciseCategory::Olympic
+            ) || matches!(
+                e.pattern,
+                MovementPattern::Plyometric
+                    | MovementPattern::Conditioning
+                    | MovementPattern::Mobility
+                    | MovementPattern::Carry
+            )
+        }) {
+            assert_eq!(
+                automatic_tempo_for_exercise(ex, 20),
+                None,
+                "{} should never receive a slow tempo cue",
+                ex.id
+            );
+        }
+
+        // Disabling the global setting suppresses tempo cues across the whole planned workout.
+        let now = 1_798_500_000;
+        let targets: Vec<MuscleTarget> = MuscleGroup::ALL
+            .iter()
+            .map(|&m| MuscleTarget::standard(m, now))
+            .collect();
+        let history = vec![mk_completed_set(
+            "bench-hist",
+            "db-bench-press",
+            110.0,
+            22,
+            2.0,
+            now - 5 * 86_400,
+        )];
+        let rec = compute_recovery(&cat, &targets, &history, now);
+        let prefs = HashMap::new();
+        let plan_off = plan_workout(
+            &cat,
+            &PlanRequest {
+                location_equipment: &home,
+                history: &history,
+                recovery: &rec,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Push),
+                include_warmup: false,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: false,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &prefs,
+                include_advanced_lifts: false,
+                show_high_rep_tempo_cues: false,
+                bypass_reacclimation: false,
+                now_epoch_sec: now,
+            },
+        );
+        assert!(
+            plan_off
+                .blocks
+                .iter()
+                .flat_map(|b| b.exercises.iter())
+                .all(|e| e.tempo_cue.is_none()),
+            "plan should suppress all tempo cues when global setting is off"
+        );
     }
 }

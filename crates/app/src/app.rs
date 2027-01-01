@@ -19,8 +19,9 @@ use anyset_domain::{
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
-    SwapCandidate, WarmupMobilityDrill, WarmupRampSet, compute_recovery, display_to_total_load,
-    plan_workout, prescribe_exercise, prescribe_for_history, rank_similar_swaps,
+    SwapCandidate, WarmupMobilityDrill, WarmupRampSet, automatic_tempo_for_exercise,
+    compute_recovery, display_to_total_load, plan_workout, prescribe_exercise,
+    prescribe_for_history, rank_similar_swaps,
 };
 use anyset_openset::{export_workout, import_workout_json};
 use anyset_storage::LocalStore;
@@ -334,6 +335,8 @@ pub struct ActiveWorkout {
     pub stretch_alert_fired: bool,
     pub tempo_metronome_on: bool,
     pub tempo_last_beat_sec: i64,
+    #[serde(default)]
+    pub tempo_beat_started_sec: i64,
     // Current live input steppers
     pub input_weight_lb: f32,
     pub input_reps: u16,
@@ -497,6 +500,7 @@ pub struct State {
     // Issue #19: Exercise preferences, opt-in advanced auto-picks, and swap mode
     pub exercise_preferences: HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
+    pub show_high_rep_tempo_cues: bool,
     pub swap_prefer_mode: bool,
 }
 
@@ -768,6 +772,7 @@ impl State {
             .unwrap_or(1.0);
         let default_hands_free_myo_reps = bool_setting(&store, "hands_free_myo_reps", false);
         let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
+        let show_high_rep_tempo_cues = bool_setting(&store, "show_high_rep_tempo_cues", true);
 
         let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
         let plan = plan_workout(
@@ -787,6 +792,7 @@ impl State {
                 rest_duration_scale,
                 exercise_preferences: &exercise_preferences,
                 include_advanced_lifts,
+                show_high_rep_tempo_cues,
                 bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
             },
@@ -881,6 +887,7 @@ impl State {
             last_keep_awake_sent: false,
             exercise_preferences,
             include_advanced_lifts,
+            show_high_rep_tempo_cues,
             swap_prefer_mode: false,
         };
         state.sync_keep_screen_on();
@@ -1081,7 +1088,7 @@ impl State {
                         }
                     }
                     WorkoutPhase::ActiveSet => {
-                        if on_workout && active.tempo_metronome_on {
+                        if on_workout && self.show_high_rep_tempo_cues && active.tempo_metronome_on {
                             let has_tempo = active
                                 .blocks
                                 .get(active.block_idx)
@@ -1672,6 +1679,7 @@ impl State {
                 rest_duration_scale: self.rest_duration_scale,
                 exercise_preferences: &self.exercise_preferences,
                 include_advanced_lifts: self.include_advanced_lifts,
+                show_high_rep_tempo_cues: self.show_high_rep_tempo_cues,
                 bypass_reacclimation: self.bypass_reacclimation,
                 now_epoch_sec: now_sec,
             },
@@ -1726,6 +1734,49 @@ impl State {
             "include_advanced_auto_picks",
             if self.include_advanced_lifts { "1" } else { "0" },
         );
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn toggle_show_high_rep_tempo_cues(&mut self, now_ms: i64, tx: &mut Tx) {
+        self.show_high_rep_tempo_cues = !self.show_high_rep_tempo_cues;
+        let enabled = self.show_high_rep_tempo_cues;
+        let _ = self
+            .store
+            .set_setting("show_high_rep_tempo_cues", if enabled { "1" } else { "0" });
+
+        let mut persist_blocks: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some(active) = &mut self.active {
+            if !enabled {
+                active.tempo_metronome_on = false;
+            }
+            for blk in &mut active.blocks {
+                for slot in &mut blk.slots {
+                    slot.tempo_cue = if enabled {
+                        self.catalog
+                            .get(&slot.exercise_id)
+                            .and_then(|sp| automatic_tempo_for_exercise(sp, slot.reps_min))
+                    } else {
+                        None
+                    };
+                }
+                let first_cue = blk.slots.first().and_then(|sl| sl.tempo_cue.clone());
+                persist_blocks.push((active.session_id.clone(), blk.block_id.clone(), first_cue));
+            }
+        }
+        if !persist_blocks.is_empty() {
+            let now_sec = now_ms / 1000;
+            for (session_id, block_id, cue) in persist_blocks {
+                if let Ok(blocks) = self.store.list_exercise_blocks(&session_id) {
+                    if let Some(mut eb) = blocks.into_iter().find(|b| b.id == block_id) {
+                        eb.tempo_cue = cue;
+                        let _ = self.store.upsert_exercise_block(&eb, now_sec);
+                    }
+                }
+            }
+            self.persist_active_checkpoint(now_ms);
+        }
+
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -3583,6 +3634,7 @@ impl State {
             stretch_alert_fired: false,
             tempo_metronome_on: false,
             tempo_last_beat_sec: now_ms / 1000,
+            tempo_beat_started_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -3911,6 +3963,7 @@ impl State {
             stretch_alert_fired: false,
             tempo_metronome_on: false,
             tempo_last_beat_sec: now_ms / 1000,
+            tempo_beat_started_sec: now_ms / 1000,
             input_weight_lb: 0.0,
             input_reps: 10,
             input_rir: 2.0,
@@ -4025,50 +4078,18 @@ impl State {
     }
 
     pub fn toggle_tempo_metronome(&mut self, now_ms: i64, tx: &mut Tx) {
+        if !self.show_high_rep_tempo_cues {
+            return;
+        }
         let Some(active) = &mut self.active else {
             return;
         };
         active.tempo_metronome_on = !active.tempo_metronome_on;
-        active.tempo_last_beat_sec = now_ms / 1000;
+        let sec = now_ms / 1000;
+        active.tempo_last_beat_sec = sec;
+        active.tempo_beat_started_sec = sec;
         self.persist_active_checkpoint(now_ms);
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
-    }
-
-    pub fn set_slot_tempo_cue(
-        &mut self,
-        block_idx: usize,
-        slot_idx: usize,
-        cue: Option<String>,
-        now_ms: i64,
-        tx: &mut Tx,
-    ) {
-        let mut persist_block: Option<(String, String)> = None;
-        if let Some(active) = &mut self.active {
-            if let Some(blk) = active.blocks.get_mut(block_idx) {
-                if let Some(slot) = blk.slots.get_mut(slot_idx) {
-                    slot.tempo_cue = cue.clone();
-                }
-                if cue.is_none() && active.block_idx == block_idx && blk.active_slot == slot_idx {
-                    active.tempo_metronome_on = false;
-                }
-                persist_block = Some((active.session_id.clone(), blk.block_id.clone()));
-            }
-        } else if let Some(pb) = self.plan.blocks.get_mut(block_idx) {
-            if let Some(slot) = pb.exercises.get_mut(slot_idx) {
-                slot.tempo_cue = cue.clone();
-            }
-        }
-
-        if let Some((session_id, block_id)) = persist_block {
-            if let Ok(blocks) = self.store.list_exercise_blocks(&session_id) {
-                if let Some(mut eb) = blocks.into_iter().find(|b| b.id == block_id) {
-                    eb.tempo_cue = cue;
-                    let _ = self.store.upsert_exercise_block(&eb, now_ms / 1000);
-                }
-            }
-            self.persist_active_checkpoint(now_ms);
-        }
-        tx.haptic(Haptic::Selection);
     }
 
     pub fn skip_warmup(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -5238,7 +5259,7 @@ impl State {
         let Some(spec) = self.catalog.get(new_exercise_id) else {
             return;
         };
-        let prescribed = prescribe_for_history(
+        let mut prescribed = prescribe_for_history(
             &self.catalog,
             spec,
             &self.location_equipment,
@@ -5247,6 +5268,9 @@ impl State {
             self.now_ms / 1000,
             self.bypass_reacclimation,
         );
+        if !self.show_high_rep_tempo_cues {
+            prescribed.tempo_cue = None;
+        }
 
         let now_sec = now_ms / 1000;
         let mut persist_block_info: Option<(String, String, Option<anyset_domain::CapAdaptation>, usize)> =
@@ -5512,7 +5536,7 @@ impl State {
 
     fn ad_hoc_block(&self, exercise_id: &str, now_sec: i64) -> Option<PlannedBlock> {
         let spec = self.catalog.get(exercise_id)?;
-        let prescribed = prescribe_for_history(
+        let mut prescribed = prescribe_for_history(
             &self.catalog,
             spec,
             &self.location_equipment,
@@ -5521,6 +5545,9 @@ impl State {
             now_sec,
             self.bypass_reacclimation,
         );
+        if !self.show_high_rep_tempo_cues {
+            prescribed.tempo_cue = None;
+        }
 
         let execution_mode = if spec.category == ExerciseCategory::Cardio
             || spec.pattern == MovementPattern::Conditioning
@@ -6400,6 +6427,7 @@ fn build_fallback_active_workout(
         stretch_alert_fired: false,
         tempo_metronome_on: false,
         tempo_last_beat_sec: last_set_ms / 1000,
+        tempo_beat_started_sec: last_set_ms / 1000,
         input_weight_lb: 0.0,
         input_reps: 10,
         input_rir: 2.0,
@@ -6751,6 +6779,7 @@ pub fn start() {
                             rest_duration_scale: s.rest_duration_scale,
                             exercise_preferences: &s.exercise_preferences,
                             include_advanced_lifts: s.include_advanced_lifts,
+                            show_high_rep_tempo_cues: s.show_high_rep_tempo_cues,
                             bypass_reacclimation: false,
                             now_epoch_sec: s.now_ms / 1000,
                         },
@@ -6913,31 +6942,52 @@ pub fn start() {
                 let now = s.now_ms;
                 s.set_split(SplitKind::Push, now, &mut tx);
                 s.include_warmup = false;
+                s.show_high_rep_tempo_cues = true;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
-                let persist_cue = if let Some(active) = &mut s.active {
+                if let Some(active) = &mut s.active {
                     let ex_id = active.blocks[0].slots[0].exercise_id.clone();
                     if let Some(spec) = s.catalog.get(&ex_id) {
-                        let capped = prescribe_exercise(
+                        let high_rep = prescribe_exercise(
                             &s.catalog,
                             spec,
                             &s.location_equipment,
                             202.0,
                             2.0,
                         );
-                        active.input_weight_lb = capped.display_setting_lb;
-                        active.input_reps = ((capped.reps_min + capped.reps_max) / 2).max(1);
-                        active.blocks[0].slots[0] = capped;
+                        active.input_weight_lb = high_rep.display_setting_lb;
+                        active.input_reps = ((high_rep.reps_min + high_rep.reps_max) / 2).max(1);
+                        active.blocks[0].slots[0] = high_rep;
                     }
-                    active.blocks[0]
-                        .slots[0]
-                        .tempo_cue
-                        .clone()
-                        .unwrap_or_else(|| "3-1-1-0".to_string())
-                } else {
-                    "3-1-1-0".to_string()
-                };
-                s.set_slot_tempo_cue(0, 0, Some(persist_cue), now, &mut tx);
+                }
+            }),
+            ("workout-tempo-iso", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.show_high_rep_tempo_cues = true;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                if let Some(active) = &mut s.active {
+                    if let Some(spec) = s.catalog.get("lateral-raise") {
+                        let mut high_rep = prescribe_exercise(
+                            &s.catalog,
+                            spec,
+                            &s.location_equipment,
+                            180.0,
+                            2.0,
+                        );
+                        if high_rep.reps_min < 15 {
+                            high_rep.reps_min = 16;
+                            high_rep.reps_max = 18;
+                            high_rep.tempo_cue = automatic_tempo_for_exercise(spec, high_rep.reps_min);
+                        }
+                        active.input_weight_lb = high_rep.display_setting_lb;
+                        active.input_reps = ((high_rep.reps_min + high_rep.reps_max) / 2).max(1);
+                        active.blocks[0].slots[0] = high_rep;
+                    }
+                }
             }),
             ("workout-rest", |s| {
                 let mut tx = Tx::default();
@@ -7462,6 +7512,7 @@ mod tests {
                     rest_duration_scale: state.rest_duration_scale,
                     exercise_preferences: &state.exercise_preferences,
                     include_advanced_lifts: state.include_advanced_lifts,
+                    show_high_rep_tempo_cues: state.show_high_rep_tempo_cues,
                     bypass_reacclimation: false,
                     now_epoch_sec: base_ms / 1000,
                 },
@@ -11957,7 +12008,7 @@ mod tests {
     }
 
     #[test]
-    fn active_set_displays_static_tempo_cue_and_toggles_haptic_metronome() {
+    fn active_set_displays_visual_tempo_for_high_reps_and_global_setting_toggles_it() {
         let base_ms: i64 = 1_798_500_000_000;
         let env = Env {
             system_dark: true,
@@ -11972,6 +12023,11 @@ mod tests {
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
         rt.frame(0.0);
 
+        assert!(
+            rt.state.show_high_rep_tempo_cues,
+            "high-rep tempo cues should default to ON"
+        );
+
         rt.wheel(206.0, 400.0, -400.0);
         rt.frame(0.05);
         tap(&mut rt, "split_push", 0.1);
@@ -11979,34 +12035,36 @@ mod tests {
         rt.state.recompute_plan(base_ms);
         tap(&mut rt, "start_workout_btn", 0.2);
         assert_eq!(rt.state.screen, Screen::Workout);
+        // Standard rep range (<15) has no tempo strip.
         assert!(rt.find("active_tempo_cue").is_none());
 
+        // Exercise Info sheet must NOT show a manual tempo picker.
         tap(&mut rt, "info_btn", 0.3);
-        assert!(rt.find("info_tempo_section").is_some());
-        tap(&mut rt, "tempo_opt_3110", 0.4);
-        assert_eq!(
-            rt.state.active.as_ref().unwrap().blocks[0].slots[0]
-                .tempo_cue
-                .as_deref(),
-            Some("3-1-1-0")
-        );
-        tap(&mut rt, "overlay_close_btn", 0.5);
+        assert!(rt.find("info_tempo_section").is_none());
+
+        // High-rep set (15+ reps) automatically gets the visual tempo strip + Beat toggle.
+        {
+            let ex_id = rt.state.active.as_ref().unwrap().blocks[0].slots[0]
+                .exercise_id
+                .clone();
+            let spec = rt.state.catalog.get(&ex_id).unwrap().clone();
+            let high_rep = prescribe_exercise(
+                &rt.state.catalog,
+                &spec,
+                &rt.state.location_equipment,
+                202.0,
+                2.0,
+            );
+            assert!(high_rep.reps_min >= 15);
+            assert_eq!(high_rep.tempo_cue.as_deref(), Some("3-1-1-0"));
+            rt.state.active.as_mut().unwrap().blocks[0].slots[0] = high_rep;
+        }
+        tap(&mut rt, "overlay_close_btn", 0.4);
 
         assert!(rt.find("active_tempo_cue").is_some());
         assert!(rt.find("tempo_metronome_toggle").is_some());
 
-        let active = rt.state.active.as_ref().unwrap();
-        let blocks = rt
-            .state
-            .store
-            .list_exercise_blocks(&active.session_id)
-            .unwrap();
-        let cur_blk = blocks
-            .iter()
-            .find(|b| b.id == active.blocks[0].block_id)
-            .unwrap();
-        assert_eq!(cur_blk.tempo_cue.as_deref(), Some("3-1-1-0"));
-
+        // Toggling Beat starts the 1/s haptic metronome.
         assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
         tap(&mut rt, "tempo_metronome_toggle", 0.6);
         assert!(rt.state.active.as_ref().unwrap().tempo_metronome_on);
@@ -12016,20 +12074,35 @@ mod tests {
         assert!(rt.state.poll_timers(beat_ms + 1_100, &mut tx));
         assert!(!rt.state.poll_timers(beat_ms + 1_400, &mut tx));
 
-        tap(&mut rt, "info_btn", 0.7);
-        tap(&mut rt, "tempo_opt_none", 0.8);
-        tap(&mut rt, "overlay_close_btn", 0.9);
+        // Open Settings via Today and toggle global high-rep tempo cues OFF.
+        tap(&mut rt, "workout_back_today_btn", 0.7);
+        tap(&mut rt, "sync_settings_btn", 0.8);
+        rt.wheel(206.0, 500.0, -300.0);
+        rt.frame(0.85);
+        tap(&mut rt, "pref_high_rep_tempo_toggle", 0.9);
+        assert!(!rt.state.show_high_rep_tempo_cues);
+        assert_eq!(
+            rt.state
+                .store
+                .get_setting("show_high_rep_tempo_cues")
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        tap(&mut rt, "overlay_close_btn", 1.0);
+        tap(&mut rt, "resume_workout_btn", 1.1);
         assert!(rt.find("active_tempo_cue").is_none());
         assert!(!rt.state.active.as_ref().unwrap().tempo_metronome_on);
-        let blocks_after = rt
-            .state
-            .store
-            .list_exercise_blocks(&rt.state.active.as_ref().unwrap().session_id)
-            .unwrap();
-        let cur_after = blocks_after
-            .iter()
-            .find(|b| b.id == rt.state.active.as_ref().unwrap().blocks[0].block_id)
-            .unwrap();
-        assert_eq!(cur_after.tempo_cue, None);
+
+        // Toggle global setting back ON and verify the visual tempo strip returns.
+        tap(&mut rt, "workout_back_today_btn", 1.2);
+        tap(&mut rt, "sync_settings_btn", 1.3);
+        rt.wheel(206.0, 500.0, -300.0);
+        rt.frame(1.35);
+        tap(&mut rt, "pref_high_rep_tempo_toggle", 1.4);
+        assert!(rt.state.show_high_rep_tempo_cues);
+        tap(&mut rt, "overlay_close_btn", 1.5);
+        tap(&mut rt, "resume_workout_btn", 1.6);
+        assert!(rt.find("active_tempo_cue").is_some());
     }
 }

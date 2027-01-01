@@ -88,6 +88,8 @@ pub struct PlanRequest<'a> {
     pub rest_duration_scale: f32,
     pub exercise_preferences: &'a HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
+    /// Show automatic tempo pacing cues on high-rep sets (`15+` reps).
+    pub show_high_rep_tempo_cues: bool,
     /// Skip the post-layoff load reduction ("Use Full Load").
     pub bypass_reacclimation: bool,
     pub now_epoch_sec: i64,
@@ -1596,6 +1598,14 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     } else {
         Vec::new()
     };
+
+    if !req.show_high_rep_tempo_cues {
+        for blk in &mut blocks {
+            for ex in &mut blk.exercises {
+                ex.tempo_cue = None;
+            }
+        }
+    }
 
     let work_est = total_work_min(&blocks);
     let estimated_duration_min = (work_est + warmup_min_f + stretch_min_f).ceil() as u16;
