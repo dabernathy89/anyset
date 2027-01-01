@@ -2869,6 +2869,8 @@ mod tests {
             }],
             sets: 3,
             rest_between_sets_sec: 120,
+            block_time_cap_sec: None,
+            work_interval_sec: None,
         };
 
         // Sequence:
@@ -3039,6 +3041,8 @@ mod tests {
             ],
             sets: 3,
             rest_between_sets_sec: 90,
+            block_time_cap_sec: None,
+            work_interval_sec: None,
         }];
 
         assign_pre_set_warmups(&cat, &home, &mut blocks, PreSetWarmupMode::SmartPerLift);

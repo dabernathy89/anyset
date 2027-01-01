@@ -13,9 +13,10 @@ use anyset_android_bridge::{
 };
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseCategory, ExercisePreference,
-    ExerciseSpec, ExecutionMode, LoadDisplayMode, Location, LocationEquipment, MovementPattern,
-    MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind, SplitKind, WorkoutSession, WorkoutSet,
+    AutoPickTier, BandSpec, EquipmentConstraint, ExerciseBlock, ExerciseCategory,
+    ExercisePreference, ExerciseSpec, ExecutionMode, LoadDisplayMode, Location, LocationEquipment,
+    MovementPattern, MuscleContribution, MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind,
+    SplitKind, WorkoutSession, WorkoutSet,
 };
 use anyset_engine::{
     BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
@@ -172,8 +173,16 @@ pub enum MuscleSheetTab {
 pub enum InfoReturn {
     None,
     History,
+    Catalog,
     Lookahead,
     Swap { block_idx: usize, slot_idx: usize },
+    AddExercise(AddExerciseTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomEditorReturn {
+    Catalog,
+    AddExercise(AddExerciseTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +217,14 @@ pub enum Overlay {
     },
     VisionScan,
     History,
+    ExerciseCatalog,
+    CustomExerciseEditor {
+        editing_id: Option<String>,
+        return_to: CustomEditorReturn,
+    },
+    ConfirmDeleteCustomExercise {
+        exercise_id: String,
+    },
     MuscleReadiness {
         tab: MuscleSheetTab,
     },
@@ -279,6 +296,13 @@ pub struct SyncJobOutcome {
     pub result: Result<SyncResponse, SyncError>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErgMetricAxis {
+    Distance,
+    Calories,
+    Watts,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggedRow {
     pub set_id: String,
@@ -292,6 +316,8 @@ pub struct LoggedRow {
     pub is_myo_mini: bool,
     pub distance_m: Option<f32>,
     pub duration_sec: Option<f32>,
+    pub watts: Option<f32>,
+    pub calories: Option<f32>,
     pub rpe: Option<f32>,
 }
 
@@ -309,6 +335,8 @@ pub struct ActiveBlock {
     /// Per-slot warm-up set progress (only applies on Round 1 before working sets).
     #[serde(default)]
     pub slot_warmup_idx: Vec<usize>,
+    pub block_time_cap_sec: Option<u32>,
+    pub work_interval_sec: Option<u16>,
     pub logged_sets: Vec<LoggedRow>,
     pub completed: bool,
 }
@@ -386,6 +414,12 @@ pub struct ActiveWorkout {
     pub input_distance_m: f32,
     pub distance_step_m: f32,
     pub input_rpe: f32,
+    pub erg_metric_axis: ErgMetricAxis,
+    pub input_calories: f32,
+    pub input_watts: f32,
+    pub emom_last_rollover_min: u32,
+    pub amrap_cap_alert_fired: bool,
+    pub interval_work_alert_fired: bool,
     pub hands_free_myo_reps: bool,
     // Wall-clock rest / short-pause timers (doze/sleep proof)
     pub rest_started_at_ms: i64,
@@ -537,6 +571,24 @@ pub struct State {
     pub stretch_hold_sec: i32,
     pub stretch_auto_advance: bool,
     last_keep_screen_on_applied: Option<bool>,
+    // Exercise Catalog Browser & Custom Exercise Editor state
+    pub catalog_search: TextEdit,
+    pub catalog_available_only: bool,
+    pub catalog_category: Option<ExerciseCategory>,
+    pub catalog_muscle_filter: Option<MuscleGroup>,
+    pub catalog_pattern_filter: Option<MovementPattern>,
+    pub catalog_filters_expanded: bool,
+    pub custom_ex_name: TextEdit,
+    pub custom_ex_notes: TextEdit,
+    pub custom_ex_category: ExerciseCategory,
+    pub custom_ex_pattern: MovementPattern,
+    pub custom_ex_primary_muscle: Option<MuscleGroup>,
+    pub custom_ex_secondary_muscles: HashSet<MuscleGroup>,
+    pub custom_ex_secondary_expanded: bool,
+    pub custom_ex_equipment: String,
+    pub custom_ex_load_display: LoadDisplayMode,
+    pub custom_ex_error: Option<String>,
+    pub custom_ex_more_patterns_expanded: bool,
     // History tab, PR search, and PR sort state
     pub history_tab: HistoryTab,
     pub history_pr_search: TextEdit,
@@ -658,7 +710,7 @@ impl State {
     }
 
     pub fn from_store_with_label_and_platform(
-        catalog: ExerciseCatalog,
+        mut catalog: ExerciseCatalog,
         mut store: LocalStore,
         now_ms: i64,
         db_label: String,
@@ -666,6 +718,8 @@ impl State {
     ) -> Self {
         let now_sec = now_ms / 1000;
         ensure_seeded(&mut store, now_sec);
+        let custom_exercises = store.list_custom_exercises().unwrap_or_default();
+        catalog.merge_custom_exercises(custom_exercises);
 
         let rest_alert_mode = store
             .get_setting("rest_alert_mode")
@@ -941,6 +995,23 @@ impl State {
             stretch_hold_sec,
             stretch_auto_advance,
             last_keep_screen_on_applied: None,
+            catalog_search: TextEdit::default(),
+            catalog_available_only: false,
+            catalog_category: None,
+            catalog_muscle_filter: None,
+            catalog_pattern_filter: None,
+            catalog_filters_expanded: false,
+            custom_ex_name: TextEdit::default(),
+            custom_ex_notes: TextEdit::default(),
+            custom_ex_category: ExerciseCategory::Strength,
+            custom_ex_pattern: MovementPattern::HorizontalPush,
+            custom_ex_primary_muscle: None,
+            custom_ex_secondary_muscles: HashSet::new(),
+            custom_ex_secondary_expanded: false,
+            custom_ex_equipment: "dumbbell_pair".into(),
+            custom_ex_load_display: LoadDisplayMode::PerHandPair,
+            custom_ex_error: None,
+            custom_ex_more_patterns_expanded: false,
             history_tab: HistoryTab::Sessions,
             history_pr_search: TextEdit::default(),
             history_pr_sort: HistoryPrSort::Recent,
@@ -1127,8 +1198,10 @@ impl State {
             }
         }
 
-        // Rest keeps running while the user looks at Today, so this is not limited to the workout screen.
+        // Rest and conditioning station timers keep running while the user looks at Today.
         {
+            let mut haptic_medium = false;
+            let mut haptic_success = false;
             let alert_to_fire = if let Some(active) = &mut self.active {
                 match active.phase {
                     WorkoutPhase::LongRest | WorkoutPhase::ShortPause => {
@@ -1141,30 +1214,99 @@ impl State {
                             } else {
                                 TimerKind::LongRest
                             };
-                            Some((active.timer_id, kind, active.hands_free_myo_reps, end_ms))
+                            Some((active.timer_id, kind, active.hands_free_myo_reps, Some(end_ms)))
                         } else {
                             None
                         }
                     }
-                    WorkoutPhase::ActiveSet | WorkoutPhase::WarmupSet => None,
+                    WorkoutPhase::ActiveSet => {
+                        if let Some(blk) = active.blocks.get_mut(active.block_idx) {
+                            let elapsed_sec =
+                                ((now_ms - active.station_started_at_ms) / 1000).max(0);
+                            match blk.execution_mode {
+                                ExecutionMode::Emom => {
+                                    let total_min = blk
+                                        .block_time_cap_sec
+                                        .map(|c| (c / 60).max(1))
+                                        .unwrap_or(blk.total_rounds.max(1) as u32);
+                                    let completed_mins = ((elapsed_sec as u32) / 60).min(total_min);
+                                    if completed_mins > active.emom_last_rollover_min
+                                        && completed_mins <= total_min
+                                    {
+                                        active.emom_last_rollover_min = completed_mins;
+                                        let cur_min = (completed_mins + 1).min(total_min);
+                                        blk.current_round =
+                                            cur_min.min(blk.total_rounds.max(1) as u32) as u8;
+                                        haptic_medium = true;
+                                        Some((
+                                            next_process_timer_id(),
+                                            TimerKind::ShortPause,
+                                            false,
+                                            None,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                ExecutionMode::Amrap => {
+                                    let cap_sec = blk.block_time_cap_sec.unwrap_or(600) as i64;
+                                    if elapsed_sec >= cap_sec && !active.amrap_cap_alert_fired {
+                                        active.amrap_cap_alert_fired = true;
+                                        haptic_success = true;
+                                        Some((
+                                            next_process_timer_id(),
+                                            TimerKind::LongRest,
+                                            false,
+                                            None,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                ExecutionMode::Interval => {
+                                    let work_sec = blk.work_interval_sec.unwrap_or(60) as i64;
+                                    if elapsed_sec >= work_sec && !active.interval_work_alert_fired {
+                                        active.interval_work_alert_fired = true;
+                                        haptic_medium = true;
+                                        Some((
+                                            next_process_timer_id(),
+                                            TimerKind::ShortPause,
+                                            false,
+                                            None,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    WorkoutPhase::WarmupSet => None,
                 }
             } else {
                 None
             };
 
-            if let Some((timer_id, kind, hands_free, end_ms)) = alert_to_fire {
+            if let Some((timer_id, kind, hands_free, rest_end_ms)) = alert_to_fire {
                 self.platform
                     .play_timer_alert(timer_id, kind, self.rest_alert_mode);
                 // iOS has no native alert bridge yet, so the completion pulse goes through Rune.
                 let ios_pulse =
                     cfg!(target_os = "ios") && self.rest_alert_mode != RestAlertMode::Silent;
-                if ios_pulse && kind == TimerKind::LongRest {
+                if (ios_pulse && kind == TimerKind::LongRest) || haptic_success {
                     tx.haptic(Haptic::Notify(HapticOutcome::Success));
-                } else if kind == TimerKind::ShortPause && (hands_free || ios_pulse) {
+                } else if (kind == TimerKind::ShortPause && (hands_free || ios_pulse))
+                    || haptic_medium
+                {
                     tx.haptic(Haptic::Impact(ImpactStrength::Medium));
                 }
-                if kind == TimerKind::LongRest && self.rest_auto_advance {
-                    self.auto_advance_rest(end_ms, now_ms);
+                if let Some(end_ms) = rest_end_ms {
+                    if kind == TimerKind::LongRest && self.rest_auto_advance {
+                        self.auto_advance_rest(end_ms, now_ms);
+                    }
                 }
                 changed = true;
             }
@@ -3695,7 +3837,7 @@ impl State {
                 } else {
                     None
                 },
-                block_time_cap_sec: None,
+                block_time_cap_sec: pb.block_time_cap_sec,
                 rest_between_sets_sec: pb.rest_between_sets_sec,
                 intra_set_rest_sec: if pb.execution_mode == ExecutionMode::Cluster {
                     Some(15)
@@ -3716,6 +3858,8 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: pb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0; pb.exercises.len()],
+                block_time_cap_sec: pb.block_time_cap_sec,
+                work_interval_sec: pb.work_interval_sec,
                 logged_sets: Vec::new(),
                 completed: false,
             });
@@ -3758,6 +3902,12 @@ impl State {
             input_distance_m: 0.0,
             distance_step_m: 50.0,
             input_rpe: 8.0,
+            erg_metric_axis: ErgMetricAxis::Distance,
+            input_calories: 0.0,
+            input_watts: 0.0,
+            emom_last_rollover_min: 0,
+            amrap_cap_alert_fired: false,
+            interval_work_alert_fired: false,
             hands_free_myo_reps: self.default_hands_free_myo_reps,
             rest_started_at_ms: now_ms,
             rest_duration_sec: 120,
@@ -3844,6 +3994,63 @@ impl State {
         active.input_distance_m = dist_m;
         active.distance_step_m = step_m;
         active.input_rpe = 8.0;
+        active.erg_metric_axis = ErgMetricAxis::Distance;
+        active.input_calories = 0.0;
+        active.input_watts = 0.0;
+        active.emom_last_rollover_min = 0;
+        active.amrap_cap_alert_fired = false;
+        active.interval_work_alert_fired = false;
+    }
+
+    pub fn set_erg_metric_axis(&mut self, axis: ErgMetricAxis, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.erg_metric_axis = axis;
+        self.persist_active_checkpoint(self.now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_calories(&mut self, delta: f32, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_calories = (active.input_calories + delta).max(0.0);
+        self.persist_active_checkpoint(self.now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_watts(&mut self, delta: f32, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.input_watts = (active.input_watts + delta).max(0.0);
+        self.persist_active_checkpoint(self.now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_amrap_cap_sec(&mut self, delta_sec: i32, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some(blk) = active.blocks.get_mut(active.block_idx) else {
+            return;
+        };
+        if blk.execution_mode != ExecutionMode::Amrap || !blk.logged_sets.is_empty() {
+            return;
+        }
+        let cur = blk.block_time_cap_sec.unwrap_or(600) as i32;
+        let next = (cur + delta_sec).clamp(60, 3600) as u32;
+        blk.block_time_cap_sec = Some(next);
+        active.amrap_cap_alert_fired = false;
+        if let Ok(blocks) = self.store.list_exercise_blocks(&active.session_id) {
+            if let Some(mut eb) = blocks.into_iter().find(|b| b.id == blk.block_id) {
+                eb.block_time_cap_sec = Some(next);
+                let _ = self.store.upsert_exercise_block(&eb, now_ms / 1000);
+            }
+        }
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
     }
 
     pub fn adjust_distance_m(&mut self, delta_m: f32, tx: &mut Tx) {
@@ -3851,16 +4058,6 @@ impl State {
             return;
         };
         active.input_distance_m = (active.input_distance_m + delta_m).max(0.0);
-        self.persist_active_checkpoint(self.now_ms);
-        tx.haptic(Haptic::Selection);
-    }
-
-    pub fn adjust_rpe(&mut self, delta: f32, tx: &mut Tx) {
-        let Some(active) = &mut self.active else {
-            return;
-        };
-        active.input_rpe = ((active.input_rpe + delta) * 2.0).round() / 2.0;
-        active.input_rpe = active.input_rpe.clamp(5.0, 10.0);
         self.persist_active_checkpoint(self.now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -4003,6 +4200,24 @@ impl State {
                 sets.iter().filter(|s| s.block_id == orig_blk_id).collect();
             let first_set = blk_sets.first().copied();
 
+            let mut rounds = (blk_sets.len() as u8).max(1);
+            if eb.execution_mode == ExecutionMode::Emom {
+                if let Some(cap) = eb.block_time_cap_sec {
+                    let cap_min = (cap / 60).clamp(1, u8::MAX as u32) as u8;
+                    rounds = rounds.max(cap_min);
+                }
+            }
+            let block_time_cap_sec = eb.block_time_cap_sec.or(match eb.execution_mode {
+                ExecutionMode::Amrap => Some(600),
+                ExecutionMode::Emom => Some((rounds.max(1) as u32) * 60),
+                _ => None,
+            });
+            let work_interval_sec = match eb.execution_mode {
+                ExecutionMode::Interval => Some(60),
+                _ => None,
+            };
+            eb.block_time_cap_sec = block_time_cap_sec;
+
             let new_blk_id = format!("blk-{}", Uuid::now_v7());
             eb.id = new_blk_id.clone();
             eb.session_id = session_id.clone();
@@ -4024,7 +4239,6 @@ impl State {
                 .unwrap_or(total_lb);
             let reps = first_set.and_then(|s| s.target_reps_max).unwrap_or(10);
             let rir = first_set.and_then(|s| s.target_rir).unwrap_or(2.0);
-            let rounds = (blk_sets.len() as u8).max(1);
 
             active_blocks.push(ActiveBlock {
                 block_id: new_blk_id,
@@ -4053,6 +4267,8 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: eb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0],
+                block_time_cap_sec,
+                work_interval_sec,
                 logged_sets: Vec::new(),
                 completed: false,
             });
@@ -4089,6 +4305,12 @@ impl State {
             input_distance_m: 0.0,
             distance_step_m: 50.0,
             input_rpe: 8.0,
+            erg_metric_axis: ErgMetricAxis::Distance,
+            input_calories: 0.0,
+            input_watts: 0.0,
+            emom_last_rollover_min: 0,
+            amrap_cap_alert_fired: false,
+            interval_work_alert_fired: false,
             hands_free_myo_reps: self.default_hands_free_myo_reps,
             rest_started_at_ms: now_ms,
             rest_duration_sec: 90,
@@ -4105,10 +4327,16 @@ impl State {
         };
         Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, &mut active);
 
-        // Preserve distance/rpe target from imported first set if specified
+        // Preserve distance/watts/calories/rpe target from imported first set if specified
         if let Some(first_s) = sets.first() {
             if let Some(d) = first_s.target_distance_m {
                 active.input_distance_m = d;
+            }
+            if let Some(w) = first_s.actual_watts {
+                active.input_watts = w;
+            }
+            if let Some(c) = first_s.actual_calories {
+                active.input_calories = c;
             }
             if let Some(rpe) = first_s.actual_rpe {
                 active.input_rpe = rpe;
@@ -4465,6 +4693,20 @@ impl State {
 
         let is_myo_mini = active.phase == WorkoutPhase::ShortPause;
         let is_conditioning = is_conditioning_mode(blk.execution_mode);
+        let exec_mode = blk.execution_mode;
+        let elapsed_cond_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
+
+        // AMRAP after time cap hits 0:00 -> FINISH AMRAP without logging an extra phantom round.
+        if exec_mode == ExecutionMode::Amrap {
+            let cap_sec = blk.block_time_cap_sec.unwrap_or(600) as i64;
+            if elapsed_cond_sec >= cap_sec {
+                blk.completed = true;
+                active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                self.advance_to_next_block_or_finish(now_ms, tx);
+                return;
+            }
+        }
+
         let set_id = format!("set-{}", Uuid::now_v7());
         let set_number = (blk.logged_sets.len() + 1) as u16;
 
@@ -4478,6 +4720,27 @@ impl State {
         } else {
             None
         };
+        let watts_opt = if is_conditioning && active.input_watts > 0.0 {
+            Some(active.input_watts)
+        } else {
+            None
+        };
+        let cal_opt = if is_conditioning && active.input_calories > 0.0 {
+            Some(active.input_calories)
+        } else {
+            None
+        };
+        let load_opt = if is_conditioning {
+            (total_load > 0.0).then_some(total_load)
+        } else {
+            Some(total_load)
+        };
+        let eq_str = ex_spec.map(|e| e.primary_equipment.as_str()).unwrap_or("");
+        let is_loaded_cond_reps = is_conditioning
+            && is_loaded_conditioning_equipment(eq_str)
+            && dist_opt.is_none()
+            && !matches!(eq_str, "sled_turf" | "sandbag")
+            && active.input_reps > 0;
         let pace_opt = match (dist_opt, elapsed_station_sec) {
             (Some(d), Some(sec)) if d > 0.0 => Some(sec * (1000.0 / d)),
             _ => None,
@@ -4490,19 +4753,27 @@ impl State {
             set_index: set_number - 1,
             set_kind: if is_myo_mini {
                 SetKind::MyoMini
-            } else if blk.execution_mode == ExecutionMode::Interval {
+            } else if exec_mode == ExecutionMode::Interval {
                 SetKind::Interval
             } else if is_conditioning {
                 SetKind::Station
             } else {
                 SetKind::Working
             },
-            target_weight_lb: Some(slot.total_load_lb),
+            target_weight_lb: if is_conditioning && slot.total_load_lb <= 0.0 {
+                None
+            } else {
+                Some(slot.total_load_lb)
+            },
             target_reps_min: if is_conditioning { None } else { Some(slot.reps_min) },
             target_reps_max: if is_conditioning { None } else { Some(slot.reps_max) },
             target_rir: if is_conditioning { None } else { Some(slot.target_rir) },
-            actual_weight_lb: Some(total_load),
-            actual_reps: if is_conditioning { None } else { Some(active.input_reps) },
+            actual_weight_lb: load_opt,
+            actual_reps: if is_conditioning {
+                is_loaded_cond_reps.then_some(active.input_reps)
+            } else {
+                Some(active.input_reps)
+            },
             actual_rir: if is_conditioning { None } else { Some(active.input_rir) },
             target_distance_m: dist_opt,
             target_duration_sec: None,
@@ -4510,8 +4781,8 @@ impl State {
             actual_distance_m: dist_opt,
             actual_duration_sec: elapsed_station_sec,
             actual_pace_sec_per_km: pace_opt,
-            actual_watts: None,
-            actual_calories: None,
+            actual_watts: watts_opt,
+            actual_calories: cal_opt,
             actual_rpe: if is_conditioning { Some(active.input_rpe) } else { None },
             actual_rest_sec: None,
             completed_at: Some(now_sec),
@@ -4531,13 +4802,46 @@ impl State {
             is_myo_mini,
             distance_m: dist_opt,
             duration_sec: elapsed_station_sec,
+            watts: watts_opt,
+            calories: cal_opt,
             rpe: if is_conditioning { Some(active.input_rpe) } else { None },
         });
-        active.station_started_at_ms = now_ms;
         active.rest_overrun_since_ms = None;
         active.last_logged_set_id = Some(set_id);
         active.last_logged_block_idx = Some(b_idx);
         active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+
+        // AMRAP: keep the wall-clock countdown running continuously; do NOT enter Long Rest.
+        if exec_mode == ExecutionMode::Amrap {
+            blk.current_round = (blk.logged_sets.len() as u8).saturating_add(1);
+            active.phase = WorkoutPhase::ActiveSet;
+            active.last_active_screen = ActiveScreenKind::Workout;
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            return;
+        }
+
+        // EMOM: keep the wall-clock cadence locked; complete block when logging final minute.
+        if exec_mode == ExecutionMode::Emom {
+            let total_min = blk
+                .block_time_cap_sec
+                .map(|c| (c / 60).max(1))
+                .unwrap_or(blk.total_rounds.max(1) as u32);
+            let cur_min = ((elapsed_cond_sec as u32) / 60 + 1).min(total_min);
+            if cur_min >= total_min || (elapsed_cond_sec as u32) >= total_min * 60 {
+                blk.completed = true;
+                self.advance_to_next_block_or_finish(now_ms, tx);
+            } else {
+                active.phase = WorkoutPhase::ActiveSet;
+                active.last_active_screen = ActiveScreenKind::Workout;
+                self.persist_active_checkpoint(now_ms);
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+            }
+            return;
+        }
+
+        active.station_started_at_ms = now_ms;
+        active.interval_work_alert_fired = false;
 
         // Determine next transition:
         // 1. Cluster / Myo-Rep short pause (Solar Yellow, 15s, up to 3 mini-bursts)
@@ -4696,6 +5000,30 @@ impl State {
             if let Some(blk) = active.blocks.get_mut(b_idx) {
                 if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
                     row.rir = new_rir;
+                }
+            }
+        }
+        self.persist_active_checkpoint(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn adjust_last_logged_rpe(&mut self, new_rpe: f32, now_ms: i64, tx: &mut Tx) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let clamped = new_rpe.clamp(5.0, 10.0);
+        let Some(set_id) = active.last_logged_set_id.clone() else {
+            return;
+        };
+        let now_sec = now_ms / 1000;
+        if let Some(ws) = active.all_session_sets.iter_mut().find(|s| s.id == set_id) {
+            ws.actual_rpe = Some(clamped);
+            let _ = self.store.upsert_workout_set(ws, now_sec);
+        }
+        if let Some(b_idx) = active.last_logged_block_idx {
+            if let Some(blk) = active.blocks.get_mut(b_idx) {
+                if let Some(row) = blk.logged_sets.iter_mut().find(|r| r.set_id == set_id) {
+                    row.rpe = Some(clamped);
                 }
             }
         }
@@ -4976,6 +5304,7 @@ impl State {
             active.short_pause_burst = 0;
             active.rest_overrun_since_ms = None;
             active.station_started_at_ms = now_ms;
+            active.interval_work_alert_fired = false;
             active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
             Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
         }
@@ -5015,6 +5344,9 @@ impl State {
                 active.short_pause_burst = 0;
                 active.rest_overrun_since_ms = None;
                 active.station_started_at_ms = now_ms;
+                active.emom_last_rollover_min = 0;
+                active.amrap_cap_alert_fired = false;
+                active.interval_work_alert_fired = false;
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
                 Self::enter_current_slot_phase(active);
                 Self::sync_inputs_for_current_slot(&self.catalog, &self.location_equipment, active);
@@ -5756,8 +6088,11 @@ impl State {
         matches.sort_by(|a, b| {
             let a_prefix = !query.is_empty() && a.name.to_lowercase().starts_with(&query);
             let b_prefix = !query.is_empty() && b.name.to_lowercase().starts_with(&query);
+            let a_custom = self.catalog.is_custom(&a.id);
+            let b_custom = self.catalog.is_custom(&b.id);
             b_prefix
                 .cmp(&a_prefix)
+                .then_with(|| b_custom.cmp(&a_custom))
                 .then_with(|| b.is_compound.cmp(&a.is_compound))
                 .then_with(|| a.name.cmp(&b.name))
         });
@@ -5824,6 +6159,12 @@ impl State {
             exercises: vec![prescribed],
             sets,
             rest_between_sets_sec: rest_sec,
+            block_time_cap_sec: match execution_mode {
+                ExecutionMode::Amrap => Some(600),
+                ExecutionMode::Emom => Some((sets as u32) * 60),
+                _ => None,
+            },
+            work_interval_sec: (execution_mode == ExecutionMode::Interval).then_some(60),
         })
     }
 
@@ -5853,6 +6194,8 @@ impl State {
                     mut exercises,
                     sets,
                     rest_between_sets_sec: rest_sec,
+                    block_time_cap_sec,
+                    work_interval_sec,
                     ..
                 } = block;
                 if let Some(active) = &mut self.active {
@@ -5897,7 +6240,7 @@ impl State {
                         } else {
                             None
                         },
-                        block_time_cap_sec: None,
+                        block_time_cap_sec,
                         rest_between_sets_sec: rest_sec,
                         intra_set_rest_sec: if execution_mode == ExecutionMode::Cluster {
                             Some(15)
@@ -5919,6 +6262,8 @@ impl State {
                         active_slot: 0,
                         rest_between_sets_sec: rest_sec,
                         slot_warmup_idx: vec![0; slot_len],
+                        block_time_cap_sec,
+                        work_interval_sec,
                         logged_sets: Vec::new(),
                         completed: false,
                     });
@@ -5941,6 +6286,7 @@ impl State {
             Overlay::Info { return_to, .. } => match return_to {
                 InfoReturn::None => Overlay::None,
                 InfoReturn::History => Overlay::History,
+                InfoReturn::Catalog => Overlay::ExerciseCatalog,
                 InfoReturn::Lookahead => Overlay::Lookahead,
                 InfoReturn::Swap {
                     block_idx,
@@ -5949,7 +6295,20 @@ impl State {
                     block_idx: *block_idx,
                     slot_idx: *slot_idx,
                 },
+                InfoReturn::AddExercise(target) => Overlay::AddExercisePicker { target: *target },
             },
+            Overlay::CustomExerciseEditor { return_to, .. } => match return_to {
+                CustomEditorReturn::Catalog => Overlay::ExerciseCatalog,
+                CustomEditorReturn::AddExercise(target) => {
+                    Overlay::AddExercisePicker { target: *target }
+                }
+            },
+            Overlay::ConfirmDeleteCustomExercise { exercise_id } => {
+                Overlay::CustomExerciseEditor {
+                    editing_id: Some(exercise_id.clone()),
+                    return_to: CustomEditorReturn::Catalog,
+                }
+            }
             Overlay::EditWeightIncrement { equipment_id } => Overlay::EquipmentEditor {
                 equipment_id: equipment_id.clone(),
             },
@@ -5963,6 +6322,288 @@ impl State {
             _ => Overlay::None,
         };
         tx.haptic(Haptic::Selection);
+    }
+
+    // -------------------------------------------------------------------------
+    // Exercise Catalog Browser & Custom Exercise CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn open_exercise_catalog(&mut self, tx: &mut Tx) {
+        self.overlay = Overlay::ExerciseCatalog;
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn clear_catalog_filters(&mut self, tx: &mut Tx) {
+        self.catalog_search = TextEdit::default();
+        self.catalog_available_only = false;
+        self.catalog_category = None;
+        self.catalog_muscle_filter = None;
+        self.catalog_pattern_filter = None;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn active_catalog_advanced_filter_count(&self) -> usize {
+        usize::from(self.catalog_muscle_filter.is_some())
+            + usize::from(self.catalog_pattern_filter.is_some())
+    }
+
+    pub fn filtered_catalog_ids(&self) -> Vec<String> {
+        let query = self.catalog_search.text.trim().to_lowercase();
+        let mut ids: Vec<(bool, String, String)> = self
+            .catalog
+            .all()
+            .filter(|spec| {
+                if self.catalog_available_only
+                    && !anyset_engine::exercise_available(spec, &self.location_equipment)
+                {
+                    return false;
+                }
+                if let Some(cat) = self.catalog_category {
+                    if !catalog_category_matches(spec, cat) {
+                        return false;
+                    }
+                }
+                if let Some(muscle) = self.catalog_muscle_filter {
+                    if !spec.muscles.iter().any(|m| m.muscle == muscle) {
+                        return false;
+                    }
+                }
+                if let Some(pattern) = self.catalog_pattern_filter {
+                    if spec.pattern != pattern {
+                        return false;
+                    }
+                }
+                if !query.is_empty() {
+                    let name_hit = spec.name.to_lowercase().contains(&query);
+                    let id_hit = spec.id.to_lowercase().contains(&query);
+                    let eq_hit = equipment_label(&spec.primary_equipment)
+                        .to_lowercase()
+                        .contains(&query);
+                    let muscle_hit = spec
+                        .muscles
+                        .iter()
+                        .any(|m| muscle_label(m.muscle).to_lowercase().contains(&query));
+                    let pattern_hit = pattern_label(spec.pattern)
+                        .to_lowercase()
+                        .contains(&query);
+                    if !(name_hit || id_hit || eq_hit || muscle_hit || pattern_hit) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|spec| {
+                (
+                    !self.catalog.is_custom(&spec.id),
+                    spec.name.to_lowercase(),
+                    spec.id.clone(),
+                )
+            })
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    pub fn open_new_custom_exercise(
+        &mut self,
+        prefill_name: Option<String>,
+        return_to: CustomEditorReturn,
+        tx: &mut Tx,
+    ) {
+        self.custom_ex_name = TextEdit::new(prefill_name.unwrap_or_default());
+        self.custom_ex_notes = TextEdit::default();
+        self.custom_ex_category = ExerciseCategory::Strength;
+        self.custom_ex_pattern = MovementPattern::HorizontalPush;
+        self.custom_ex_primary_muscle = None;
+        self.custom_ex_secondary_muscles.clear();
+        self.custom_ex_secondary_expanded = false;
+        self.custom_ex_equipment = "dumbbell_pair".into();
+        self.custom_ex_load_display = LoadDisplayMode::PerHandPair;
+        self.custom_ex_error = None;
+        self.custom_ex_more_patterns_expanded = false;
+        self.overlay = Overlay::CustomExerciseEditor {
+            editing_id: None,
+            return_to,
+        };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn open_edit_custom_exercise(&mut self, exercise_id: &str, tx: &mut Tx) {
+        let Some(spec) = self.catalog.get(exercise_id).cloned() else {
+            return;
+        };
+        self.custom_ex_name = TextEdit::new(spec.name);
+        self.custom_ex_notes = TextEdit::new(spec.instructions.join("\n"));
+        self.custom_ex_category = if spec.category == ExerciseCategory::Olympic {
+            ExerciseCategory::Strength
+        } else {
+            spec.category
+        };
+        self.custom_ex_pattern = spec.pattern;
+        self.custom_ex_primary_muscle = spec
+            .muscles
+            .iter()
+            .find(|m| m.weight >= 0.99)
+            .or_else(|| spec.muscles.first())
+            .map(|m| m.muscle);
+        self.custom_ex_secondary_muscles = spec
+            .muscles
+            .iter()
+            .filter(|m| m.weight < 0.99 && Some(m.muscle) != self.custom_ex_primary_muscle)
+            .map(|m| m.muscle)
+            .collect();
+        self.custom_ex_secondary_expanded = !self.custom_ex_secondary_muscles.is_empty();
+        self.custom_ex_equipment = spec.primary_equipment;
+        self.custom_ex_load_display = spec.load_display;
+        self.custom_ex_error = None;
+        self.custom_ex_more_patterns_expanded = !is_core_custom_pattern(spec.pattern);
+        self.overlay = Overlay::CustomExerciseEditor {
+            editing_id: Some(exercise_id.to_string()),
+            return_to: CustomEditorReturn::Catalog,
+        };
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    pub fn save_custom_exercise(&mut self, now_ms: i64, tx: &mut Tx) {
+        let name = self.custom_ex_name.text.trim().to_string();
+        let Some(primary_muscle) = self.custom_ex_primary_muscle else {
+            self.custom_ex_error =
+                Some("Enter an exercise name and pick a primary muscle.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        };
+        if name.is_empty() {
+            self.custom_ex_error =
+                Some("Enter an exercise name and pick a primary muscle.".into());
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+
+        let (editing_id, return_to) = match &self.overlay {
+            Overlay::CustomExerciseEditor {
+                editing_id,
+                return_to,
+            } => (editing_id.clone(), *return_to),
+            _ => (None, CustomEditorReturn::Catalog),
+        };
+
+        let id = if let Some(existing_id) = editing_id {
+            existing_id
+        } else {
+            let base = format!("custom-{}", slugify_exercise_name(&name));
+            if self.catalog.get(&base).is_none() {
+                base
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}-{suffix}");
+                    if self.catalog.get(&candidate).is_none() {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            }
+        };
+
+        let mut muscles = vec![MuscleContribution {
+            muscle: primary_muscle,
+            weight: 1.0,
+        }];
+        let mut secondaries: Vec<MuscleGroup> = self
+            .custom_ex_secondary_muscles
+            .iter()
+            .copied()
+            .filter(|m| *m != primary_muscle)
+            .collect();
+        secondaries.sort();
+        for m in secondaries {
+            muscles.push(MuscleContribution {
+                muscle: m,
+                weight: 0.5,
+            });
+        }
+
+        let is_compound = is_compound_pattern(self.custom_ex_pattern);
+        let is_bodyweight = self.custom_ex_load_display == LoadDisplayMode::BodyweightPlus
+            || self.custom_ex_equipment == "none";
+        let instructions: Vec<String> = self
+            .custom_ex_notes
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        let (default_rep_min, default_rep_max, default_rest_sec, fatigue_cost) = if is_compound {
+            (8, 12, 90, 1.0)
+        } else {
+            (12, 15, 60, 0.65)
+        };
+
+        let spec = ExerciseSpec {
+            id,
+            name,
+            category: self.custom_ex_category,
+            pattern: self.custom_ex_pattern,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound,
+            is_unilateral: self.custom_ex_load_display == LoadDisplayMode::SingleImplement,
+            is_bodyweight,
+            load_display: self.custom_ex_load_display,
+            primary_equipment: self.custom_ex_equipment.clone(),
+            extra_equipment: Vec::new(),
+            muscles,
+            cap_escalation_chain: Vec::new(),
+            default_sets: 3,
+            default_rep_min,
+            default_rep_max,
+            default_rest_sec,
+            fatigue_cost,
+            warmup_eligible: is_compound && self.custom_ex_category == ExerciseCategory::Strength,
+            instructions,
+            tips: Vec::new(),
+            image_start: None,
+            image_peak: None,
+        };
+
+        if let Err(err) = self.store.upsert_custom_exercise(&spec, now_ms / 1000) {
+            self.custom_ex_error = Some(format!("Failed to save custom exercise: {err}"));
+            tx.haptic(Haptic::Notify(HapticOutcome::Error));
+            return;
+        }
+        let saved_name_lower = spec.name.to_lowercase();
+        let saved_available = anyset_engine::exercise_available(&spec, &self.location_equipment);
+        self.catalog.upsert_custom(spec);
+        self.custom_ex_error = None;
+        self.recompute_plan(now_ms);
+        self.overlay = match return_to {
+            CustomEditorReturn::Catalog => Overlay::ExerciseCatalog,
+            CustomEditorReturn::AddExercise(target) => {
+                if self.add_exercise_available_only && !saved_available {
+                    self.add_exercise_available_only = false;
+                }
+                let q = self.add_exercise_search.text.trim().to_lowercase();
+                if !q.is_empty() && !saved_name_lower.contains(&q) {
+                    self.add_exercise_search = TextEdit::default();
+                }
+                Overlay::AddExercisePicker { target }
+            }
+        };
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+    }
+
+    pub fn confirm_delete_custom_exercise(
+        &mut self,
+        exercise_id: &str,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let _ = self.store.delete_custom_exercise(exercise_id);
+        self.catalog.remove_custom(exercise_id);
+        self.recompute_plan(now_ms);
+        self.overlay = Overlay::ExerciseCatalog;
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
     /// Returns the most recent completed sets for `exercise_id` from recent in-memory history.
@@ -6256,11 +6897,121 @@ pub fn split_label(split: SplitKind) -> &'static str {
 }
 
 pub fn equipment_label(id: &str) -> &'static str {
-    EQUIPMENT_CATALOG
-        .iter()
-        .find(|t| t.id == id)
-        .map(|t| t.name)
-        .unwrap_or("Equipment")
+    if let Some(tpl) = EQUIPMENT_CATALOG.iter().find(|t| t.id == id) {
+        return tpl.name;
+    }
+    match id {
+        "none" | "" => "Bodyweight / None",
+        "smith_machine" => "Smith Machine",
+        "hack_squat" => "Hack Squat",
+        "chest_press_machine" => "Chest Press Machine",
+        "pec_deck" => "Pec Deck",
+        "calf_raise_machine" => "Calf Raise Machine",
+        "preacher_bench" => "Preacher Bench",
+        "back_extension" => "Back Extension",
+        "selectorized_machine" => "Selectorized Machine",
+        "plate_loaded_machine" => "Plate-Loaded Machine",
+        "suspension_trainer" => "Suspension Trainer",
+        "accessories" => "Accessories",
+        _ => "Equipment",
+    }
+}
+
+pub fn slugify_exercise_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "exercise".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn is_compound_pattern(pattern: MovementPattern) -> bool {
+    matches!(
+        pattern,
+        MovementPattern::HorizontalPush
+            | MovementPattern::VerticalPush
+            | MovementPattern::HorizontalPull
+            | MovementPattern::VerticalPull
+            | MovementPattern::Squat
+            | MovementPattern::Hinge
+            | MovementPattern::HipThrust
+    )
+}
+
+pub fn is_core_custom_pattern(pattern: MovementPattern) -> bool {
+    matches!(
+        pattern,
+        MovementPattern::HorizontalPush
+            | MovementPattern::VerticalPush
+            | MovementPattern::HorizontalPull
+            | MovementPattern::VerticalPull
+            | MovementPattern::Squat
+            | MovementPattern::Hinge
+            | MovementPattern::HipThrust
+            | MovementPattern::LateralRaise
+            | MovementPattern::ElbowFlexion
+            | MovementPattern::ElbowExtension
+            | MovementPattern::Core
+            | MovementPattern::Conditioning
+    )
+}
+
+pub fn catalog_category_label(cat: ExerciseCategory) -> &'static str {
+    match cat {
+        ExerciseCategory::Strength | ExerciseCategory::Olympic => "Strength",
+        ExerciseCategory::Plyometrics => "Plyo",
+        ExerciseCategory::Cardio => "Cardio",
+        ExerciseCategory::Stretching => "Stretch",
+    }
+}
+
+pub fn catalog_category_matches(spec: &ExerciseSpec, filter: ExerciseCategory) -> bool {
+    match filter {
+        ExerciseCategory::Strength => {
+            matches!(spec.category, ExerciseCategory::Strength | ExerciseCategory::Olympic)
+        }
+        other => spec.category == other,
+    }
+}
+
+pub fn load_display_label(mode: LoadDisplayMode) -> &'static str {
+    match mode {
+        LoadDisplayMode::PerHandPair => "Per-Hand Pair",
+        LoadDisplayMode::SingleImplement => "Single Implement",
+        LoadDisplayMode::TotalLoad => "Total Load",
+        LoadDisplayMode::StackSetting => "Stack Setting",
+        LoadDisplayMode::BandResistance => "Band",
+        LoadDisplayMode::BodyweightPlus => "Bodyweight+",
+    }
+}
+
+pub fn default_load_display_for_equipment(equipment_id: &str) -> LoadDisplayMode {
+    match equipment_id {
+        "dumbbell_pair" => LoadDisplayMode::PerHandPair,
+        "kettlebells" | "wall_ball" | "sandbag" => LoadDisplayMode::SingleImplement,
+        "cable_stack" | "lat_pulldown" | "seated_cable_row" | "leg_extension" | "leg_curl" => {
+            LoadDisplayMode::StackSetting
+        }
+        "resistance_bands" => LoadDisplayMode::BandResistance,
+        "none" | "pullup_bar" | "dip_station" | "adjustable_bench" | "power_rack" | "plyo_box" => {
+            LoadDisplayMode::BodyweightPlus
+        }
+        _ => LoadDisplayMode::TotalLoad,
+    }
 }
 
 pub fn equipment_category(id: &str) -> EquipmentFilterCategory {
@@ -6503,6 +7254,8 @@ fn logged_row_from_set(
         is_myo_mini: ws.set_kind == SetKind::MyoMini,
         distance_m: ws.actual_distance_m,
         duration_sec: ws.actual_duration_sec,
+        watts: ws.actual_watts,
+        calories: ws.actual_calories,
         rpe: ws.actual_rpe,
     }
 }
@@ -6676,6 +7429,8 @@ fn build_fallback_active_workout(
             active_slot: 0,
             rest_between_sets_sec: eb.rest_between_sets_sec,
             slot_warmup_idx: vec![0],
+            block_time_cap_sec: eb.block_time_cap_sec,
+            work_interval_sec: (eb.execution_mode == ExecutionMode::Interval).then_some(60),
             logged_sets,
             completed,
         });
@@ -6719,6 +7474,12 @@ fn build_fallback_active_workout(
         input_distance_m: 0.0,
         distance_step_m: 50.0,
         input_rpe: 8.0,
+        erg_metric_axis: ErgMetricAxis::Distance,
+        input_calories: 0.0,
+        input_watts: 0.0,
+        emom_last_rollover_min: 0,
+        amrap_cap_alert_fired: false,
+        interval_work_alert_fired: false,
         hands_free_myo_reps: false,
         rest_started_at_ms: last_set_ms,
         rest_overrun_since_ms: None,
@@ -6766,6 +7527,17 @@ pub fn format_lb(v: f32) -> String {
     } else {
         format!("{r:.2}")
     }
+}
+
+pub fn is_loaded_conditioning_equipment(eq: &str) -> bool {
+    matches!(
+        eq,
+        "sled_turf" | "sandbag" | "wall_ball" | "kettlebells" | "dumbbell_pair" | "olympic_barbell"
+    )
+}
+
+pub fn is_erg_equipment(eq: &str) -> bool {
+    matches!(eq, "ski_erg" | "rower" | "air_bike")
 }
 
 pub fn is_conditioning_mode(mode: ExecutionMode) -> bool {
@@ -6981,6 +7753,70 @@ pub fn start() {
             ("today-history", |s| {
                 s.overlay = Overlay::History;
             }),
+            ("catalog", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
+                s.custom_ex_pattern = MovementPattern::Squat;
+                s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+                s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
+                s.custom_ex_equipment = "leg_press".into();
+                s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
+                s.custom_ex_notes = TextEdit::new("Control 3s eccentric to full depth.");
+                s.save_custom_exercise(now, &mut tx);
+            }),
+            ("catalog-filters", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
+                s.custom_ex_pattern = MovementPattern::Squat;
+                s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+                s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
+                s.custom_ex_equipment = "leg_press".into();
+                s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
+                s.save_custom_exercise(now, &mut tx);
+                s.catalog_filters_expanded = true;
+                s.catalog_muscle_filter = Some(MuscleGroup::Quads);
+            }),
+            ("custom-editor", |s| {
+                let mut tx = Tx::default();
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::Catalog,
+                    &mut tx,
+                );
+                s.custom_ex_category = ExerciseCategory::Strength;
+                s.custom_ex_pattern = MovementPattern::Squat;
+                s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+                s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
+                s.custom_ex_secondary_expanded = true;
+                s.custom_ex_equipment = "leg_press".into();
+                s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
+                s.custom_ex_notes = TextEdit::new("Full depth with controlled 3s eccentric.\nDrive knees over toes smoothly.");
+            }),
+            ("add-exercise-custom", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.open_new_custom_exercise(
+                    Some("Pendulum Squat".into()),
+                    CustomEditorReturn::AddExercise(AddExerciseTarget::TodayPlan),
+                    &mut tx,
+                );
+                s.custom_ex_pattern = MovementPattern::Squat;
+                s.custom_ex_primary_muscle = Some(MuscleGroup::Quads);
+                s.custom_ex_secondary_muscles.insert(MuscleGroup::Glutes);
+                s.custom_ex_equipment = "leg_press".into();
+                s.custom_ex_load_display = LoadDisplayMode::TotalLoad;
+                s.save_custom_exercise(now, &mut tx);
+            }),
             ("readiness-18", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
@@ -7182,6 +8018,157 @@ pub fn start() {
                 s.include_warmup = false;
                 s.recompute_plan(now);
                 s.start_workout(now, &mut tx);
+            }),
+            ("workout-emom", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.openset_import_input = TextEdit::new(
+                    r#"{"openset_version":"1.0","type":"workout","id":"scene-emom","name":"10-Min EMOM","blocks":[{"id":"b1","execution_mode":"EMOM","rest_sec":0,"time_cap_sec":600,"sets":[{"id":"s1","exercise_id":"burpees","set_kind":"station","dimensions":["duration","rpe"],"duration_sec":42.0,"rpe":8.0}]}]}"#,
+                );
+                s.import_and_start_openset(now - 138_000, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.cta_lock_until_ms = 0;
+                    a.station_started_at_ms = now - 138_000;
+                    a.emom_last_rollover_min = 2;
+                    a.input_rpe = 8.0;
+                    if let Some(blk) = a.blocks.get_mut(0) {
+                        blk.current_round = 3;
+                        blk.logged_sets.push(LoggedRow {
+                            set_id: "emom-1".into(),
+                            set_number: 1,
+                            exercise_id: "burpees".into(),
+                            exercise_name: "Burpees".into(),
+                            display_weight_lb: 0.0,
+                            total_weight_lb: 0.0,
+                            reps: 0,
+                            rir: 0.0,
+                            is_myo_mini: false,
+                            distance_m: None,
+                            duration_sec: Some(41.0),
+                            watts: None,
+                            calories: None,
+                            rpe: Some(7.5),
+                        });
+                        blk.logged_sets.push(LoggedRow {
+                            set_id: "emom-2".into(),
+                            set_number: 2,
+                            exercise_id: "burpees".into(),
+                            exercise_name: "Burpees".into(),
+                            display_weight_lb: 0.0,
+                            total_weight_lb: 0.0,
+                            reps: 0,
+                            rir: 0.0,
+                            is_myo_mini: false,
+                            distance_m: None,
+                            duration_sec: Some(103.0),
+                            watts: None,
+                            calories: None,
+                            rpe: Some(8.0),
+                        });
+                    }
+                }
+            }),
+            ("workout-amrap", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.openset_import_input = TextEdit::new(
+                    r#"{"openset_version":"1.0","type":"workout","id":"scene-amrap","name":"10-Min AMRAP","blocks":[{"id":"b1","execution_mode":"AMRAP","rest_sec":0,"time_cap_sec":600,"sets":[{"id":"s1","exercise_id":"burpees","set_kind":"station","dimensions":["duration","rpe"],"duration_sec":40.0,"rpe":8.5}]}]}"#,
+                );
+                s.import_and_start_openset(now - 162_000, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.cta_lock_until_ms = 0;
+                    a.station_started_at_ms = now - 162_000;
+                    a.input_rpe = 8.5;
+                    if let Some(blk) = a.blocks.get_mut(0) {
+                        for (n, sec) in [(1u16, 38.0f32), (2, 79.0), (3, 121.0), (4, 159.0)] {
+                            blk.logged_sets.push(LoggedRow {
+                                set_id: format!("amrap-{n}"),
+                                set_number: n,
+                                exercise_id: "burpees".into(),
+                                exercise_name: "Burpees".into(),
+                                display_weight_lb: 0.0,
+                                total_weight_lb: 0.0,
+                                reps: 0,
+                                rir: 0.0,
+                                is_myo_mini: false,
+                                distance_m: None,
+                                duration_sec: Some(sec),
+                                watts: None,
+                                calories: None,
+                                rpe: Some(8.5),
+                            });
+                        }
+                        blk.current_round = 5;
+                    }
+                }
+            }),
+            ("workout-sled", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.load_sample_conditioning_openset(&mut tx);
+                s.import_and_start_openset(now - 48_000, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.cta_lock_until_ms = 0;
+                    a.station_started_at_ms = now - 48_000;
+                    a.input_weight_lb = 335.0;
+                    a.input_distance_m = 50.0;
+                    a.input_rpe = 8.5;
+                    if let Some(blk) = a.blocks.get_mut(0) {
+                        blk.logged_sets.push(LoggedRow {
+                            set_id: "sled-1".into(),
+                            set_number: 1,
+                            exercise_id: "sled-push".into(),
+                            exercise_name: "Sled Push (50m)".into(),
+                            display_weight_lb: 335.0,
+                            total_weight_lb: 335.0,
+                            reps: 0,
+                            rir: 0.0,
+                            is_myo_mini: false,
+                            distance_m: Some(50.0),
+                            duration_sec: Some(88.0),
+                            watts: None,
+                            calories: None,
+                            rpe: Some(8.5),
+                        });
+                        blk.current_round = 2;
+                    }
+                }
+            }),
+            ("workout-erg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.openset_import_input = TextEdit::new(
+                    r#"{"openset_version":"1.0","type":"workout","id":"scene-erg","name":"Rowing Machine Intervals","blocks":[{"id":"b1","execution_mode":"INTERVAL","rest_sec":60,"sets":[{"id":"s1","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration","watts","calories","rpe"],"distance_m":1000.0,"duration_sec":60.0,"watts":220.0,"calories":62.0,"rpe":8.5},{"id":"s2","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0},{"id":"s3","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0},{"id":"s4","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0}]}]}"#,
+                );
+                s.import_and_start_openset(now - 22_000, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.cta_lock_until_ms = 0;
+                    a.station_started_at_ms = now - 22_000;
+                    a.erg_metric_axis = ErgMetricAxis::Watts;
+                    a.input_distance_m = 1000.0;
+                    a.input_watts = 220.0;
+                    a.input_calories = 62.0;
+                    a.input_rpe = 8.5;
+                    if let Some(blk) = a.blocks.get_mut(0) {
+                        blk.logged_sets.push(LoggedRow {
+                            set_id: "erg-1".into(),
+                            set_number: 1,
+                            exercise_id: "rowing-machine".into(),
+                            exercise_name: "Rowing Machine".into(),
+                            display_weight_lb: 0.0,
+                            total_weight_lb: 0.0,
+                            reps: 0,
+                            rir: 0.0,
+                            is_myo_mini: false,
+                            distance_m: Some(1000.0),
+                            duration_sec: Some(59.0),
+                            watts: Some(215.0),
+                            calories: Some(58.0),
+                            rpe: Some(8.0),
+                        });
+                        blk.current_round = 2;
+                    }
+                }
             }),
             ("warmup-mobility", |s| {
                 let mut tx = Tx::default();
@@ -8012,9 +8999,11 @@ mod tests {
         );
         assert!(rt.find("conditioning_station_body").is_some());
 
-        // Adjust distance 50m -> 60m and RPE 8.5 -> 9.0, advance wall-clock 92s, log station
+        // Prescribed target RPE is shown on the active station (no pre-effort RPE stepper);
+        // adjust distance 50m -> 60m, advance wall-clock 92s, log station -> logs prescribed RPE 8.5
+        assert!(rt.find("cond_target_rpe").is_some());
+        assert!(rt.find("rpe_inc").is_none());
         tap(&mut rt, "dist_inc", 0.5);
-        tap(&mut rt, "rpe_inc", 0.6);
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 92_000) as u64));
         rt.frame(0.7);
         tap(&mut rt, "log_set_btn", 0.8);
@@ -8024,7 +9013,7 @@ mod tests {
         assert_eq!(logged.actual_distance_m, Some(60.0));
         assert!(logged.actual_duration_sec.unwrap() >= 90.0);
         assert!(logged.actual_pace_sec_per_km.is_some());
-        assert_eq!(logged.actual_rpe, Some(9.0));
+        assert_eq!(logged.actual_rpe, Some(8.5));
     }
 
     #[test]
@@ -9662,6 +10651,649 @@ mod tests {
         assert_eq!(format_lb(53.75), "53.75");
         assert_eq!(format_lb(52.5), "52.5");
         assert_eq!(format_lb(55.0), "55");
+    }
+
+    #[test]
+    fn custom_exercise_persists_merges_and_participates_in_recovery_caps_planning_swaps_and_openset() {
+        use anyset_domain::{EquipmentConstraint, LocationEquipment, MuscleContribution};
+
+        let now_sec: i64 = 1_798_500_000;
+        let mut store = LocalStore::open_in_memory("custom-ex-test").unwrap();
+        let custom = ExerciseSpec {
+            id: "custom-pendulum-squat".into(),
+            name: "Pendulum Squat".into(),
+            category: ExerciseCategory::Strength,
+            pattern: MovementPattern::Squat,
+            auto_pick_tier: AutoPickTier::Mainstream,
+            is_compound: true,
+            is_unilateral: false,
+            is_bodyweight: false,
+            load_display: LoadDisplayMode::TotalLoad,
+            primary_equipment: "leg_press".into(),
+            extra_equipment: Vec::new(),
+            muscles: vec![
+                MuscleContribution {
+                    muscle: MuscleGroup::Quads,
+                    weight: 1.0,
+                },
+                MuscleContribution {
+                    muscle: MuscleGroup::Glutes,
+                    weight: 0.5,
+                },
+            ],
+            cap_escalation_chain: Vec::new(),
+            default_sets: 3,
+            default_rep_min: 8,
+            default_rep_max: 12,
+            default_rest_sec: 90,
+            fatigue_cost: 1.0,
+            warmup_eligible: true,
+            instructions: vec!["Control 3s eccentric.".into()],
+            tips: Vec::new(),
+            image_start: None,
+            image_peak: None,
+        };
+        store.upsert_custom_exercise(&custom, now_sec).unwrap();
+
+        let mut catalog = load_catalog();
+        catalog.merge_custom_exercises(store.list_custom_exercises().unwrap());
+        assert!(catalog.is_custom("custom-pendulum-squat"));
+
+        let eq = vec![LocationEquipment {
+            location_id: "loc-gym".into(),
+            equipment_id: "leg_press".into(),
+            available: true,
+            constraint: EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 90.0,
+                max_total_lb: Some(200.0),
+                smallest_plate_pair_lb: 10.0,
+                plate_pairs: None,
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: now_sec,
+        }];
+
+        // Logged set credits Quads (1.0) and Glutes (0.5) in recovery
+        let set = WorkoutSet {
+            id: "set-custom-1".into(),
+            block_id: "blk-custom-1".into(),
+            exercise_id: "custom-pendulum-squat".into(),
+            set_index: 1,
+            set_kind: SetKind::Working,
+            target_weight_lb: Some(180.0),
+            target_reps_min: Some(8),
+            target_reps_max: Some(12),
+            target_rir: Some(2.0),
+            actual_weight_lb: Some(180.0),
+            actual_reps: Some(10),
+            actual_rir: Some(2.0),
+            target_distance_m: None,
+            target_duration_sec: None,
+            target_pace_sec_per_km: None,
+            actual_distance_m: None,
+            actual_duration_sec: None,
+            actual_pace_sec_per_km: None,
+            actual_watts: None,
+            actual_calories: None,
+            actual_rpe: None,
+            actual_rest_sec: Some(90),
+            completed_at: Some(now_sec - 3600),
+        };
+        let recovery = compute_recovery(&catalog, &[], &[set.clone()], now_sec);
+        let quads_sets = recovery
+            .muscles
+            .get(&MuscleGroup::Quads)
+            .map(|m| m.weekly_effective_sets)
+            .unwrap_or(0.0);
+        let glutes_sets = recovery
+            .muscles
+            .get(&MuscleGroup::Glutes)
+            .map(|m| m.weekly_effective_sets)
+            .unwrap_or(0.0);
+        assert!(
+            (quads_sets - 1.0).abs() < 0.01 && (glutes_sets - 0.5).abs() < 0.01,
+            "expected Quads=1.0 and Glutes=0.5, got {quads_sets} / {glutes_sets}"
+        );
+
+        // Prescription respects equipment cap
+        let prescribed = prescribe_exercise(&catalog, &custom, &eq, 320.0, 2.0);
+        assert!(
+            prescribed.display_setting_lb <= 200.0 + 1e-3,
+            "expected prescribed load <= 200 lb cap, got {}",
+            prescribed.display_setting_lb
+        );
+        assert!(prescribed.cap_adaptation.is_some());
+
+        // Planning & swap ranking include the custom exercise
+        let empty_prefs = HashMap::new();
+        let mut plan_cat = ExerciseCatalog::from_specs(vec![]);
+        plan_cat.merge_custom_exercises(store.list_custom_exercises().unwrap());
+        let planned = plan_workout(
+            &plan_cat,
+            &PlanRequest {
+                location_equipment: &eq,
+                history: &[],
+                recovery: &recovery,
+                target_duration_min: 45,
+                split_override: Some(SplitKind::Lower),
+                include_warmup: false,
+                include_pre_set_warmups: false,
+                pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
+                include_plyo: false,
+                include_cardio: false,
+                include_stretch: false,
+                allow_supersets: true,
+                default_target_rir: 2.0,
+                rest_duration_scale: 1.0,
+                exercise_preferences: &empty_prefs,
+                include_advanced_lifts: false,
+                show_high_rep_tempo_cues: true,
+                bypass_reacclimation: false,
+                now_epoch_sec: now_sec,
+            },
+        );
+        assert!(
+            planned
+                .blocks
+                .iter()
+                .flat_map(|b| &b.exercises)
+                .any(|e| e.exercise_id == "custom-pendulum-squat"),
+            "custom exercise should be picked by plan_workout when equipment matches"
+        );
+
+        let anchor = catalog
+            .by_pattern(MovementPattern::Squat)
+            .into_iter()
+            .find(|e| {
+                e.id != "custom-pendulum-squat"
+                    && e.primary_muscles().collect::<Vec<_>>() == vec![MuscleGroup::Quads]
+            })
+            .cloned()
+            .expect("built-in quad-primary squat exercise exists");
+        let swaps = rank_similar_swaps(
+            &catalog,
+            &anchor,
+            false,
+            &eq,
+            &[],
+            2.0,
+            &empty_prefs,
+            now_sec,
+            false,
+            100,
+        );
+        assert!(
+            swaps.iter().any(|c| c.exercise_id == "custom-pendulum-squat"),
+            "custom pendulum squat should appear as a squat swap candidate"
+        );
+
+        // Lossless OpenSet v1 JSON export
+        let block = ExerciseBlock {
+            id: "blk-custom-1".into(),
+            session_id: "sess-custom-1".into(),
+            block_order: 0,
+            execution_mode: ExecutionMode::Sequential,
+            group_label: None,
+            group_slot: None,
+            transition_sec: None,
+            planned_exercise_id: "custom-pendulum-squat".into(),
+            cap_adaptation: prescribed.cap_adaptation.clone(),
+            tempo_cue: None,
+            burst_target_count: None,
+            block_time_cap_sec: None,
+            rest_between_sets_sec: 90,
+            intra_set_rest_sec: None,
+        };
+        let doc = export_workout("sess-custom-1", "Lower", Some("loc-gym"), &[block], &[set]);
+        let json = serde_json::to_string(&doc).expect("serialize OpenSet v1 doc");
+        assert!(json.contains("custom-pendulum-squat"));
+        let (imp_blocks, imp_sets) =
+            import_workout_json(&json).expect("re-import OpenSet v1 doc");
+        assert_eq!(imp_blocks[0].planned_exercise_id, "custom-pendulum-squat");
+        assert_eq!(imp_sets[0].exercise_id, "custom-pendulum-squat");
+    }
+
+    #[test]
+    fn catalog_browser_search_filters_and_custom_exercise_crud_work_end_to_end() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let vw = 360.0f32;
+        let vh = 800.0f32;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(State::new_in_memory(base_ms), view::view, (vw, vh), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<State>, key: &str| -> [f32; 4] {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .unwrap_or_else(|| panic!("expected rect for key `{key}`"))
+        };
+
+        // 1. Today has no competing Catalog button; Exercise Library opens from History ("Exercises")
+        assert!(
+            rt.find("today_catalog_btn").is_none(),
+            "Catalog button must not appear on Today launchpad"
+        );
+        tap(&mut rt, "history_btn", 0.05);
+        assert_eq!(rt.state.overlay, Overlay::History);
+        tap(&mut rt, "history_catalog_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+
+        // Narrow 360dp check: all 5 category chips & top filter row fit with zero overflow
+        for key in [
+            "catalog_new_custom_btn",
+            "catalog_avail_toggle",
+            "catalog_filters_toggle",
+            "catalog_cat_all",
+            "catalog_cat_strength",
+            "catalog_cat_plyo",
+            "catalog_cat_cardio",
+            "catalog_cat_stretch",
+        ] {
+            let r = rect_of(&rt, key);
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= vw + 0.5,
+                "{key} overflowed 360dp viewport: rect={r:?}"
+            );
+        }
+
+        // 2. Search "bench", toggle Available Here, open Info, return to Catalog
+        rt.state.catalog_search = TextEdit::new("bench");
+        rt.frame(0.2);
+        let all_bench = rt.state.filtered_catalog_ids();
+        assert!(!all_bench.is_empty());
+
+        tap(&mut rt, "catalog_avail_toggle", 0.3);
+        assert!(rt.state.catalog_available_only);
+        let avail_bench = rt.state.filtered_catalog_ids();
+        assert!(avail_bench.len() <= all_bench.len());
+        let first_id = avail_bench[0].clone();
+
+        tap(&mut rt, &format!("catalog_ex_{first_id}"), 0.4);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                return_to: InfoReturn::Catalog,
+                ..
+            }
+        ));
+        tap(&mut rt, "overlay_close_btn", 0.5);
+        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+
+        // 3. Create custom exercise with validation check first
+        tap(&mut rt, "catalog_new_custom_btn", 0.6);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::CustomExerciseEditor {
+                editing_id: None,
+                return_to: CustomEditorReturn::Catalog,
+            }
+        );
+        // Silent save blocked with visible error
+        tap(&mut rt, "custom_ex_save_btn", 0.7);
+        assert!(rt.state.custom_ex_error.is_some());
+        assert!(rt.find("custom_ex_error").is_some());
+
+        let scroll_and_tap = |rt: &mut Runtime<State>, key: &str, t_sec: f64| {
+            for step in 0..20 {
+                let r = rect_of(rt, key);
+                let cy = r[1] + r[3] * 0.5;
+                if cy >= 100.0 && cy <= vh - 120.0 {
+                    break;
+                }
+                let delta = if cy > vh - 120.0 { -220.0 } else { 220.0 };
+                rt.wheel(vw * 0.5, vh * 0.45, delta);
+                rt.frame(t_sec + (step as f64) * 0.001);
+            }
+            tap(rt, key, t_sec + 0.03);
+        };
+
+        // Fill out Pendulum Squat
+        rt.state.custom_ex_name = TextEdit::new("Pendulum Squat");
+        rt.frame(0.75);
+        scroll_and_tap(&mut rt, "custom_ex_pat_squat", 0.8);
+        scroll_and_tap(&mut rt, "custom_ex_primary_quads", 0.85);
+        scroll_and_tap(&mut rt, "custom_ex_eq_leg_press", 0.9);
+        scroll_and_tap(&mut rt, "custom_ex_load_total", 0.95);
+        tap(&mut rt, "custom_ex_save_btn", 1.0);
+
+        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+        assert!(rt.state.catalog.is_custom("custom-pendulum-squat"));
+        assert_eq!(rt.state.store.list_custom_exercises().unwrap().len(), 1);
+
+        // Reset filter so Pendulum Squat is visible even at Home Gym (no leg press)
+        tap(&mut rt, "catalog_avail_toggle", 1.05);
+        tap(&mut rt, "catalog_search_clear", 1.1);
+        assert!(rt.find("catalog_ex_custom-pendulum-squat").is_some());
+
+        // 4. Open Info -> Edit Custom Exercise -> Delete with confirmation
+        tap(&mut rt, "catalog_ex_custom-pendulum-squat", 1.15);
+        assert!(rt.find("info_edit_custom_btn").is_some());
+        tap(&mut rt, "info_edit_custom_btn", 1.2);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::CustomExerciseEditor {
+                editing_id: Some("custom-pendulum-squat".into()),
+                return_to: CustomEditorReturn::Catalog,
+            }
+        );
+        rt.state.custom_ex_name = TextEdit::new("Pendulum Squat Deep");
+        rt.frame(1.25);
+        tap(&mut rt, "custom_ex_save_btn", 1.3);
+        assert_eq!(
+            rt.state.catalog.get("custom-pendulum-squat").unwrap().name,
+            "Pendulum Squat Deep"
+        );
+
+        tap(&mut rt, "catalog_ex_custom-pendulum-squat", 1.35);
+        tap(&mut rt, "info_edit_custom_btn", 1.4);
+        tap(&mut rt, "custom_ex_delete_btn", 1.45);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::ConfirmDeleteCustomExercise { .. }
+        ));
+        tap(&mut rt, "confirm_delete_custom_yes", 1.5);
+        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+        assert!(!rt.state.catalog.is_custom("custom-pendulum-squat"));
+        assert!(rt.state.store.list_custom_exercises().unwrap().is_empty());
+
+        // 5. Verify Settings entry point opens Exercise Library, and + Add Exercise -> + Custom returns to picker
+        tap(&mut rt, "overlay_close_btn", 1.55);
+        assert_eq!(rt.state.overlay, Overlay::None);
+        tap(&mut rt, "sync_settings_btn", 1.6);
+        assert_eq!(rt.state.overlay, Overlay::Settings);
+        scroll_and_tap(&mut rt, "settings_catalog_btn", 1.65);
+        assert_eq!(rt.state.overlay, Overlay::ExerciseCatalog);
+        tap(&mut rt, "overlay_close_btn", 1.7);
+        assert_eq!(rt.state.overlay, Overlay::None);
+
+        // Open + Add Exercise to Plan -> open Info on a row (returns to picker) -> + Custom (returns to picker)
+        scroll_and_tap(&mut rt, "today_add_exercise_btn", 1.75);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+        let r_custom = rect_of(&rt, "add_ex_new_custom_btn");
+        assert!(
+            r_custom[0] >= 0.0 && r_custom[0] + r_custom[2] <= vw + 0.5,
+            "add_ex_new_custom_btn overflowed 360dp viewport: {r_custom:?}"
+        );
+        let first_pick_id = rt.state.filtered_add_exercise_candidates(1)[0].0.id.clone();
+        tap(&mut rt, &format!("add_ex_info_{first_pick_id}"), 1.8);
+        assert!(matches!(
+            rt.state.overlay,
+            Overlay::Info {
+                return_to: InfoReturn::AddExercise(AddExerciseTarget::TodayPlan),
+                ..
+            }
+        ));
+        tap(&mut rt, "overlay_close_btn", 1.85);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+
+        rt.state.add_exercise_search = TextEdit::new("Belt Squat");
+        rt.frame(1.9);
+        tap(&mut rt, "add_ex_new_custom_btn", 1.95);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::CustomExerciseEditor {
+                editing_id: None,
+                return_to: CustomEditorReturn::AddExercise(AddExerciseTarget::TodayPlan),
+            }
+        );
+        assert_eq!(rt.state.custom_ex_name.text, "Belt Squat");
+        scroll_and_tap(&mut rt, "custom_ex_pat_squat", 2.0);
+        scroll_and_tap(&mut rt, "custom_ex_primary_quads", 2.05);
+        tap(&mut rt, "custom_ex_save_btn", 2.1);
+        assert_eq!(
+            rt.state.overlay,
+            Overlay::AddExercisePicker {
+                target: AddExerciseTarget::TodayPlan
+            }
+        );
+        assert!(rt.find("add_ex_pick_custom-belt-squat").is_some());
+    }
+
+    #[test]
+    fn emom_countdown_fires_rollover_alert_and_logs_minute_sets() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let mut st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        st.openset_import_input = TextEdit::new(
+            r#"{"openset_version":"1.0","type":"workout","id":"test-emom","name":"3-Min EMOM","blocks":[{"id":"b1","execution_mode":"EMOM","rest_sec":0,"time_cap_sec":180,"sets":[{"id":"s1","exercise_id":"burpees","set_kind":"station","dimensions":["duration","rpe"],"duration_sec":40.0,"rpe":8.0}]}]}"#,
+        );
+        st.import_and_start_openset(base_ms, &mut Tx::default());
+        assert_eq!(st.screen, Screen::Workout);
+        assert_eq!(st.active.as_ref().unwrap().blocks[0].block_time_cap_sec, Some(180));
+        assert_eq!(st.active.as_ref().unwrap().blocks[0].total_rounds, 3);
+        recorder.take_calls();
+
+        // Advance to 61s -> rollover fires ShortPause alert and increments minute to 2 of 3
+        assert!(st.poll_timers(base_ms + 61_000, &mut Tx::default()));
+        assert_eq!(st.active.as_ref().unwrap().emom_last_rollover_min, 1);
+        assert_eq!(st.active.as_ref().unwrap().blocks[0].current_round, 2);
+        let calls = recorder.take_calls();
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            RecordedPlatformCall::PlayAlert {
+                kind: TimerKind::ShortPause,
+                ..
+            }
+        )));
+
+        // Re-polling in same minute does NOT re-fire alert
+        assert!(!st.poll_timers(base_ms + 70_000, &mut Tx::default()));
+
+        // Logging minute 2 does NOT reset station_started_at_ms or enter LongRest
+        let mut rt = Runtime::new(
+            st,
+            view::view,
+            (412.0, 915.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 70_000) as u64));
+        rt.frame(0.0);
+        tap(&mut rt, "log_set_btn", 0.1);
+        let active = rt.state.active.as_ref().unwrap();
+        assert_eq!(active.phase, WorkoutPhase::ActiveSet);
+        assert_eq!(active.station_started_at_ms, base_ms);
+        assert_eq!(active.blocks[0].logged_sets.len(), 1);
+        assert_eq!(active.blocks[0].logged_sets[0].set_number, 1);
+    }
+
+    #[test]
+    fn amrap_logs_rounds_without_resetting_clock_and_alerts_at_zero() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let recorder = RecordingPlatformBridge::default();
+        let mut st = State::new_in_memory_with_platform(base_ms, Box::new(recorder.clone()));
+        st.openset_import_input = TextEdit::new(
+            r#"{"openset_version":"1.0","type":"workout","id":"test-amrap","name":"2-Min AMRAP","blocks":[{"id":"b1","execution_mode":"AMRAP","rest_sec":0,"time_cap_sec":120,"sets":[{"id":"s1","exercise_id":"burpees","set_kind":"station","dimensions":["duration"],"duration_sec":30.0}]}]}"#,
+        );
+        st.import_and_start_openset(base_ms, &mut Tx::default());
+        recorder.take_calls();
+
+        let mut rt = Runtime::new(
+            st,
+            view::view,
+            (412.0, 915.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 25_000) as u64));
+        rt.frame(0.0);
+        // Log round 1 at +25s
+        tap(&mut rt, "log_set_btn", 0.1);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert_eq!(rt.state.active.as_ref().unwrap().station_started_at_ms, base_ms);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.len(), 1);
+
+        // Log round 2 after >600ms CTA lock at +55s
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 55_000) as u64));
+        rt.frame(0.85);
+        tap(&mut rt, "log_set_btn", 0.9);
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::ActiveSet);
+        assert_eq!(rt.state.active.as_ref().unwrap().station_started_at_ms, base_ms);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.len(), 2);
+
+        // Advance past 120s cap -> fires LongRest completion alert once
+        assert!(rt.state.poll_timers(base_ms + 121_000, &mut Tx::default()));
+        assert!(rt.state.active.as_ref().unwrap().amrap_cap_alert_fired);
+        assert!(recorder.take_calls().iter().any(|c| matches!(
+            c,
+            RecordedPlatformCall::PlayAlert {
+                kind: TimerKind::LongRest,
+                ..
+            }
+        )));
+
+        // Tapping CTA after cap finishes AMRAP without adding a phantom 3rd round
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 122_000) as u64));
+        rt.frame(2.0);
+        tap(&mut rt, "log_set_btn", 2.1);
+        assert_eq!(rt.state.active.as_ref().unwrap().blocks[0].logged_sets.len(), 2);
+        assert!(rt.state.active.as_ref().unwrap().blocks[0].completed);
+    }
+
+    #[test]
+    fn sled_push_exposes_both_load_and_distance_and_erg_logs_watts_and_calories() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut st = State::new_in_memory(base_ms);
+        st.select_location(crate::seed::GYM_LOC_ID, base_ms, &mut Tx::default());
+        st.openset_import_input = TextEdit::new(
+            r#"{"openset_version":"1.0","type":"workout","id":"sled-and-erg","name":"Sled + RowErg","blocks":[{"id":"b1","execution_mode":"FOR_TIME","rest_sec":60,"sets":[{"id":"st-1","exercise_id":"sled-push","set_kind":"station","dimensions":["load","distance","duration","rpe"],"load_lb":335.0,"distance_m":50.0,"duration_sec":80.0,"rpe":8.5}]},{"id":"b2","execution_mode":"INTERVAL","rest_sec":60,"sets":[{"id":"erg-1","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0},{"id":"erg-2","exercise_id":"rowing-machine","set_kind":"interval","dimensions":["distance","duration"],"distance_m":1000.0,"duration_sec":60.0}]}]}"#,
+        );
+        st.import_and_start_openset(base_ms, &mut Tx::default());
+
+        let mut rt = Runtime::new(
+            st,
+            view::view,
+            (412.0, 915.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 45_000) as u64));
+        rt.frame(0.0);
+
+        // Sled Push exposes prescribed Target RPE badge + simultaneous load (weight_inc) & distance (dist_inc)
+        assert!(rt.find("cond_target_rpe").is_some());
+        assert!(rt.find("rpe_inc").is_none());
+        assert!(rt.find("weight_inc").is_some());
+        assert!(rt.find("dist_inc").is_some());
+
+        let initial_sled_lb = rt.state.active.as_ref().unwrap().input_weight_lb;
+        tap(&mut rt, "weight_inc", 0.1);
+        tap(&mut rt, "dist_inc", 0.2);
+        let updated_sled_lb = rt.state.active.as_ref().unwrap().input_weight_lb;
+        assert!(updated_sled_lb > initial_sled_lb);
+        assert_eq!(rt.state.active.as_ref().unwrap().input_distance_m, 60.0);
+
+        tap(&mut rt, "log_set_btn", 0.3);
+        let sess_id = rt.state.active.as_ref().unwrap().session_id.clone();
+        let sled_blk_id = rt.state.active.as_ref().unwrap().blocks[0].block_id.clone();
+        let stored_sled_sets = rt.state.store.list_sets_for_block(&sled_blk_id).unwrap();
+        assert_eq!(stored_sled_sets.len(), 1);
+        assert_eq!(stored_sled_sets[0].actual_weight_lb, Some(updated_sled_lb));
+        assert_eq!(stored_sled_sets[0].actual_distance_m, Some(60.0));
+
+        // Advanced to RowErg INTERVAL block -> toggle Power (W) and Calories, log set
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[1].execution_mode,
+            ExecutionMode::Interval
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 75_000) as u64));
+        rt.frame(1.0);
+        tap(&mut rt, "erg_axis_watts", 1.1);
+        tap(&mut rt, "watts_inc", 1.2);
+        tap(&mut rt, "watts_inc", 1.3);
+        tap(&mut rt, "erg_axis_calories", 1.4);
+        tap(&mut rt, "cal_inc", 1.5);
+        tap(&mut rt, "cal_inc", 1.6);
+        tap(&mut rt, "log_set_btn", 1.7);
+
+        let erg_blk_id = rt.state.active.as_ref().unwrap().blocks[1].block_id.clone();
+        let stored_erg_sets = rt.state.store.list_sets_for_block(&erg_blk_id).unwrap();
+        assert_eq!(stored_erg_sets.len(), 1);
+        assert_eq!(stored_erg_sets[0].set_kind, SetKind::Interval);
+        assert_eq!(stored_erg_sets[0].actual_watts, Some(20.0));
+        assert_eq!(stored_erg_sets[0].actual_calories, Some(10.0));
+        assert_eq!(rt.state.active.as_ref().unwrap().phase, WorkoutPhase::LongRest);
+
+        // During Interval Rest, post-effort RPE adjustment replaces RIR and persists actual_rpe to SQLite
+        assert!(rt.find("rpe_set_9").is_some());
+        assert!(rt.find("rir_set_2").is_none());
+        tap(&mut rt, "rpe_set_9", 1.8);
+        let stored_erg_sets = rt.state.store.list_sets_for_block(&erg_blk_id).unwrap();
+        assert_eq!(stored_erg_sets[0].actual_rpe, Some(9.0));
+        assert_eq!(
+            rt.state.active.as_ref().unwrap().blocks[1].logged_sets[0].rpe,
+            Some(9.0)
+        );
+
+        // Verify OpenSet v1 export contains watts and calories
+        let all_blocks = rt.state.store.list_exercise_blocks(&sess_id).unwrap();
+        let mut all_sets = stored_sled_sets;
+        all_sets.extend(stored_erg_sets);
+        let doc = anyset_openset::export_workout(&sess_id, "Sled + RowErg", None, &all_blocks, &all_sets);
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"watts\":20.0"), "expected watts in OpenSet JSON: {json}");
+        assert!(json.contains("\"calories\":10.0"), "expected calories in OpenSet JSON: {json}");
+    }
+
+    #[test]
+    fn wall_ball_loaded_reps_conditioning_persists_load_and_reps() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let mut st = State::new_in_memory(base_ms);
+        st.select_location(crate::seed::GYM_LOC_ID, base_ms, &mut Tx::default());
+        st.openset_import_input = TextEdit::new(
+            r#"{"openset_version":"1.0","type":"workout","id":"wall-ball-emom","name":"Wall Ball EMOM","blocks":[{"id":"b1","execution_mode":"EMOM","rest_sec":0,"time_cap_sec":180,"sets":[{"id":"wb-1","exercise_id":"wall-ball","set_kind":"station","dimensions":["load","reps","duration","rpe"],"load_lb":14.0,"reps":15,"duration_sec":40.0,"rpe":8.0}]}]}"#,
+        );
+        st.import_and_start_openset(base_ms, &mut Tx::default());
+
+        let mut rt = Runtime::new(
+            st,
+            view::view,
+            (412.0, 915.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 35_000) as u64));
+        rt.frame(0.0);
+
+        // Wall Ball exposes BOTH load (weight_inc) and reps (reps_inc) simultaneously
+        assert!(rt.find("weight_inc").is_some());
+        assert!(rt.find("reps_inc").is_some());
+        assert!(rt.find("dist_inc").is_none());
+
+        tap(&mut rt, "weight_inc", 0.1);
+        tap(&mut rt, "reps_inc", 0.2);
+        tap(&mut rt, "log_set_btn", 0.3);
+
+        let wb_blk_id = rt.state.active.as_ref().unwrap().blocks[0].block_id.clone();
+        let stored_sets = rt.state.store.list_sets_for_block(&wb_blk_id).unwrap();
+        assert_eq!(stored_sets.len(), 1);
+        assert_eq!(stored_sets[0].actual_weight_lb, Some(20.0));
+        assert_eq!(stored_sets[0].actual_reps, Some(16));
     }
 
     #[test]

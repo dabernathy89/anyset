@@ -941,10 +941,14 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     scroll_body = scroll_body
         .child(gauges)
         .child(
-            text(if s.active.is_some() { "NEXT PLAN" } else { "TODAY'S PLAN" })
-                .key("today_plan_heading")
-                .font(mono(12.0, 700.0))
-                .color(Color::srgb(TEXT_SECONDARY)),
+            text(if s.active.is_some() {
+                "NEXT PLAN"
+            } else {
+                "TODAY'S PLAN"
+            })
+            .key("today_plan_heading")
+            .font(mono(12.0, 700.0))
+            .color(Color::srgb(TEXT_SECONDARY)),
         )
         .child(plan_rows.key("today_plan_rows"))
         .child(
