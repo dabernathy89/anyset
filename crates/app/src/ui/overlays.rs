@@ -10,12 +10,12 @@ use anyset_domain::{
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{
-    AddExerciseTarget, HistoryPrSort, HistoryTab, InfoReturn, MAX_SPECIALIZED_MUSCLES,
-    MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds, catalog_category_label,
-    default_load_display_for_equipment, equipment_label, format_delta_lb, format_e1rm_lb,
-    format_lb, format_relative_age, format_utc_date, history_display_weight_lb, history_unit_tag,
-    load_display_label, matches_equipment_filter, muscle_label, muscle_slug, pattern_label,
-    readiness_status_word, short_unit_label, split_label,
+    AddExerciseTarget, HistoryImportStep, HistoryPrSort, HistoryTab, InfoReturn,
+    MAX_SPECIALIZED_MUSCLES, MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds,
+    catalog_category_label, default_load_display_for_equipment, equipment_label, format_delta_lb,
+    format_e1rm_lb, format_lb, format_relative_age, format_utc_date, history_display_weight_lb,
+    history_unit_tag, load_display_label, matches_equipment_filter, muscle_label, muscle_slug,
+    pattern_label, readiness_status_word, short_unit_label, split_label,
 };
 use crate::assets::{equipment_fallback_code, exercise_fallback_code};
 use crate::seed::{EQUIPMENT_CATALOG, LocationPreset};
@@ -90,6 +90,7 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
             Some(confirm_delete_session_sheet(s, session_id, now_ms, insets))
         }
         Overlay::ImportOpenSet => Some(import_openset_sheet(s, now_ms, insets)),
+        Overlay::ImportHistory { step } => Some(import_history_sheet(s, *step, now_ms, insets)),
         Overlay::RirHelp => Some(rir_help_sheet(insets)),
         Overlay::Settings => Some(settings_sync_sheet(s, now_ms, insets)),
         Overlay::Lookahead => Some(lookahead_sheet(s, now_ms, insets)),
@@ -5285,6 +5286,13 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                     st.overlay = Overlay::ImportOpenSet;
                     tx.haptic(rune::Haptic::Impact(rune::ImpactStrength::Light));
                 }),
+        )
+        .child(
+            keycap("settings_import_history_btn", "IMPORT OPENSET v1 HISTORY →", false, 48.0)
+                .w_full()
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.open_history_importer(tx);
+                }),
         );
 
     if let Some(fb) = &s.share_feedback {
@@ -5664,6 +5672,25 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
 
     match s.history_tab {
         HistoryTab::Sessions => {
+            if let Some(res) = &s.history_import_result {
+                scroll_body = scroll_body.child(
+                    col()
+                        .key("history_import_result_banner")
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_READY))
+                        .child(
+                            text(res.clone())
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(STATE_READY))
+                                .wrap(),
+                        ),
+                );
+            }
+
             // 7-Day Volume Summary Strip
             let week_cutoff = now_sec - 7 * 86_400;
             let sess_7d = sessions
@@ -5748,10 +5775,23 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                                 .color(Color::srgb(TEXT_PRIMARY)),
                         )
                         .child(
-                            text("Start Today's session to track completed sets, swaps, and recovery volume.")
+                            text("Start Today's session or import past OpenSet v1 history to populate e1RM baselines and trends.")
                                 .font(sans(13.0, 400.0))
                                 .color(Color::srgb(TEXT_SECONDARY))
                                 .wrap(),
+                        )
+                        .child(
+                            keycap(
+                                "history_empty_import_btn",
+                                "IMPORT OPENSET v1 HISTORY →",
+                                false,
+                                48.0,
+                            )
+                            .w_full()
+                            .mt(6.0)
+                            .on_press(|st: &mut State, tx: &mut Tx| {
+                                st.open_history_importer(tx);
+                            }),
                         ),
                 );
             } else {
@@ -7942,6 +7982,637 @@ fn import_openset_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     );
 
     modal_shell("import_openset_sheet", "Import OpenSet v1", insets, body)
+}
+
+fn import_history_sheet(
+    s: &State,
+    step: HistoryImportStep,
+    now_ms: i64,
+    insets: SafeInsets,
+) -> El {
+    let step_idx = match step {
+        HistoryImportStep::Source => 0usize,
+        HistoryImportStep::Mapping => 1,
+        HistoryImportStep::Preview => 2,
+    };
+    let step_label = match step {
+        HistoryImportStep::Source => "STEP 1 OF 3 · SOURCE",
+        HistoryImportStep::Mapping => "STEP 2 OF 3 · MAP EXERCISES",
+        HistoryImportStep::Preview => "STEP 3 OF 3 · PREVIEW & IMPORT",
+    };
+
+    let mut rail = row().key("hist_step_rail").w_full().gap(6.0);
+    for i in 0..3usize {
+        let fill = if i < step_idx {
+            STATE_READY
+        } else if i == step_idx {
+            SAFETY_ORANGE
+        } else {
+            BORDER_HAIRLINE
+        };
+        rail = rail.child(
+            el().key(format!("hist_rail_{i}"))
+                .grow(1.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(Color::srgb(fill)),
+        );
+    }
+
+    let step_header = col()
+        .key("hist_step_header")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(step_label)
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(rail);
+
+    let mut scroll_body = col()
+        .key("hist_scroll_body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .scroll(ScrollSpec::default());
+
+    let footer: El;
+
+    match step {
+        HistoryImportStep::Source => {
+            scroll_body = scroll_body
+                .child(
+                    text("Paste OpenSet v1 JSON history (a history bundle, workout list, or exported Anyset session).")
+                        .key("hist_step1_intro")
+                        .font(sans(13.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                )
+                .child(
+                    el().key("hist_json_well")
+                        .w_full()
+                        .min_h(260.0)
+                        .px(10.0)
+                        .py(10.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text_input(&s.history_import_input, mono(11.0, 400.0))
+                                .key("hist_json_input")
+                                .label("OpenSet v1 history JSON")
+                                .w_full()
+                                .min_h(240.0)
+                                .return_inserts_newline(true)
+                                .placeholder(
+                                    "{ \"openset_version\": \"1.0\", \"type\": \"history\", \"sessions\": [...] }",
+                                    Color::srgb(TEXT_SECONDARY),
+                                )
+                                .color(Color::srgb(TEXT_PRIMARY))
+                                .on_edit(|st: &mut State| &mut st.history_import_input),
+                        ),
+                )
+                .child(
+                    text("Accepts OpenSet v1 history bundles, workout arrays, or single exported workouts · supports load_lb / load_kg, rir / rpe, and conditioning/erg metrics.")
+                        .key("hist_format_hint")
+                        .font(mono(10.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                );
+
+            if let Some(err) = &s.history_import_error {
+                scroll_body = scroll_body.child(
+                    col()
+                        .key("hist_parse_error")
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(STATE_FATIGUED))
+                        .child(
+                            text(err.clone())
+                                .font(mono(11.0, 600.0))
+                                .color(Color::srgb(STATE_FATIGUED))
+                                .wrap(),
+                        ),
+                );
+            }
+
+            footer = primary_cta("hist_parse_btn", "PARSE & REVIEW MAPPINGS →", false).on_press(
+                move |st: &mut State, tx: &mut Tx| st.parse_openset_history_and_advance(now_ms, tx),
+            );
+        }
+
+        HistoryImportStep::Mapping => {
+            if let Some(parsed) = &s.history_import_parsed {
+                let (exact_n, needs_n, skipped_n) =
+                    parsed.mapping_counts(&s.history_import_overrides);
+
+                scroll_body = scroll_body.child(
+                    col()
+                        .key("hist_mapping_summary")
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text(format!(
+                                "{} · {} SESSIONS · {} SETS",
+                                parsed.source_kind.to_uppercase(),
+                                parsed.sessions.len(),
+                                parsed.total_sets
+                            ))
+                            .font(mono(11.0, 700.0))
+                            .color(Color::srgb(STATE_READY))
+                            .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "{exact_n} Exact · {needs_n} To Map · {skipped_n} Skipped"
+                            ))
+                            .font(mono(12.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY))
+                            .wrap(),
+                        ),
+                );
+
+                // Section 1: Unmapped / ambiguous names first
+                let mut unmapped_idx = 0usize;
+                for m in &parsed.matches {
+                    if let anyset_openset::ExerciseMatch::NeedsMapping {
+                        raw_name,
+                        set_count,
+                        suggestions,
+                    } = m
+                    {
+                        let i = unmapped_idx;
+                        unmapped_idx += 1;
+                        let current_ov = s.history_import_overrides.get(raw_name);
+                        let is_skipped = matches!(current_ov, Some(None));
+                        let mapped_id = match current_ov {
+                            Some(Some(id)) => Some(id.as_str()),
+                            _ => None,
+                        };
+                        let border_col = if mapped_id.is_some() {
+                            STATE_READY
+                        } else if is_skipped {
+                            BORDER_HAIRLINE
+                        } else {
+                            SOLAR_YELLOW
+                        };
+                        let status_text = if let Some(id) = mapped_id {
+                            let cname = s
+                                .catalog
+                                .get(id)
+                                .map(|e| e.name.as_str())
+                                .unwrap_or(id);
+                            if s.catalog.is_custom(id) {
+                                format!("CUSTOM → {cname}")
+                            } else {
+                                format!("MAPPED → {cname}")
+                            }
+                        } else if is_skipped {
+                            "SKIPPED".to_string()
+                        } else {
+                            "PICK MATCH, CREATE CUSTOM, OR SKIP".to_string()
+                        };
+                        let status_col = if mapped_id.is_some() {
+                            STATE_READY
+                        } else if is_skipped {
+                            TEXT_SECONDARY
+                        } else {
+                            SOLAR_YELLOW
+                        };
+
+                        let raw_for_skip = raw_name.clone();
+                        let mut card = col()
+                            .key(format!("hist_unmapped_card_{i}"))
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .gap(8.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_SLAB))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(border_col))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(
+                                        col()
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .gap(2.0)
+                                            .child(
+                                                text(format!("\"{raw_name}\" · {set_count} sets"))
+                                                    .font(sans(14.0, 700.0))
+                                                    .color(Color::srgb(TEXT_PRIMARY))
+                                                    .wrap(),
+                                            )
+                                            .child(
+                                                text(status_text)
+                                                    .font(mono(10.0, 700.0))
+                                                    .color(Color::srgb(status_col))
+                                                    .wrap(),
+                                            ),
+                                    )
+                                    .child(
+                                        keycap(
+                                            format!("hist_map_skip_{i}"),
+                                            if is_skipped { "Skipped" } else { "Skip" },
+                                            is_skipped,
+                                            44.0,
+                                        )
+                                        .px(12.0)
+                                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                                            if matches!(
+                                                st.history_import_overrides.get(&raw_for_skip),
+                                                Some(None)
+                                            ) {
+                                                st.clear_history_mapping(&raw_for_skip, tx);
+                                            } else {
+                                                st.set_history_mapping(
+                                                    raw_for_skip.clone(),
+                                                    None,
+                                                    tx,
+                                                );
+                                            }
+                                        }),
+                                    ),
+                            );
+
+                        for (j, (sug_id, sug_name, _score)) in suggestions.iter().enumerate() {
+                            let is_picked = mapped_id == Some(sug_id.as_str());
+                            let raw_for_pick = raw_name.clone();
+                            let id_for_pick = sug_id.clone();
+                            card = card.child(
+                                keycap(
+                                    format!("hist_map_pick_{i}_{j}"),
+                                    if is_picked {
+                                        format!("✓ {sug_name}")
+                                    } else {
+                                        sug_name.clone()
+                                    },
+                                    is_picked,
+                                    44.0,
+                                )
+                                .w_full()
+                                .px(10.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.set_history_mapping(
+                                        raw_for_pick.clone(),
+                                        Some(id_for_pick.clone()),
+                                        tx,
+                                    );
+                                }),
+                            );
+                        }
+
+                        let custom_mapped_name = mapped_id
+                            .filter(|id| s.catalog.is_custom(id))
+                            .and_then(|id| s.catalog.get(id))
+                            .map(|e| e.name.clone());
+                        let raw_for_custom = raw_name.clone();
+                        card = card.child(
+                            keycap(
+                                format!("hist_map_custom_{i}"),
+                                match &custom_mapped_name {
+                                    Some(cname) => format!("✓ Custom: {cname}"),
+                                    None => "+ Create Custom Exercise".to_string(),
+                                },
+                                custom_mapped_name.is_some(),
+                                44.0,
+                            )
+                            .w_full()
+                            .px(10.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_new_custom_exercise(
+                                    Some(raw_for_custom.clone()),
+                                    crate::app::CustomEditorReturn::HistoryImport {
+                                        raw_name: raw_for_custom.clone(),
+                                    },
+                                    tx,
+                                );
+                            }),
+                        );
+                        scroll_body = scroll_body.child(card);
+                    }
+                }
+
+                // Section 2: Exact matches collapsed by default
+                let exact_items: Vec<(&str, &str)> = parsed
+                    .matches
+                    .iter()
+                    .filter_map(|m| match m {
+                        anyset_openset::ExerciseMatch::ExactMatch {
+                            raw_name,
+                            exercise_name,
+                            ..
+                        } => Some((raw_name.as_str(), exercise_name.as_str())),
+                        _ => None,
+                    })
+                    .collect();
+
+                if !exact_items.is_empty() {
+                    scroll_body = scroll_body.child(
+                        keycap(
+                            "hist_toggle_exact_btn",
+                            if s.history_import_show_exact {
+                                format!("Exact Catalog Matches ({}) ▴", exact_items.len())
+                            } else {
+                                format!("Exact Catalog Matches ({}) ▾", exact_items.len())
+                            },
+                            false,
+                            48.0,
+                        )
+                        .w_full()
+                        .px(12.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.toggle_history_exact_matches(tx);
+                        }),
+                    );
+
+                    if s.history_import_show_exact {
+                        let mut exact_box = col()
+                            .key("hist_exact_list")
+                            .w_full()
+                            .px(12.0)
+                            .py(8.0)
+                            .gap(6.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE));
+                        for (idx, (raw_n, ex_n)) in exact_items.iter().enumerate() {
+                            exact_box = exact_box.child(
+                                row()
+                                    .key(format!("hist_exact_row_{idx}"))
+                                    .w_full()
+                                    .justify_between()
+                                    .gap(8.0)
+                                    .child(
+                                        text(raw_n.to_string())
+                                            .font(mono(11.0, 600.0))
+                                            .color(Color::srgb(TEXT_SECONDARY))
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .wrap(),
+                                    )
+                                    .child(
+                                        text(format!("→ {ex_n}"))
+                                            .font(sans(12.0, 600.0))
+                                            .color(Color::srgb(STATE_READY))
+                                            .wrap(),
+                                    ),
+                            );
+                        }
+                        scroll_body = scroll_body.child(exact_box);
+                    }
+                }
+            }
+
+            footer = row()
+                .key("hist_mapping_footer")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    keycap("hist_back_to_source_btn", "← Back", false, 56.0)
+                        .px(14.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.go_history_import_step(HistoryImportStep::Source, tx);
+                        }),
+                )
+                .child(
+                    primary_cta("hist_to_preview_btn", "PREVIEW IMPORT →", false)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.go_history_import_step(HistoryImportStep::Preview, tx);
+                        }),
+                );
+        }
+
+        HistoryImportStep::Preview => {
+            let batch_opt = s.build_history_import_preview();
+            let new_sets = batch_opt
+                .as_ref()
+                .map(|b| b.preview.new_sets_count)
+                .unwrap_or(0);
+
+            if let Some(batch) = batch_opt {
+                let p = &batch.preview;
+                let stat_cell = |key: &'static str, value: String, label: &'static str, color: u32| {
+                    col()
+                        .key(key)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(10.0)
+                        .gap(2.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .items_center()
+                        .child(
+                            text(value)
+                                .font(mono(20.0, 700.0))
+                                .color(Color::srgb(color)),
+                        )
+                        .child(
+                            text(label)
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        )
+                };
+
+                scroll_body = scroll_body.child(
+                    row()
+                        .key("hist_preview_telemetry")
+                        .w_full()
+                        .gap(6.0)
+                        .child(stat_cell(
+                            "hist_stat_sessions",
+                            p.sessions_count.to_string(),
+                            "SESSIONS",
+                            TEXT_PRIMARY,
+                        ))
+                        .child(stat_cell(
+                            "hist_stat_new",
+                            p.new_sets_count.to_string(),
+                            "NEW SETS",
+                            if p.new_sets_count > 0 {
+                                STATE_READY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        ))
+                        .child(stat_cell(
+                            "hist_stat_dupes",
+                            p.duplicate_sets_skipped.to_string(),
+                            "DUPLICATES",
+                            TEXT_SECONDARY,
+                        )),
+                );
+
+                if p.unmapped_count > 0 {
+                    scroll_body = scroll_body.child(
+                        col()
+                            .key("hist_preview_unmapped_note")
+                            .w_full()
+                            .px(10.0)
+                            .py(8.0)
+                            .radius(6.0)
+                            .fill(Color::srgb(BG_RECESS))
+                            .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(SOLAR_YELLOW))
+                            .child(
+                                text(format!(
+                                    "{} unmapped exercise(s) will be skipped. Go Back to map them if needed.",
+                                    p.unmapped_count
+                                ))
+                                .font(sans(12.0, 500.0))
+                                .color(Color::srgb(SOLAR_YELLOW))
+                                .wrap(),
+                            ),
+                    );
+                }
+
+                if !p.top_e1rms.is_empty() {
+                    let mut table = col()
+                        .key("hist_e1rm_table")
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(6.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text("COMPUTED DAY-1 E1RM BASELINES")
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        );
+
+                    for (idx, (_, ex_name, e1rm)) in p.top_e1rms.iter().enumerate() {
+                        table = table.child(
+                            row()
+                                .key(format!("hist_e1rm_row_{idx}"))
+                                .w_full()
+                                .pt(if idx > 0 { 6.0 } else { 0.0 })
+                                .justify_between()
+                                .items_center()
+                                .gap(8.0)
+                                .border_sides(
+                                    [if idx > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                                    Color::srgb(BORDER_HAIRLINE),
+                                )
+                                .child(
+                                    text(ex_name.clone())
+                                        .font(sans(13.0, 600.0))
+                                        .color(Color::srgb(TEXT_PRIMARY))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
+                                )
+                                .child(
+                                    text(format!("{} e1RM", format_e1rm_lb(*e1rm)))
+                                        .font(mono(12.0, 700.0))
+                                        .color(Color::srgb(STATE_READY)),
+                                ),
+                        );
+                    }
+                    scroll_body = scroll_body.child(table);
+                }
+
+                if !p.warnings.is_empty() {
+                    let mut warn_box = col()
+                        .key("hist_preview_warnings")
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(BG_RECESS))
+                        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                        .child(
+                            text(format!("WARNINGS ({})", p.warnings.len()))
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        );
+                    for (idx, w) in p.warnings.iter().take(4).enumerate() {
+                        warn_box = warn_box.child(
+                            text(w.clone())
+                                .key(format!("hist_warn_{idx}"))
+                                .font(sans(11.0, 400.0))
+                                .color(Color::srgb(TEXT_SECONDARY))
+                                .wrap(),
+                        );
+                    }
+                    scroll_body = scroll_body.child(warn_box);
+                }
+
+                scroll_body = scroll_body.child(
+                    text("Re-importing the same OpenSet JSON safely skips duplicates. Today's plan and History recalculate immediately.")
+                        .key("hist_reassurance")
+                        .font(sans(12.0, 400.0))
+                        .color(Color::srgb(TEXT_SECONDARY))
+                        .wrap(),
+                );
+            }
+
+            if let Some(err) = &s.history_import_error {
+                scroll_body = scroll_body.child(
+                    text(err.clone())
+                        .font(mono(11.0, 600.0))
+                        .color(Color::srgb(STATE_FATIGUED))
+                        .wrap(),
+                );
+            }
+
+            let cta_label = if new_sets == 0 {
+                "NOTHING NEW TO IMPORT".to_string()
+            } else {
+                format!("IMPORT {new_sets} SETS")
+            };
+
+            footer = row()
+                .key("hist_preview_footer")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    keycap("hist_back_to_mapping_btn", "← Back", false, 56.0)
+                        .px(14.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.go_history_import_step(HistoryImportStep::Mapping, tx);
+                        }),
+                )
+                .child(
+                    primary_cta("hist_commit_btn", cta_label, new_sets == 0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.commit_history_import(now_ms, tx);
+                        }),
+                );
+        }
+    }
+
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(step_header)
+        .child(scroll_body)
+        .child(footer);
+
+    modal_shell("import_history_sheet", "Import OpenSet History", insets, body)
 }
 
 const MUSCLE_REGION_GROUPS: [(&str, &[MuscleGroup]); 4] = [

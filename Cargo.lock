@@ -63,6 +63,7 @@ dependencies = [
 name = "anyset-openset"
 version = "0.1.0"
 dependencies = [
+ "anyset-catalog",
  "anyset-domain",
  "serde",
  "serde_json",

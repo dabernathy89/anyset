@@ -1,9 +1,18 @@
 //! Lossless OpenSet v1 JSON (https://openset.dev) import/export adapter
-//! covering both progressive-overload strength blocks and cardio/conditioning sessions.
+//! covering both progressive-overload strength blocks, cardio/conditioning sessions,
+//! and multi-session workout history bundles.
+
+pub mod history;
 
 use anyset_domain::{ExerciseBlock, ExecutionMode, SetKind, WorkoutSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use history::{
+    BuiltHistoryImportBatch, ExerciseMatch, HistoryImportPreview, ParsedOpenSetHistory,
+    build_history_import_batch, classify_exercise_ref, parse_openset_history_json,
+    resolve_exercise_mappings,
+};
 
 #[derive(Debug, Error)]
 pub enum OpenSetError {
@@ -20,6 +29,10 @@ pub struct OpenSetWorkoutDoc {
     pub doc_type: String,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
     pub blocks: Vec<OpenSetBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_anyset_location_id: Option<String>,
@@ -63,6 +76,8 @@ pub struct OpenSetEntry {
     pub watts: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calories: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
 }
 
 pub fn execution_mode_to_openset(mode: ExecutionMode) -> &'static str {
@@ -140,6 +155,7 @@ pub fn export_workout(
                         pace_sec_per_km: pace,
                         watts: s.actual_watts,
                         calories: s.actual_calories,
+                        completed_at: s.completed_at.map(history::format_iso_utc),
                     }
                 })
                 .collect();
@@ -156,11 +172,24 @@ pub fn export_workout(
         })
         .collect();
 
+    let started_at = sets
+        .iter()
+        .filter_map(|s| s.completed_at)
+        .min()
+        .map(history::format_iso_utc);
+    let ended_at = sets
+        .iter()
+        .filter_map(|s| s.completed_at)
+        .max()
+        .map(history::format_iso_utc);
+
     OpenSetWorkoutDoc {
         openset_version: "1.0".into(),
         doc_type: "workout".into(),
         id: session_id.into(),
         name: name.into(),
+        started_at,
+        ended_at,
         blocks: os_blocks,
         x_anyset_location_id: location_id.map(str::to_string),
     }
@@ -221,7 +250,10 @@ pub fn import_workout_json(raw: &str) -> Result<(Vec<ExerciseBlock>, Vec<Workout
                 actual_calories: s.calories,
                 actual_rpe: s.rpe,
                 actual_rest_sec: None,
-                completed_at: None,
+                completed_at: s
+                    .completed_at
+                    .as_deref()
+                    .and_then(history::parse_iso_or_epoch_str),
             });
         }
     }

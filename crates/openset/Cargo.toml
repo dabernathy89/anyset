@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyset-catalog = { path = "../catalog" }
 anyset-domain = { path = "../domain" }
 serde.workspace = true
 serde_json.workspace = true
