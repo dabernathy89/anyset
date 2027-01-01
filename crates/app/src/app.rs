@@ -62,6 +62,49 @@ pub enum Screen {
     Summary,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquipmentFilterCategory {
+    All,
+    FreeWeights,
+    RacksAndBenches,
+    CablesAndMachines,
+    CardioAndConditioning,
+    BandsAndGear,
+}
+
+impl EquipmentFilterCategory {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::FreeWeights,
+        Self::RacksAndBenches,
+        Self::CablesAndMachines,
+        Self::CardioAndConditioning,
+        Self::BandsAndGear,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::FreeWeights => "Free Weights",
+            Self::RacksAndBenches => "Racks & Bench",
+            Self::CablesAndMachines => "Cables & Mach",
+            Self::CardioAndConditioning => "Cardio & Cond",
+            Self::BandsAndGear => "Bands & Gear",
+        }
+    }
+
+    pub fn key_suffix(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::FreeWeights => "free",
+            Self::RacksAndBenches => "racks",
+            Self::CablesAndMachines => "cables",
+            Self::CardioAndConditioning => "cardio",
+            Self::BandsAndGear => "bands",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveScreenKind {
@@ -386,6 +429,12 @@ pub struct State {
     pub new_band_lb: u16,
     pub new_location_name: TextEdit,
     pub new_location_preset: LocationPreset,
+    pub eq_search: TextEdit,
+    pub eq_category: EquipmentFilterCategory,
+    pub add_eq_search: TextEdit,
+    pub add_eq_category: EquipmentFilterCategory,
+    pub renaming_location_id: Option<String>,
+    pub rename_location_input: TextEdit,
     pub increment_input: TextEdit,
     pub pin_input: TextEdit,
     pub increment_error: Option<String>,
@@ -757,6 +806,12 @@ impl State {
             new_band_lb: 25,
             new_location_name: TextEdit::default(),
             new_location_preset: LocationPreset::HomeBasics,
+            eq_search: TextEdit::default(),
+            eq_category: EquipmentFilterCategory::All,
+            add_eq_search: TextEdit::default(),
+            add_eq_category: EquipmentFilterCategory::All,
+            renaming_location_id: None,
+            rename_location_input: TextEdit::default(),
             increment_input: TextEdit::default(),
             pin_input: TextEdit::default(),
             increment_error: None,
@@ -1629,9 +1684,92 @@ impl State {
 
     pub fn select_location(&mut self, loc_id: &str, now_ms: i64, tx: &mut Tx) {
         self.active_location_id = loc_id.to_string();
+        self.renaming_location_id = None;
+        self.rename_location_input = TextEdit::default();
         self.overlay = Overlay::None;
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_eq_category(&mut self, cat: EquipmentFilterCategory, tx: &mut Tx) {
+        self.eq_category = cat;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_eq_search(&mut self, tx: &mut Tx) {
+        self.eq_search = TextEdit::default();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_eq_filters(&mut self, tx: &mut Tx) {
+        self.eq_search = TextEdit::default();
+        self.eq_category = EquipmentFilterCategory::All;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_add_eq_category(&mut self, cat: EquipmentFilterCategory, tx: &mut Tx) {
+        self.add_eq_category = cat;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_add_eq_search(&mut self, tx: &mut Tx) {
+        self.add_eq_search = TextEdit::default();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_add_eq_filters(&mut self, tx: &mut Tx) {
+        self.add_eq_search = TextEdit::default();
+        self.add_eq_category = EquipmentFilterCategory::All;
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn start_rename_location(&mut self, location_id: &str, tx: &mut Tx) {
+        if let Some(loc) = self.locations.iter().find(|l| l.id == location_id) {
+            self.rename_location_input = TextEdit::new(loc.name.clone());
+            self.renaming_location_id = Some(loc.id.clone());
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    pub fn cancel_rename_location(&mut self, tx: &mut Tx) {
+        self.renaming_location_id = None;
+        self.rename_location_input = TextEdit::default();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn clear_rename_location_input(&mut self, tx: &mut Tx) {
+        self.rename_location_input = TextEdit::default();
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn commit_rename_location(&mut self, now_ms: i64, tx: &mut Tx) {
+        let Some(loc_id) = self.renaming_location_id.clone() else {
+            return;
+        };
+        let trimmed = self.rename_location_input.text.trim().to_string();
+        if trimmed.is_empty() {
+            tx.haptic(Haptic::Notify(HapticOutcome::Warning));
+            return;
+        }
+        let now_sec = now_ms / 1000;
+        if self.store.rename_location(&loc_id, &trimmed, now_sec).is_ok() {
+            self.locations = self.store.list_locations().unwrap_or_default();
+            self.renaming_location_id = None;
+            self.rename_location_input = TextEdit::default();
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        } else {
+            tx.haptic(Haptic::Notify(HapticOutcome::Error));
+        }
+    }
+
+    pub fn set_default_location(&mut self, location_id: &str, now_ms: i64, tx: &mut Tx) {
+        let now_sec = now_ms / 1000;
+        if self.store.set_default_location(location_id, now_sec).is_ok() {
+            self.locations = self.store.list_locations().unwrap_or_default();
+            tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        } else {
+            tx.haptic(Haptic::Notify(HapticOutcome::Error));
+        }
     }
 
     pub fn set_split(&mut self, split: SplitKind, now_ms: i64, tx: &mut Tx) {
@@ -3256,6 +3394,10 @@ impl State {
         }
         let now_sec = now_ms / 1000;
         let _ = self.store.delete_location(location_id, now_sec);
+        if self.renaming_location_id.as_deref() == Some(location_id) {
+            self.renaming_location_id = None;
+            self.rename_location_input = TextEdit::default();
+        }
         if self.active_location_id == location_id {
             if let Some(fallback) = self.locations.iter().find(|l| l.id != location_id) {
                 self.active_location_id = fallback.id.clone();
@@ -5235,6 +5377,10 @@ impl State {
     }
 
     pub fn dismiss_current_overlay(&mut self, tx: &mut Tx) {
+        if matches!(self.overlay, Overlay::LocationPicker) && self.renaming_location_id.is_some() {
+            self.cancel_rename_location(tx);
+            return;
+        }
         self.overlay = match &self.overlay {
             Overlay::Info { return_to, .. } => match return_to {
                 InfoReturn::None => Overlay::None,
@@ -5561,6 +5707,62 @@ pub fn equipment_label(id: &str) -> &'static str {
         .unwrap_or("Equipment")
 }
 
+pub fn equipment_category(id: &str) -> EquipmentFilterCategory {
+    if let Some(tmpl) = EQUIPMENT_CATALOG.iter().find(|t| t.id == id) {
+        return match tmpl.category {
+            "Free Weights" => EquipmentFilterCategory::FreeWeights,
+            "Benches & Racks" => EquipmentFilterCategory::RacksAndBenches,
+            "Cables & Machines" => EquipmentFilterCategory::CablesAndMachines,
+            "Cardio & Conditioning" => EquipmentFilterCategory::CardioAndConditioning,
+            "Bands" => EquipmentFilterCategory::BandsAndGear,
+            _ => EquipmentFilterCategory::BandsAndGear,
+        };
+    }
+    match id {
+        "barbell" | "dumbbells" | "plates" | "ez_bar" | "kettlebell" => {
+            EquipmentFilterCategory::FreeWeights
+        }
+        "flat_bench" | "incline_bench" | "squat_rack" | "half_rack" | "ghd" | "roman_chair"
+        | "preacher_curl_bench" | "landmine" => EquipmentFilterCategory::RacksAndBenches,
+        "smith_machine"
+        | "hack_squat"
+        | "pec_deck"
+        | "chest_press_machine"
+        | "selectorized_machine"
+        | "plate_loaded_machine"
+        | "calf_raise_machine"
+        | "shoulder_press_machine"
+        | "row_machine"
+        | "adductor_abductor"
+        | "assisted_pullup" => EquipmentFilterCategory::CablesAndMachines,
+        "elliptical" | "stairmaster" | "jump_rope" | "battle_ropes" | "medicine_ball" => {
+            EquipmentFilterCategory::CardioAndConditioning
+        }
+        "suspension_trainer" | "accessories" | "lifting_belt" | "wrist_wraps" | "ankle_straps"
+        | "resistance_tubes" => EquipmentFilterCategory::BandsAndGear,
+        _ => EquipmentFilterCategory::BandsAndGear,
+    }
+}
+
+pub fn matches_equipment_filter(
+    equipment_id: &str,
+    name: &str,
+    secondary_text: Option<&str>,
+    query: &str,
+    category: EquipmentFilterCategory,
+) -> bool {
+    if category != EquipmentFilterCategory::All && equipment_category(equipment_id) != category {
+        return false;
+    }
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    name.to_ascii_lowercase().contains(&q)
+        || equipment_id.to_ascii_lowercase().contains(&q)
+        || secondary_text.is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+}
+
 pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
     match &eq.constraint {
         EquipmentConstraint::FreeWeight {
@@ -5692,7 +5894,6 @@ pub fn equipment_constraint_summary(eq: &LocationEquipment) -> String {
         }
     }
 }
-
 pub fn load_unit_label(spec: Option<&ExerciseSpec>) -> &'static str {
     match spec.map(|s| s.load_display) {
         Some(LoadDisplayMode::PerHandPair) => "LB EACH HAND",
@@ -6291,6 +6492,27 @@ pub fn start() {
                 }
             }),
             ("equipment", |s| s.screen = Screen::EquipmentManager),
+            ("equipment-filtered", |s| {
+                s.screen = Screen::EquipmentManager;
+                s.eq_search = TextEdit::new("dumb");
+                s.eq_category = EquipmentFilterCategory::FreeWeights;
+            }),
+            ("add-equipment-filtered", |s| {
+                s.screen = Screen::EquipmentManager;
+                s.overlay = Overlay::AddEquipment;
+                s.add_eq_category = EquipmentFilterCategory::CardioAndConditioning;
+            }),
+            ("location-picker", |s| {
+                s.screen = Screen::EquipmentManager;
+                s.overlay = Overlay::LocationPicker;
+            }),
+            ("location-picker-rename", |s| {
+                s.screen = Screen::EquipmentManager;
+                s.overlay = Overlay::LocationPicker;
+                let mut tx = Tx::default();
+                s.start_rename_location(crate::seed::GYM_LOC_ID, &mut tx);
+                s.rename_location_input = TextEdit::new("Lifetime Fitness");
+            }),
             ("equipment-editor-discrete", |s| {
                 let mut tx = Tx::default();
                 let now = s.now_ms;
@@ -8629,7 +8851,20 @@ mod tests {
         assert_eq!(bb_after.constraint.weight_increment_lb(), Some(1.25));
         tap(&mut rt, "eq_editor_done_btn", 1.08);
 
-        // SelectorizedStack: scroll until stack_pin_cable_stack is cleanly inside viewport
+        // SelectorizedStack: scroll until eq_edit_cable_stack is visible, open editor, then scroll stack_pin_cable_stack
+        for step_i in 0..8 {
+            if let Some((_, y)) = rt.find("eq_edit_cable_stack") {
+                if y >= 340.0 && y <= vh - 40.0 {
+                    break;
+                }
+                let delta = if y > vh - 40.0 { -220.0 } else { 220.0 };
+                rt.wheel(180.0, 500.0, delta);
+                rt.frame(1.09 + step_i as f64 * 0.005);
+            } else {
+                rt.wheel(180.0, 500.0, -220.0);
+                rt.frame(1.09 + step_i as f64 * 0.005);
+            }
+        }
         tap(&mut rt, "eq_edit_cable_stack", 1.1);
         for step_i in 0..8 {
             if let Some((_, y)) = rt.find("stack_pin_cable_stack") {
@@ -10792,6 +11027,209 @@ mod tests {
             rt.state.active.as_ref().unwrap().all_session_sets.last().unwrap().exercise_id,
             added_ex_id
         );
+    }
+    #[test]
+    fn equipment_manager_and_add_equipment_support_search_and_category_filtering() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(
+            State::new_in_memory(base_ms),
+            view::view,
+            (360.0, 800.0),
+            env,
+        );
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        tap(&mut rt, "equipment_btn", 0.1);
+        assert_eq!(rt.state.screen, Screen::EquipmentManager);
+        assert!(rt.find("eq_card_dumbbell_pair").is_some());
+        assert!(rt.find("eq_card_pullup_bar").is_some());
+        assert!(rt.find("eq_card_resistance_bands").is_some());
+
+        // Filter chips fit cleanly inside 360dp narrow viewport
+        for cat in EquipmentFilterCategory::ALL {
+            let key = format!("eq_cat_{}", cat.key_suffix());
+            let (cx, _cy) = rt
+                .find(&key)
+                .unwrap_or_else(|| panic!("expected category chip `{key}`"));
+            assert!(cx < 350.0, "chip `{key}` overflowed 360dp right edge: x={cx}");
+        }
+
+        // Category filter: Bands & Gear shows only resistance_bands
+        tap(&mut rt, "eq_cat_bands", 0.2);
+        assert_eq!(rt.state.eq_category, EquipmentFilterCategory::BandsAndGear);
+        assert!(rt.find("eq_card_resistance_bands").is_some());
+        assert!(rt.find("eq_card_dumbbell_pair").is_none());
+        assert!(rt.find("eq_card_pullup_bar").is_none());
+
+        // Reset to All and search "dumb"
+        tap(&mut rt, "eq_cat_all", 0.3);
+        rt.state.eq_search = TextEdit::new("dumb");
+        rt.invalidate();
+        rt.frame(0.35);
+        assert!(rt.find("eq_card_dumbbell_pair").is_some());
+        assert!(rt.find("eq_card_pullup_bar").is_none());
+        assert!(rt.find("eq_card_resistance_bands").is_none());
+        assert!(rt.find("eq_search_clear").is_some());
+
+        // Non-matching search shows empty filtered state with Clear Filters button
+        rt.state.eq_search = TextEdit::new("nonexistent-machine-xyz");
+        rt.invalidate();
+        rt.frame(0.4);
+        assert!(rt.find("eq_card_dumbbell_pair").is_none());
+        assert!(rt.find("eq_clear_filters_btn").is_some());
+        tap(&mut rt, "eq_clear_filters_btn", 0.45);
+        assert_eq!(rt.state.eq_search.text, "");
+        assert_eq!(rt.state.eq_category, EquipmentFilterCategory::All);
+        assert!(rt.find("eq_card_dumbbell_pair").is_some());
+        assert!(rt.find("eq_card_pullup_bar").is_some());
+
+        // Add Equipment modal filtering: Cardio & Conditioning
+        tap(&mut rt, "eq_add_gear_btn", 0.5);
+        assert_eq!(rt.state.overlay, Overlay::AddEquipment);
+        assert!(rt.find("add_eq_row_olympic_barbell").is_some());
+        tap(&mut rt, "add_eq_cat_cardio", 0.6);
+        assert_eq!(
+            rt.state.add_eq_category,
+            EquipmentFilterCategory::CardioAndConditioning
+        );
+        assert!(rt.find("add_eq_row_ski_erg").is_some());
+        assert!(rt.find("add_eq_row_rower").is_some());
+        assert!(rt.find("add_eq_row_olympic_barbell").is_none());
+
+        // Empty filter inside Add Equipment + Clear Filters
+        rt.state.add_eq_search = TextEdit::new("zzz-not-real");
+        rt.invalidate();
+        rt.frame(0.65);
+        assert!(rt.find("add_eq_row_ski_erg").is_none());
+        tap(&mut rt, "add_eq_clear_filters_btn", 0.7);
+        assert_eq!(rt.state.add_eq_search.text, "");
+        assert_eq!(rt.state.add_eq_category, EquipmentFilterCategory::All);
+        assert!(rt.find("add_eq_row_olympic_barbell").is_some());
+    }
+
+    #[test]
+    fn location_picker_renames_location_and_switches_default_across_relaunch() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_issue31_loc_test_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let store = LocalStore::open(&tmp_db, "test-device").unwrap();
+        let state = State::from_store_with_label(
+            load_catalog(),
+            store,
+            base_ms,
+            "temp test db".into(),
+        );
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (412.0, 915.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        // Initially Home Gym is default & active
+        assert_eq!(rt.state.active_location_id, HOME_LOC_ID);
+        assert!(
+            rt.state
+                .locations
+                .iter()
+                .find(|l| l.id == HOME_LOC_ID)
+                .unwrap()
+                .is_default
+        );
+
+        // Open Location Picker, test clear/empty validation + Back to list, then rename Commercial Gym -> "Lifetime Fitness"
+        tap(&mut rt, "location_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::LocationPicker);
+        tap(&mut rt, &format!("loc_rename_{}", crate::seed::GYM_LOC_ID), 0.15);
+        assert_eq!(
+            rt.state.renaming_location_id.as_deref(),
+            Some(crate::seed::GYM_LOC_ID)
+        );
+        assert!(rt.find("loc_rename_input").is_some());
+        // Clear button empties the field and surfaces inline validation
+        tap(&mut rt, "loc_rename_clear_btn", 0.18);
+        assert!(rt.state.rename_location_input.text.is_empty());
+        assert!(rt.find("loc_rename_error").is_some());
+        // Header Back returns to the Locations list without closing the sheet
+        tap(&mut rt, "overlay_close_btn", 0.2);
+        assert_eq!(rt.state.overlay, Overlay::LocationPicker);
+        assert_eq!(rt.state.renaming_location_id, None);
+
+        // Re-open Rename for Commercial Gym and save "Lifetime Fitness"
+        tap(&mut rt, &format!("loc_rename_{}", crate::seed::GYM_LOC_ID), 0.22);
+        assert_eq!(
+            rt.state.renaming_location_id.as_deref(),
+            Some(crate::seed::GYM_LOC_ID)
+        );
+        rt.state.rename_location_input = TextEdit::new("Lifetime Fitness");
+        rt.invalidate();
+        rt.frame(0.25);
+        tap(&mut rt, "loc_rename_save_btn", 0.3);
+        assert_eq!(rt.state.renaming_location_id, None);
+        assert_eq!(
+            rt.state
+                .locations
+                .iter()
+                .find(|l| l.id == crate::seed::GYM_LOC_ID)
+                .unwrap()
+                .name,
+            "Lifetime Fitness"
+        );
+
+        // Set Lifetime Fitness as default location
+        tap(
+            &mut rt,
+            &format!("loc_set_default_{}", crate::seed::GYM_LOC_ID),
+            0.4,
+        );
+        assert!(
+            rt.state
+                .locations
+                .iter()
+                .find(|l| l.id == crate::seed::GYM_LOC_ID)
+                .unwrap()
+                .is_default
+        );
+        assert!(
+            !rt.state
+                .locations
+                .iter()
+                .find(|l| l.id == HOME_LOC_ID)
+                .unwrap()
+                .is_default
+        );
+        // Set Default button hides on the active default location
+        assert!(rt.find(&format!("loc_set_default_{}", crate::seed::GYM_LOC_ID)).is_none());
+        assert!(rt.find(&format!("loc_set_default_{HOME_LOC_ID}")).is_some());
+
+        drop(rt);
+
+        // Reopen fresh State against the same SQLite database — simulates cold launch
+        let reopened_store = LocalStore::open(&tmp_db, "test-device").unwrap();
+        let reopened = State::from_store_with_label(
+            load_catalog(),
+            reopened_store,
+            base_ms + 5_000,
+            "temp test db".into(),
+        );
+        assert_eq!(reopened.active_location_id, crate::seed::GYM_LOC_ID);
+        assert_eq!(
+            reopened.active_location().unwrap().name,
+            "Lifetime Fitness"
+        );
+        assert!(reopened.active_location().unwrap().is_default);
+
+        let _ = std::fs::remove_file(&tmp_db);
     }
 
     #[test]
