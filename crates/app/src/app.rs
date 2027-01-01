@@ -50,8 +50,8 @@ use crate::seed::{
     load_catalog,
 };
 pub use crate::units::{
-    DistanceUnit, UnitPrefs, WeightUnit, display_step_in_unit, format_lb, round2 as round2_lb,
-    step_canonical_lb_by_display_delta, step_in_display_unit, to_canonical_lb,
+    DistanceUnit, UnitOverride, UnitPrefs, WeightUnit, display_step_in_unit, format_lb,
+    round2 as round2_lb, step_canonical_lb_by_display_delta, step_in_display_unit, to_canonical_lb,
 };
 use crate::view;
 
@@ -352,6 +352,9 @@ pub struct ActiveBlock {
     /// Per-slot warm-up set progress (only applies on Round 1 before working sets).
     #[serde(default)]
     pub slot_warmup_idx: Vec<usize>,
+    /// Per-slot session-only unit overrides (falls back to global `State::units` when unset).
+    #[serde(default)]
+    pub slot_unit_overrides: Vec<UnitOverride>,
     pub block_time_cap_sec: Option<u32>,
     pub work_interval_sec: Option<u16>,
     pub logged_sets: Vec<LoggedRow>,
@@ -388,6 +391,13 @@ impl ActiveBlock {
                 sl.warmup_sets.len().saturating_sub(done)
             })
             .sum()
+    }
+
+    pub fn slot_unit_override(&self, slot_idx: usize) -> UnitOverride {
+        self.slot_unit_overrides
+            .get(slot_idx)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -1157,6 +1167,133 @@ impl State {
         tx.haptic(Haptic::Selection);
     }
 
+    /// Effective units for a specific `(block_idx, slot_idx)` in the active workout,
+    /// falling back to the global `self.units` when no per-exercise override is set.
+    pub fn effective_units_for_slot(&self, block_idx: usize, slot_idx: usize) -> UnitPrefs {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .map(|b| b.slot_unit_override(slot_idx).resolve(self.units))
+            .unwrap_or(self.units)
+    }
+
+    /// Effective units for the currently active workout block & slot.
+    pub fn active_units(&self) -> UnitPrefs {
+        self.active
+            .as_ref()
+            .and_then(|a| {
+                a.blocks
+                    .get(a.block_idx)
+                    .map(|b| b.slot_unit_override(b.active_slot).resolve(self.units))
+            })
+            .unwrap_or(self.units)
+    }
+
+    /// Effective units for a logged set inside `block_idx`, matching its `exercise_id` slot
+    /// (so superset slots with mixed overrides format each exercise in its own unit).
+    pub fn effective_units_for_logged_set(&self, block_idx: usize, exercise_id: &str) -> UnitPrefs {
+        let Some(blk) = self.active.as_ref().and_then(|a| a.blocks.get(block_idx)) else {
+            return self.units;
+        };
+        let slot_idx = blk
+            .slots
+            .iter()
+            .position(|sl| sl.exercise_id == exercise_id)
+            .unwrap_or(blk.active_slot);
+        blk.slot_unit_override(slot_idx).resolve(self.units)
+    }
+
+    pub fn is_slot_weight_overridden(&self, block_idx: usize, slot_idx: usize) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .is_some_and(|b| b.slot_unit_override(slot_idx).is_weight_overridden(self.units))
+    }
+
+    pub fn is_slot_distance_overridden(&self, block_idx: usize, slot_idx: usize) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.blocks.get(block_idx))
+            .is_some_and(|b| {
+                b.slot_unit_override(slot_idx)
+                    .is_distance_overridden(self.units)
+            })
+    }
+
+    /// Session-only weight unit override for one exercise slot inside the active workout.
+    /// Setting it back to the global unit clears the override cleanly.
+    pub fn set_slot_weight_unit(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        unit: WeightUnit,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let global_weight = self.units.weight;
+        let changed = if let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|a| a.blocks.get_mut(block_idx))
+        {
+            if slot_idx < blk.slots.len() {
+                if blk.slot_unit_overrides.len() < blk.slots.len() {
+                    blk.slot_unit_overrides
+                        .resize(blk.slots.len(), UnitOverride::default());
+                }
+                let desired = (unit != global_weight).then_some(unit);
+                let prev = blk.slot_unit_overrides[slot_idx].weight;
+                blk.slot_unit_overrides[slot_idx].weight = desired;
+                prev != desired
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    /// Session-only distance unit override for one conditioning slot inside the active workout.
+    /// Setting it back to the global unit clears the override cleanly.
+    pub fn set_slot_distance_unit(
+        &mut self,
+        block_idx: usize,
+        slot_idx: usize,
+        unit: DistanceUnit,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let global_distance = self.units.distance;
+        let changed = if let Some(blk) = self
+            .active
+            .as_mut()
+            .and_then(|a| a.blocks.get_mut(block_idx))
+        {
+            if slot_idx < blk.slots.len() {
+                if blk.slot_unit_overrides.len() < blk.slots.len() {
+                    blk.slot_unit_overrides
+                        .resize(blk.slots.len(), UnitOverride::default());
+                }
+                let desired = (unit != global_distance).then_some(unit);
+                let prev = blk.slot_unit_overrides[slot_idx].distance;
+                blk.slot_unit_overrides[slot_idx].distance = desired;
+                prev != desired
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.persist_active_checkpoint(now_ms);
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
     fn build_timer_spec(&self, now_ms: i64) -> Option<TimerNotificationSpec> {
         let active = self.active.as_ref()?;
         let kind = match active.phase {
@@ -1178,11 +1315,12 @@ impl State {
                     if b.execution_mode == ExecutionMode::Superset {
                         format!("Next: Round {next_round} of {} · {ex_name}", b.total_rounds)
                     } else if active.input_weight_lb > 0.0 {
+                        let next_units = self.effective_units_for_slot(active.block_idx, 0);
                         format!(
                             "Next: Set {next_round} of {} · {ex_name} ({} {})",
                             b.total_rounds,
-                            self.units.format_weight_value(active.input_weight_lb),
-                            self.units.short_unit_label(spec)
+                            next_units.format_weight_value(active.input_weight_lb),
+                            next_units.short_unit_label(spec)
                         )
                     } else {
                         format!("Next: Set {next_round} of {} · {ex_name}", b.total_rounds)
@@ -4209,6 +4347,7 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: pb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0; pb.exercises.len()],
+                slot_unit_overrides: vec![UnitOverride::default(); pb.exercises.len()],
                 block_time_cap_sec: pb.block_time_cap_sec,
                 work_interval_sec: pb.work_interval_sec,
                 logged_sets: Vec::new(),
@@ -4733,6 +4872,7 @@ impl State {
                 active_slot: 0,
                 rest_between_sets_sec: eb.rest_between_sets_sec,
                 slot_warmup_idx: vec![0],
+                slot_unit_overrides: vec![UnitOverride::default()],
                 block_time_cap_sec,
                 work_interval_sec,
                 logged_sets: Vec::new(),
@@ -5048,7 +5188,7 @@ impl State {
 
     pub fn dec_weight(&mut self, tx: &mut Tx) {
         let constraint = self.active_slot_constraint().cloned();
-        let unit = self.units.weight;
+        let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
         };
@@ -5082,7 +5222,7 @@ impl State {
 
     pub fn inc_weight(&mut self, tx: &mut Tx) {
         let constraint = self.active_slot_constraint().cloned();
-        let unit = self.units.weight;
+        let unit = self.active_units().weight;
         let Some(active) = &mut self.active else {
             return;
         };
@@ -5616,14 +5756,20 @@ impl State {
     }
 
     pub fn dec_edit_set_weight(&mut self, tx: &mut Tx) {
-        let ex_id = match &self.overlay {
-            Overlay::EditLoggedSet { block_idx, set_id } => self
-                .active
-                .as_ref()
-                .and_then(|a| a.blocks.get(*block_idx))
-                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
-                .map(|r| r.exercise_id.clone()),
-            _ => None,
+        let (edit_block_idx, ex_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (
+                Some(*block_idx),
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.blocks.get(*block_idx))
+                    .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                    .map(|r| r.exercise_id.clone()),
+            ),
+            _ => (None, None),
+        };
+        let eff_weight_unit = match (edit_block_idx, ex_id.as_deref()) {
+            (Some(b_idx), Some(id)) => self.effective_units_for_logged_set(b_idx, id).weight,
+            _ => self.units.weight,
         };
         let constraint = ex_id
             .as_deref()
@@ -5635,7 +5781,7 @@ impl State {
             EquipmentConstraint::ResistanceBands { .. } => true,
             _ => false,
         });
-        if self.units.weight == WeightUnit::Kg && !is_discrete {
+        if eff_weight_unit == WeightUnit::Kg && !is_discrete {
             let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
             let min_lb = constraint
                 .and_then(|c| c.available_settings_lb().into_iter().next())
@@ -5655,14 +5801,20 @@ impl State {
     }
 
     pub fn inc_edit_set_weight(&mut self, tx: &mut Tx) {
-        let ex_id = match &self.overlay {
-            Overlay::EditLoggedSet { block_idx, set_id } => self
-                .active
-                .as_ref()
-                .and_then(|a| a.blocks.get(*block_idx))
-                .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
-                .map(|r| r.exercise_id.clone()),
-            _ => None,
+        let (edit_block_idx, ex_id) = match &self.overlay {
+            Overlay::EditLoggedSet { block_idx, set_id } => (
+                Some(*block_idx),
+                self.active
+                    .as_ref()
+                    .and_then(|a| a.blocks.get(*block_idx))
+                    .and_then(|b| b.logged_sets.iter().find(|r| &r.set_id == set_id))
+                    .map(|r| r.exercise_id.clone()),
+            ),
+            _ => (None, None),
+        };
+        let eff_weight_unit = match (edit_block_idx, ex_id.as_deref()) {
+            (Some(b_idx), Some(id)) => self.effective_units_for_logged_set(b_idx, id).weight,
+            _ => self.units.weight,
         };
         let constraint = ex_id
             .as_deref()
@@ -5679,7 +5831,7 @@ impl State {
                 tx.haptic(Haptic::Impact(ImpactStrength::Light));
                 return;
             }
-            if self.units.weight == WeightUnit::Kg && !is_discrete {
+            if eff_weight_unit == WeightUnit::Kg && !is_discrete {
                 let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
                 let next = step_canonical_lb_by_display_delta(
                     self.edit_set_weight_lb,
@@ -5702,7 +5854,7 @@ impl State {
                 self.edit_set_weight_lb =
                     round2_lb((self.edit_set_weight_lb + self.edit_set_step_lb).min(max_lb));
             }
-        } else if self.units.weight == WeightUnit::Kg && !is_discrete {
+        } else if eff_weight_unit == WeightUnit::Kg && !is_discrete {
             let step_kg = step_in_display_unit(self.edit_set_step_lb, WeightUnit::Kg);
             self.edit_set_weight_lb =
                 step_canonical_lb_by_display_delta(self.edit_set_weight_lb, step_kg, WeightUnit::Kg);
@@ -6413,6 +6565,9 @@ impl State {
                 if let Some(slot) = blk.slots.get_mut(slot_idx) {
                     *slot = prescribed.clone();
                 }
+                if let Some(ov) = blk.slot_unit_overrides.get_mut(slot_idx) {
+                    *ov = UnitOverride::default();
+                }
                 if slot_idx == 0 {
                     persist_block_info = Some((
                         active.session_id.clone(),
@@ -6813,6 +6968,7 @@ impl State {
                         active_slot: 0,
                         rest_between_sets_sec: rest_sec,
                         slot_warmup_idx: vec![0; slot_len],
+                        slot_unit_overrides: vec![UnitOverride::default(); slot_len],
                         block_time_cap_sec,
                         work_interval_sec,
                         logged_sets: Vec::new(),
@@ -7954,6 +8110,7 @@ fn build_fallback_active_workout(
             active_slot: 0,
             rest_between_sets_sec: eb.rest_between_sets_sec,
             slot_warmup_idx: vec![0],
+            slot_unit_overrides: vec![UnitOverride::default()],
             block_time_cap_sec: eb.block_time_cap_sec,
             work_interval_sec: (eb.execution_mode == ExecutionMode::Interval).then_some(60),
             logged_sets,
@@ -8766,6 +8923,76 @@ pub fn start() {
                     a.distance_step_m = 100.0;
                     a.station_started_at_ms = now - 240_000;
                 }
+            }),
+            ("workout-unit-override-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                // Keep global default LB, override only this active exercise to KG
+                s.set_weight_unit(WeightUnit::Lb, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.set_slot_weight_unit(0, 0, WeightUnit::Kg, now, &mut tx);
+            }),
+            ("info-unit-override-kg", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                s.set_weight_unit(WeightUnit::Lb, &mut tx);
+                s.set_split(SplitKind::Push, now, &mut tx);
+                s.include_warmup = false;
+                s.recompute_plan(now);
+                s.start_workout(now, &mut tx);
+                s.set_slot_weight_unit(0, 0, WeightUnit::Kg, now, &mut tx);
+                s.open_active_exercise_info(&mut tx);
+            }),
+            ("conditioning-unit-override-mi", |s| {
+                let mut tx = Tx::default();
+                let now = s.now_ms;
+                // Keep global Metric (KM/M), override only this conditioning station to MI/FT
+                s.set_distance_unit(DistanceUnit::Metric, &mut tx);
+                let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "cond-override-mi-scene",
+  "name": "1 km Run Test",
+  "blocks": [
+    {
+      "id": "blk-run",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        },
+        {
+          "id": "st-2",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    }
+  ]
+}"#;
+                s.openset_import_input = TextEdit::new(sample);
+                s.import_and_start_openset(now, &mut tx);
+                if let Some(a) = &mut s.active {
+                    a.input_distance_m = 1000.0;
+                    a.distance_step_m = 100.0;
+                    a.station_started_at_ms = now - 240_000;
+                }
+                s.set_slot_distance_unit(0, 0, DistanceUnit::Imperial, now, &mut tx);
             }),
             ("workout-emom", |s| {
                 let mut tx = Tx::default();
@@ -15452,6 +15679,279 @@ mod tests {
         tap(&mut rt, "dist_inc", 1.5);
         let after_m = rt.state.active.as_ref().unwrap().input_distance_m;
         assert!(after_m > before_m);
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn per_exercise_weight_override_in_workout_persists_checkpoint_and_stays_session_only() {
+        let base_ms: i64 = 1_798_600_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_pr47_ex_weight_override_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let initial_lb: f32;
+        {
+            let store = LocalStore::open(&tmp_db, "test-ex-unit-ov").expect("open tmp sqlite");
+            let mut state = State::from_store_with_label(
+                load_catalog(),
+                store,
+                base_ms,
+                "Per-exercise override DB".into(),
+            );
+            state.include_warmup = false;
+            state.set_split(SplitKind::Push, base_ms, &mut Tx::default());
+            state.recompute_plan(base_ms);
+            let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+            rt.frame(0.0);
+
+            // Global starts at LB / Metric
+            assert_eq!(rt.state.units, UnitPrefs::default());
+
+            tap(&mut rt, "start_workout_btn", 0.1);
+            assert_eq!(rt.state.screen, Screen::Workout);
+            assert!(rt.find("active_set_body").is_some());
+            assert!(rt.find("workout_unit_weight_lb").is_some());
+            assert!(rt.find("workout_unit_weight_kg").is_some());
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+            assert!(!rt.state.is_slot_weight_overridden(0, 0));
+
+            initial_lb = rt.state.active.as_ref().unwrap().input_weight_lb;
+
+            // Tap KG on the workout HUD rocker -> overrides only this exercise, zero canonical drift
+            tap(&mut rt, "workout_unit_weight_kg", 0.2);
+            assert_eq!(rt.state.units.weight, WeightUnit::Lb);
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Kg);
+            assert!(rt.state.is_slot_weight_overridden(0, 0));
+            assert!(
+                (rt.state.active.as_ref().unwrap().input_weight_lb - initial_lb).abs() < 0.001,
+                "toggling unit must not mutate canonical lb"
+            );
+
+            // Stepping down while overridden to KG uses a clean 2.5 kg step
+            let before_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+            tap(&mut rt, "weight_dec", 0.3);
+            let after_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.active.as_ref().unwrap().input_weight_lb);
+            assert!(
+                (before_kg - after_kg - 2.5).abs() < 0.01,
+                "expected 2.5 kg decrement when overridden, got {before_kg} -> {after_kg}"
+            );
+
+            // Log Set 1 -> enter Long Rest -> edit Set 1 -> edit stepper also respects KG override
+            rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 2_000) as u64));
+            rt.frame(0.4);
+            tap(&mut rt, "log_set_btn", 0.5);
+            assert_eq!(
+                rt.state.active.as_ref().unwrap().phase,
+                WorkoutPhase::LongRest
+            );
+            tap(&mut rt, "rest_edit_last_set_btn", 0.6);
+            assert!(rt.find("edit_logged_set_sheet").is_some());
+            let edit_before_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.edit_set_weight_lb);
+            tap(&mut rt, "edit_set_weight_dec", 0.7);
+            let edit_after_kg = rt
+                .state
+                .active_units()
+                .display_weight(rt.state.edit_set_weight_lb);
+            assert!(
+                (edit_before_kg - edit_after_kg - 2.5).abs() < 0.01,
+                "expected 2.5 kg step in Edit Logged Set, got {edit_before_kg} -> {edit_after_kg}"
+            );
+            tap(&mut rt, "overlay_close_btn", 0.8);
+            tap(&mut rt, "skip_rest_btn", 0.9);
+        }
+
+        // Relaunch fresh State -> active checkpoint restores Block 0 KG override, global remains LB
+        let store2 = LocalStore::open(&tmp_db, "test-ex-unit-ov").expect("reopen tmp sqlite");
+        let state2 = State::from_store_with_label(
+            load_catalog(),
+            store2,
+            base_ms + 10_000,
+            "Per-exercise override DB".into(),
+        );
+        assert_eq!(state2.units.weight, WeightUnit::Lb);
+        assert_eq!(state2.active_units().weight, WeightUnit::Kg);
+        assert!(state2.is_slot_weight_overridden(0, 0));
+
+        let mut rt = Runtime::new(state2, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis((base_ms + 10_000) as u64));
+        rt.frame(0.0);
+        // Relaunch lands on Today with Resume banner; tap Resume to return to the active set
+        tap(&mut rt, "resume_workout_btn", 0.05);
+        assert_eq!(rt.state.screen, Screen::Workout);
+        assert!(rt.find("active_set_body").is_some());
+
+        // Open Exercise Info -> toggle back to LB clears override; toggle back to KG restores it
+        tap(&mut rt, "info_btn", 0.1);
+        assert!(rt.find("info_workout_units_card").is_some());
+        tap(&mut rt, "info_unit_weight_lb", 0.2);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+        assert!(!rt.state.is_slot_weight_overridden(0, 0));
+        tap(&mut rt, "info_unit_weight_kg", 0.3);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Kg);
+        assert!(rt.state.is_slot_weight_overridden(0, 0));
+        tap(&mut rt, "overlay_close_btn", 0.4);
+
+        // Advance to Block 1 -> must default to global LB (does NOT leak Block 0's KG override)
+        tap(&mut rt, "up_next_dock", 0.5);
+        tap(&mut rt, "complete_early_btn", 0.6);
+        assert_eq!(rt.state.active.as_ref().unwrap().block_idx, 1);
+        assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+        assert!(!rt.state.is_slot_weight_overridden(1, 0));
+
+        // Override Block 1 to KG, then swap Block 1 -> swap clears the override cleanly
+        tap(&mut rt, "workout_unit_weight_kg", 0.7);
+        assert!(rt.state.is_slot_weight_overridden(1, 0));
+        let swap_cand = rt
+            .state
+            .swap_candidates(1, 0)
+            .into_iter()
+            .next()
+            .map(|c| c.exercise_id);
+        if let Some(cand_id) = swap_cand {
+            rt.state
+                .apply_swap(1, 0, &cand_id, base_ms + 12_000, &mut Tx::default());
+            assert_eq!(rt.state.active_units().weight, WeightUnit::Lb);
+            assert!(!rt.state.is_slot_weight_overridden(1, 0));
+        }
+
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn per_exercise_conditioning_distance_override_stays_scoped_to_station() {
+        let base_ms: i64 = 1_798_700_000_000;
+        let tmp_db = std::env::temp_dir().join(format!(
+            "anyset_pr47_cond_dist_override_{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&tmp_db);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let store = LocalStore::open(&tmp_db, "test-cond-unit-ov").expect("open tmp sqlite");
+        let mut state = State::from_store_with_label(
+            load_catalog(),
+            store,
+            base_ms,
+            "Cond override DB".into(),
+        );
+
+        // Global default is Metric (KM / M)
+        assert_eq!(state.units.distance, DistanceUnit::Metric);
+
+        let sample = r#"{
+  "openset_version": "1.0",
+  "type": "workout",
+  "id": "cond-dist-override-test",
+  "name": "Run + Row Test",
+  "blocks": [
+    {
+      "id": "blk-run",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-1",
+          "exercise_id": "treadmill-running",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    },
+    {
+      "id": "blk-row",
+      "execution_mode": "FOR_TIME",
+      "group_label": "COND",
+      "rest_sec": 90,
+      "sets": [
+        {
+          "id": "st-2",
+          "exercise_id": "rowing-erg",
+          "set_kind": "station",
+          "dimensions": ["distance", "duration", "rpe"],
+          "distance_m": 1000.0,
+          "duration_sec": 240.0,
+          "rpe": 8.0
+        }
+      ]
+    }
+  ]
+}"#;
+        state.openset_import_input = TextEdit::new(sample);
+        state.import_and_start_openset(base_ms, &mut Tx::default());
+        assert_eq!(
+            state.openset_import_error, None,
+            "import_and_start_openset failed"
+        );
+        if let Some(a) = &mut state.active {
+            a.input_distance_m = 1000.0;
+            a.distance_step_m = 100.0;
+        }
+        let mut rt = Runtime::new(state, view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+
+        assert!(rt.find("conditioning_station_body").is_some());
+        assert!(rt.find("workout_unit_dist_metric").is_some());
+        assert!(rt.find("workout_unit_dist_imperial").is_some());
+
+        // Override only this station to Imperial (MI / FT)
+        tap(&mut rt, "workout_unit_dist_imperial", 0.2);
+        assert_eq!(rt.state.units.distance, DistanceUnit::Metric);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Imperial);
+        assert!(rt.state.is_slot_distance_overridden(0, 0));
+
+        // Distance stepper increments by 0.1 mi (~160.9344m), not 100m
+        let before_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        tap(&mut rt, "dist_inc", 0.3);
+        let after_m = rt.state.active.as_ref().unwrap().input_distance_m;
+        assert!(
+            ((after_m - before_m) - 160.9344).abs() < 0.2,
+            "expected +0.1 mi (~160.93m) step, got {}",
+            after_m - before_m
+        );
+
+        // Exercise Info shows distance override and can switch back to Metric
+        tap(&mut rt, "info_btn", 0.4);
+        assert!(rt.find("info_workout_units_card").is_some());
+        assert!(rt.find("info_unit_dist_metric").is_some());
+        assert!(rt.find("info_unit_dist_imperial").is_some());
+        tap(&mut rt, "info_unit_dist_metric", 0.5);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Metric);
+        assert!(!rt.state.is_slot_distance_overridden(0, 0));
+        tap(&mut rt, "overlay_close_btn", 0.6);
+
+        // Re-override Block 0 to Imperial, advance to Block 1 -> Block 1 stays global Metric
+        tap(&mut rt, "workout_unit_dist_imperial", 0.7);
+        assert!(rt.state.is_slot_distance_overridden(0, 0));
+        tap(&mut rt, "up_next_dock", 0.8);
+        tap(&mut rt, "complete_early_btn", 0.9);
+        assert_eq!(rt.state.active.as_ref().unwrap().block_idx, 1);
+        assert_eq!(rt.state.active_units().distance, DistanceUnit::Metric);
+        assert!(!rt.state.is_slot_distance_overridden(1, 0));
 
         let _ = std::fs::remove_file(&tmp_db);
     }

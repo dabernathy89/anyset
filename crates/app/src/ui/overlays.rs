@@ -13,7 +13,8 @@ use crate::app::{
     AddExerciseTarget, HistoryImportStep, HistoryPrSort, HistoryTab, InfoReturn,
     MAX_SPECIALIZED_MUSCLES, MuscleSheetTab, Overlay, State, VisionScanState, block_min_rounds,
     catalog_category_label, default_load_display_for_equipment, equipment_label, format_lb,
-    format_relative_age, format_utc_date, history_display_weight_lb, load_display_label,
+    format_relative_age, format_utc_date, history_display_weight_lb, is_conditioning_mode,
+    is_erg_equipment, is_loaded_conditioning_equipment, load_display_label,
     matches_equipment_filter, muscle_label, muscle_slug, pattern_label, readiness_status_word,
     split_label,
 };
@@ -817,23 +818,28 @@ fn info_sheet(
         })
         .unwrap_or_else(|| "Primary muscles".into());
 
-    let (prescribed, planned_sets) = match (block_idx, slot_idx) {
+    let (prescribed, planned_sets, active_slot_ctx) = match (block_idx, slot_idx) {
         (Some(b_idx), Some(s_idx)) => {
             if let Some(a) = &s.active {
                 let blk = a.blocks.get(b_idx);
                 let slot = blk
                     .and_then(|b| b.slots.get(s_idx))
                     .filter(|p| p.exercise_id == exercise_id);
-                (slot, slot.and(blk.map(|b| b.total_rounds)))
+                let ctx = slot.and(blk).map(|b| (b_idx, s_idx, b.execution_mode));
+                (slot, slot.and(blk.map(|b| b.total_rounds)), ctx)
             } else {
                 let blk = s.plan.blocks.get(b_idx);
                 let slot = blk
                     .and_then(|b| b.exercises.get(s_idx))
                     .filter(|p| p.exercise_id == exercise_id);
-                (slot, slot.and(blk.map(|b| b.sets)))
+                (slot, slot.and(blk.map(|b| b.sets)), None)
             }
         }
-        _ => (None, None),
+        _ => (None, None, None),
+    };
+    let eff_units = match active_slot_ctx {
+        Some((b_idx, s_idx, _)) => s.effective_units_for_slot(b_idx, s_idx),
+        None => s.units,
     };
 
     let mut body = col()
@@ -938,6 +944,171 @@ fn info_sheet(
         );
     }
 
+    // Per-exercise session-only unit override (only when opened for an active workout slot)
+    if let Some((b_idx, s_idx, exec_mode)) = active_slot_ctx {
+        let eq = spec.map(|e| e.primary_equipment.as_str()).unwrap_or("");
+        let is_cond = is_conditioning_mode(exec_mode);
+        let is_loaded = is_loaded_conditioning_equipment(eq);
+        let is_erg = is_erg_equipment(eq);
+        let active_has_dist = s.active.as_ref().is_some_and(|a| {
+            a.block_idx == b_idx
+                && a.blocks.get(b_idx).is_some_and(|b| b.active_slot == s_idx)
+                && a.input_distance_m > 0.0
+        });
+        let show_weight = !is_cond || is_loaded;
+        let show_dist = is_cond
+            && (is_erg
+                || active_has_dist
+                || matches!(
+                    eq,
+                    "sled_turf" | "sandbag" | "treadmill" | "rower" | "ski_erg" | "air_bike"
+                )
+                || spec.is_some_and(|sp| sp.category == ExerciseCategory::Cardio && !is_loaded));
+
+        if show_weight || show_dist {
+            let weight_ov = show_weight && s.is_slot_weight_overridden(b_idx, s_idx);
+            let dist_ov = show_dist && s.is_slot_distance_overridden(b_idx, s_idx);
+            let any_ov = weight_ov || dist_ov;
+            let status_tag = if any_ov {
+                "OVERRIDE · THIS WORKOUT"
+            } else {
+                "MATCHES GLOBAL"
+            };
+
+            let mut units_card = col()
+                .key("info_workout_units_card")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(Color::srgb(BG_RECESS))
+                .border_sides(
+                    [1.0, 1.0, 1.0, if any_ov { 3.0 } else { 1.0 }],
+                    Color::srgb(if any_ov {
+                        SAFETY_ORANGE
+                    } else {
+                        BORDER_HAIRLINE
+                    }),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text("THIS WORKOUT UNITS")
+                                .font(mono(11.0, 700.0))
+                                .color(Color::srgb(TEXT_SECONDARY)),
+                        )
+                        .child(
+                            text(status_tag)
+                                .key("info_workout_units_status")
+                                .font(mono(10.0, 700.0))
+                                .color(Color::srgb(if any_ov {
+                                    SAFETY_ORANGE
+                                } else {
+                                    TEXT_SECONDARY
+                                })),
+                        ),
+                );
+
+            if show_weight {
+                units_card = units_card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            keycap(
+                                "info_unit_weight_lb",
+                                "LB (Pounds)",
+                                eff_units.weight == WeightUnit::Lb,
+                                44.0,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.set_slot_weight_unit(b_idx, s_idx, WeightUnit::Lb, now_ms, tx);
+                            }),
+                        )
+                        .child(
+                            keycap(
+                                "info_unit_weight_kg",
+                                "KG (Kilograms)",
+                                eff_units.weight == WeightUnit::Kg,
+                                44.0,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.set_slot_weight_unit(b_idx, s_idx, WeightUnit::Kg, now_ms, tx);
+                            }),
+                        ),
+                );
+            }
+
+            if show_dist {
+                units_card = units_card.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            keycap(
+                                "info_unit_dist_metric",
+                                "KM / M",
+                                eff_units.distance == DistanceUnit::Metric,
+                                44.0,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.set_slot_distance_unit(
+                                    b_idx,
+                                    s_idx,
+                                    DistanceUnit::Metric,
+                                    now_ms,
+                                    tx,
+                                );
+                            }),
+                        )
+                        .child(
+                            keycap(
+                                "info_unit_dist_imperial",
+                                "MI / FT",
+                                eff_units.distance == DistanceUnit::Imperial,
+                                44.0,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(8.0)
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.set_slot_distance_unit(
+                                    b_idx,
+                                    s_idx,
+                                    DistanceUnit::Imperial,
+                                    now_ms,
+                                    tx,
+                                );
+                            }),
+                        ),
+                );
+            }
+
+            units_card = units_card.child(
+                text("Applies only to this exercise in this workout. Your global Settings unit stays unchanged.")
+                    .font(sans(12.0, 400.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .wrap(),
+            );
+
+            body = body.child(units_card);
+        }
+    }
+
     // Overview metadata well: movement pattern, required equipment, and today's planned target
     if spec.is_some() || prescribed.is_some() {
         let mut overview = col()
@@ -996,8 +1167,8 @@ fn info_sheet(
                     "{sets_prefix}{}-{} @ {} {} · {} RIR",
                     p.reps_min,
                     p.reps_max,
-                    s.units.format_weight_value(p.display_setting_lb),
-                    s.units.short_unit_label(spec),
+                    eff_units.format_weight_value(p.display_setting_lb),
+                    eff_units.short_unit_label(spec),
                     format_lb(p.target_rir)
                 )
             } else {
@@ -1052,10 +1223,10 @@ fn info_sheet(
                 .child(
                     text(format!(
                         "Uncapped target was {} {}. Location cap is {} {}, so reps expanded from {}-{} to {}-{} at {} RIR.",
-                        s.units.format_weight_value(cap.uncapped_setting_lb),
-                        s.units.short_unit_label(spec),
-                        s.units.format_weight_value(cap.capped_setting_lb),
-                        s.units.short_unit_label(spec),
+                        eff_units.format_weight_value(cap.uncapped_setting_lb),
+                        eff_units.short_unit_label(spec),
+                        eff_units.format_weight_value(cap.capped_setting_lb),
+                        eff_units.short_unit_label(spec),
                         cap.baseline_reps.0,
                         cap.baseline_reps.1,
                         cap.adapted_reps.0,
@@ -1070,7 +1241,7 @@ fn info_sheet(
                 cap_box = cap_box.child(
                     text(format!(
                         "Band boost option: add your {} resistance band across your back.",
-                        s.units.format_weight_with_unit(band_lb)
+                        eff_units.format_weight_with_unit(band_lb)
                     ))
                     .font(mono(12.0, 600.0))
                     .color(Color::srgb(STATE_READY))
@@ -1084,7 +1255,7 @@ fn info_sheet(
     // Exercise history (all-time SQLite sessions + cross-location best e1RM + trend bars)
     let now_sec = now_ms / 1000;
     let hist = s.exercise_history_summary_at(exercise_id, now_sec);
-    let unit_tag = s.units.history_unit_tag(spec);
+    let unit_tag = eff_units.history_unit_tag(spec);
     let working_est = spec.and_then(|sp| {
         anyset_engine::working_exercise_e1rm(
             exercise_id,
@@ -1111,16 +1282,16 @@ fn info_sheet(
         .and_then(|p| p.progression_cue.as_deref())
         .or_else(|| working_est.as_ref().and_then(|e| e.progression_cue.as_deref()));
 
-    let unit_u = s.units.weight_upper();
+    let unit_u = eff_units.weight_upper();
     let e1rm_label = match (working_e1rm, all_time_pr) {
         (Some(w), Some(pr)) if (pr - w).abs() >= 2.0 => Some(format!(
             "WORKING {} {unit_u} · PR {} {unit_u}",
-            s.units.format_weight_value(w.round()),
-            s.units.format_weight_value(pr.round())
+            eff_units.format_weight_value(w.round()),
+            eff_units.format_weight_value(pr.round())
         )),
         (_, Some(pr)) => Some(format!(
             "BEST {} {unit_u} e1RM",
-            s.units.format_weight_value(pr.round())
+            eff_units.format_weight_value(pr.round())
         )),
         _ => None,
     };
@@ -1163,10 +1334,10 @@ fn info_sheet(
             let headline = match trend.delta_30d_lb {
                 Some(delta) => format!(
                     "{} ({} / 30d)",
-                    s.units.format_e1rm(trend.latest_e1rm_lb),
-                    s.units.format_delta(delta)
+                    eff_units.format_e1rm(trend.latest_e1rm_lb),
+                    eff_units.format_delta(delta)
                 ),
-                None => s.units.format_e1rm(trend.latest_e1rm_lb),
+                None => eff_units.format_e1rm(trend.latest_e1rm_lb),
             };
             let headline_color = match trend.delta_30d_lb {
                 Some(d) if d >= 0.0 => STATE_READY,
@@ -1207,12 +1378,12 @@ fn info_sheet(
                             .justify_between()
                             .items_center()
                             .child(
-                                text(format!("Low {}", s.units.format_e1rm(min_pt)))
+                                text(format!("Low {}", eff_units.format_e1rm(min_pt)))
                                     .font(mono(11.0, 500.0))
                                     .color(Color::srgb(TEXT_SECONDARY)),
                             )
                             .child(
-                                text(format!("Best {}", s.units.format_e1rm(trend.best_e1rm_lb)))
+                                text(format!("Best {}", eff_units.format_e1rm(trend.best_e1rm_lb)))
                                     .font(mono(11.0, 700.0))
                                     .color(Color::srgb(STATE_READY)),
                             ),
@@ -1339,7 +1510,7 @@ fn info_sheet(
                 {
                     let disp_w = history_display_weight_lb(w_total, spec);
                     let metric = if disp_w > 0.0 {
-                        format!("{} × {}", s.units.format_weight_value(disp_w), reps)
+                        format!("{} × {}", eff_units.format_weight_value(disp_w), reps)
                     } else {
                         format!("BW × {reps}")
                     };
@@ -1357,7 +1528,7 @@ fn info_sheet(
                 } else {
                     let mut parts = Vec::new();
                     if let Some(d) = ws.actual_distance_m {
-                        parts.push(s.units.format_distance(d));
+                        parts.push(eff_units.format_distance(d));
                     }
                     if let Some(dur) = ws.actual_duration_sec {
                         parts.push(format_mmss_sec(dur));
@@ -2013,7 +2184,8 @@ fn edit_logged_set_sheet(
     };
 
     let spec = s.catalog.get(&row_item.exercise_id);
-    let unit_short = s.units.short_unit_label(spec);
+    let eff_units = s.effective_units_for_logged_set(block_idx, &row_item.exercise_id);
+    let unit_short = eff_units.short_unit_label(spec);
     let title = format!("Edit Set {} · {}", row_item.set_number, row_item.exercise_name);
     let at_max = s
         .edit_set_max_lb
@@ -2040,7 +2212,7 @@ fn edit_logged_set_sheet(
                 .child(
                     text(format!(
                         "{} {unit_short}",
-                        s.units.format_weight_value(s.edit_set_weight_lb)
+                        eff_units.format_weight_value(s.edit_set_weight_lb)
                     ))
                         .font(mono(18.0, 700.0))
                         .color(Color::srgb(TEXT_PRIMARY)),

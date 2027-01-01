@@ -5,12 +5,14 @@
 //! it only converts display values and provides natural metric/imperial UI steps.
 
 use anyset_domain::{ExerciseSpec, LoadDisplayMode};
+use serde::{Deserialize, Serialize};
 
 pub const LB_PER_KG: f32 = 2.204_622_6;
 pub const METERS_PER_MILE: f32 = 1609.344;
 pub const FEET_PER_METER: f32 = 3.280_84;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WeightUnit {
     #[default]
     Lb,
@@ -63,7 +65,8 @@ impl WeightUnit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DistanceUnit {
     #[default]
     Metric, // m / km, pace /km
@@ -90,6 +93,33 @@ impl DistanceUnit {
 pub struct UnitPrefs {
     pub weight: WeightUnit,
     pub distance: DistanceUnit,
+}
+
+/// Optional per-exercise session-only unit override inside an active workout.
+/// `None` inherits the global `UnitPrefs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UnitOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<WeightUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<DistanceUnit>,
+}
+
+impl UnitOverride {
+    pub fn resolve(self, global: UnitPrefs) -> UnitPrefs {
+        UnitPrefs {
+            weight: self.weight.unwrap_or(global.weight),
+            distance: self.distance.unwrap_or(global.distance),
+        }
+    }
+
+    pub fn is_weight_overridden(self, global: UnitPrefs) -> bool {
+        self.weight.is_some_and(|w| w != global.weight)
+    }
+
+    pub fn is_distance_overridden(self, global: UnitPrefs) -> bool {
+        self.distance.is_some_and(|d| d != global.distance)
+    }
 }
 
 impl UnitPrefs {
@@ -503,5 +533,43 @@ mod tests {
         assert_eq!(prefs_kg.short_unit_label(None), "kg");
         assert_eq!(prefs_lb.history_unit_tag(None), "LB");
         assert_eq!(prefs_kg.history_unit_tag(None), "KG");
+    }
+
+    #[test]
+    fn unit_override_resolves_and_roundtrips_json() {
+        let global = UnitPrefs {
+            weight: WeightUnit::Lb,
+            distance: DistanceUnit::Metric,
+        };
+        let empty = UnitOverride::default();
+        assert_eq!(empty.resolve(global), global);
+        assert!(!empty.is_weight_overridden(global));
+        assert!(!empty.is_distance_overridden(global));
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        let kg_only = UnitOverride {
+            weight: Some(WeightUnit::Kg),
+            distance: None,
+        };
+        assert_eq!(
+            kg_only.resolve(global),
+            UnitPrefs {
+                weight: WeightUnit::Kg,
+                distance: DistanceUnit::Metric,
+            }
+        );
+        assert!(kg_only.is_weight_overridden(global));
+        assert!(!kg_only.is_distance_overridden(global));
+        let json = serde_json::to_string(&kg_only).unwrap();
+        assert_eq!(json, r#"{"weight":"kg"}"#);
+        let parsed: UnitOverride = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, kg_only);
+
+        // If global later changes to match override, override is no longer considered divergent
+        let global_kg = UnitPrefs {
+            weight: WeightUnit::Kg,
+            distance: DistanceUnit::Metric,
+        };
+        assert!(!kg_only.is_weight_overridden(global_kg));
     }
 }

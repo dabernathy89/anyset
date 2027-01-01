@@ -14,14 +14,138 @@ use crate::app::{
     split_label,
 };
 use crate::assets::exercise_fallback_code;
-use crate::units::{distance_step_for_ui, format_mmss, step_in_display_unit};
-use crate::theme::{
-    BG_CANVAS, BG_KEYCAP, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT, ICON_INFO, ICON_SWAP,
-    ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP, KEYCAP_LIP, SAFETY_ORANGE, SIGNAL_TEAL,
-    SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    header_keycap, icon_keycap, keycap, mono, primary_cta, recessed_well, sans, segmented_rail,
-    start_peak_faceplate,
+use crate::units::{
+    DistanceUnit, WeightUnit, distance_step_for_ui, format_mmss, step_in_display_unit,
 };
+use crate::theme::{
+    BG_CANVAS, BG_KEYCAP, BG_KEYCAP_PRESSED, BG_RECESS, BG_SLAB, BORDER_HAIRLINE, ICON_EDIT,
+    ICON_INFO, ICON_SWAP, ICON_TEMPO_DOWN, ICON_TEMPO_HOLD, ICON_TEMPO_UP, KEYCAP_LIP,
+    SAFETY_ORANGE, SIGNAL_TEAL, SOLAR_YELLOW, STATE_READY, SUPERSET_VIOLET, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, header_keycap, icon_keycap, keycap, mono, primary_cta,
+    recessed_well, sans, segmented_rail, start_peak_faceplate,
+};
+
+/// Compact 2-position Field Instrument hardware rocker switch for per-exercise session units.
+/// Calm bone-white when matching the global setting; crisp 1px Safety Orange when overriding it.
+#[allow(clippy::too_many_arguments)]
+fn unit_rocker_switch(
+    housing_key: &'static str,
+    left_key: &'static str,
+    left_label: &'static str,
+    left_a11y: &'static str,
+    right_key: &'static str,
+    right_label: &'static str,
+    right_a11y: &'static str,
+    right_selected: bool,
+    is_overridden: bool,
+    on_left: impl Fn(&mut State, &mut Tx) + 'static,
+    on_right: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let segment = |key: &'static str,
+                   lbl: &'static str,
+                   a11y: &'static str,
+                   selected: bool| {
+        let fill = if selected { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+        let border = if selected {
+            if is_overridden {
+                SAFETY_ORANGE
+            } else {
+                TEXT_SECONDARY
+            }
+        } else {
+            KEYCAP_LIP
+        };
+        let bottom_lip = if selected { 1.0 } else { 2.0 };
+        let fg = if selected {
+            if is_overridden {
+                SAFETY_ORANGE
+            } else {
+                TEXT_PRIMARY
+            }
+        } else {
+            TEXT_SECONDARY
+        };
+        el().key(key)
+            .role("button")
+            .label(a11y)
+            .focusable(true)
+            .min_w(44.0)
+            .h(40.0)
+            .px(8.0)
+            .radius(4.0)
+            .fill(Color::srgb(fill))
+            .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+            .center()
+            .child(text(lbl).font(mono(12.0, 700.0)).color(Color::srgb(fg)))
+    };
+
+    row()
+        .key(housing_key)
+        .px(2.0)
+        .py(2.0)
+        .gap(4.0)
+        .items_center()
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(segment(left_key, left_label, left_a11y, !right_selected).on_press(on_left))
+        .child(segment(right_key, right_label, right_a11y, right_selected).on_press(on_right))
+}
+
+fn weight_unit_rocker(s: &State, block_idx: usize, slot_idx: usize, now_ms: i64) -> El {
+    let eff = s.effective_units_for_slot(block_idx, slot_idx);
+    let overridden = s.is_slot_weight_overridden(block_idx, slot_idx);
+    unit_rocker_switch(
+        "workout_weight_unit_rocker",
+        "workout_unit_weight_lb",
+        "LB",
+        "Use pounds for this exercise in this workout",
+        "workout_unit_weight_kg",
+        "KG",
+        "Use kilograms for this exercise in this workout",
+        eff.weight == WeightUnit::Kg,
+        overridden,
+        move |st: &mut State, tx: &mut Tx| {
+            st.set_slot_weight_unit(block_idx, slot_idx, WeightUnit::Lb, now_ms, tx);
+        },
+        move |st: &mut State, tx: &mut Tx| {
+            st.set_slot_weight_unit(block_idx, slot_idx, WeightUnit::Kg, now_ms, tx);
+        },
+    )
+}
+
+fn distance_unit_rocker(
+    s: &State,
+    block_idx: usize,
+    slot_idx: usize,
+    current_m: f32,
+    now_ms: i64,
+) -> El {
+    let eff = s.effective_units_for_slot(block_idx, slot_idx);
+    let overridden = s.is_slot_distance_overridden(block_idx, slot_idx);
+    let (metric_lbl, imperial_lbl) = if current_m > 0.0 && current_m < 400.0 {
+        ("M", "FT")
+    } else {
+        ("KM", "MI")
+    };
+    unit_rocker_switch(
+        "workout_dist_unit_rocker",
+        "workout_unit_dist_metric",
+        metric_lbl,
+        "Use metric distance (m / km) for this exercise in this workout",
+        "workout_unit_dist_imperial",
+        imperial_lbl,
+        "Use imperial distance (ft / mi) for this exercise in this workout",
+        eff.distance == DistanceUnit::Imperial,
+        overridden,
+        move |st: &mut State, tx: &mut Tx| {
+            st.set_slot_distance_unit(block_idx, slot_idx, DistanceUnit::Metric, now_ms, tx);
+        },
+        move |st: &mut State, tx: &mut Tx| {
+            st.set_slot_distance_unit(block_idx, slot_idx, DistanceUnit::Imperial, now_ms, tx);
+        },
+    )
+}
 
 fn schedule_second_tick(cx: &mut Cx<State>, now_ms: i64) {
     let next_sec_ms = ((now_ms / 1000) + 1) * 1000;
@@ -166,13 +290,14 @@ fn up_next_dock(s: &State, active: &ActiveWorkout) -> El {
         if active.phase == WorkoutPhase::WarmupSet {
             let slot = blk.slots.get(blk.active_slot);
             let spec = slot.and_then(|sl| s.catalog.get(&sl.exercise_id));
-            let unit = s.units.short_unit_label(spec);
+            let eff_units = s.effective_units_for_slot(active.block_idx, blk.active_slot);
+            let unit = eff_units.short_unit_label(spec);
             let working_summary = if let Some(sl) = slot {
                 if sl.display_setting_lb > 0.0 {
                     format!(
                         "NEXT  Set 1 of {} · {} {unit} × {}-{}",
                         blk.total_rounds,
-                        s.units.format_weight_value(sl.display_setting_lb),
+                        eff_units.format_weight_value(sl.display_setting_lb),
                         sl.reps_min,
                         sl.reps_max
                     )
@@ -303,16 +428,18 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
         return el();
     }
 
-    let first_main = active
+    let first_main_idx = active
         .blocks
         .iter()
-        .find(|b| b.role == BlockRole::Main)
-        .or_else(|| active.blocks.first());
+        .position(|b| b.role == BlockRole::Main)
+        .unwrap_or(0);
+    let first_main = active.blocks.get(first_main_idx);
     let first_ex = first_main
         .and_then(|b| b.slots.first())
         .and_then(|sl| s.catalog.get(&sl.exercise_id));
     let ex_name = first_ex.map(|e| e.name.as_str()).unwrap_or("Opening Lift");
-    let unit = s.units.load_unit_label(first_ex);
+    let eff_units = s.effective_units_for_slot(first_main_idx, 0);
+    let unit = eff_units.load_unit_label(first_ex);
 
     let in_mobility = active.warmup_drill_idx < drills_len;
     let current_step_1based = if in_mobility {
@@ -390,7 +517,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         text(format!(
                             "{} × {}",
-                            s.units.format_weight_value(r.display_setting_lb),
+                            eff_units.format_weight_value(r.display_setting_lb),
                             r.reps
                         ))
                             .font(mono(12.0, 600.0))
@@ -552,13 +679,24 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .child(skip_btn),
         )
         .child(
-            text(format!(
-                "SET {} OF {}  ·  STEP {current_step_1based} OF {total_steps}",
-                active.warmup_idx + 1,
-                ramps_len
-            ))
-            .font(mono(13.0, 700.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "SET {} OF {}  ·  STEP {current_step_1based} OF {total_steps}",
+                        active.warmup_idx + 1,
+                        ramps_len
+                    ))
+                    .font(mono(13.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                )
+                .child(weight_unit_rocker(s, first_main_idx, 0, now_ms)),
         )
         .child(segmented_rail(
             current_step_1based,
@@ -575,7 +713,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .gap(4.0)
                             .child(
-                                text(s.units.format_weight_value(ramp.display_setting_lb))
+                                text(eff_units.format_weight_value(ramp.display_setting_lb))
                                     .font(mono(52.0, 700.0))
                                     .color(Color::srgb(TEXT_PRIMARY)),
                             )
@@ -623,7 +761,7 @@ pub fn warmup_screen(s: &State, cx: &mut Cx<State>) -> El {
                     format!(
                         "LOG WARM-UP {}  —  {} × {}",
                         active.warmup_idx + 1,
-                        s.units.format_weight_value(ramp.display_setting_lb),
+                        eff_units.format_weight_value(ramp.display_setting_lb),
                         ramp.reps
                     )
                 } else {
@@ -682,9 +820,10 @@ fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     };
     let spec = s.catalog.get(&slot.exercise_id);
     let ex_name = spec.map(|e| e.name.as_str()).unwrap_or(&slot.exercise_id);
-    let unit = s.units.load_unit_label(spec);
-    let unit_short = s.units.short_unit_label(spec);
     let b_idx = active.block_idx;
+    let eff_units = s.effective_units_for_slot(b_idx, slot_idx);
+    let unit = eff_units.load_unit_label(spec);
+    let unit_short = eff_units.short_unit_label(spec);
     let is_superset = blk.execution_mode == ExecutionMode::Superset;
 
     let header_actions = row()
@@ -782,7 +921,7 @@ fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         blk.total_rounds,
         slot.reps_min,
         slot.reps_max,
-        s.units.format_weight_value(slot.display_setting_lb)
+        eff_units.format_weight_value(slot.display_setting_lb)
     );
 
     let locked = now_ms < active.cta_lock_until_ms;
@@ -790,7 +929,7 @@ fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         format!(
             "LOG WARM-UP {}  —  {} × {}",
             warmup_idx + 1,
-            s.units.format_weight_value(ramp.display_setting_lb),
+            eff_units.format_weight_value(ramp.display_setting_lb),
             ramp.reps
         )
     } else {
@@ -806,9 +945,20 @@ fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         .child(header)
         .child(superset_strip)
         .child(
-            text(format!("WARM-UP {} OF {}", warmup_idx + 1, total_warmups))
-                .font(sans(18.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!("WARM-UP {} OF {}", warmup_idx + 1, total_warmups))
+                        .font(sans(18.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(weight_unit_rocker(s, b_idx, slot_idx, now_ms)),
         )
         .child(segmented_rail(
             warmup_idx + 1,
@@ -825,7 +975,7 @@ fn warmup_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                             .grow(1.0)
                             .gap(4.0)
                             .child(
-                                text(s.units.format_weight_value(ramp.display_setting_lb))
+                                text(eff_units.format_weight_value(ramp.display_setting_lb))
                                     .font(mono(52.0, 700.0))
                                     .color(Color::srgb(TEXT_PRIMARY)),
                             )
@@ -884,6 +1034,10 @@ fn conditioning_station_body(
     let is_loaded = is_loaded_conditioning_equipment(eq);
     let is_erg = is_erg_equipment(eq);
     let b_idx = active.block_idx;
+    let eff_units = s.effective_units_for_slot(b_idx, slot_idx);
+    let has_weight_unit = is_loaded;
+    let has_dist_unit =
+        is_erg || active.input_distance_m > 0.0 || matches!(eq, "sled_turf" | "sandbag");
 
     let elapsed_sec = ((now_ms - active.station_started_at_ms) / 1000).max(0);
     let base_mode_tag = execution_mode_badge(blk.execution_mode);
@@ -896,9 +1050,9 @@ fn conditioning_station_body(
     // Compute live projected pace (/500m for SkiErg/RowErg always; /km or /mi for Run/Sled)
     let distance_target_label = if active.input_distance_m > 0.0 && elapsed_sec > 0 {
         let sec_per_1000m = (elapsed_sec as f32) * (1000.0 / active.input_distance_m);
-        s.units.format_pace(sec_per_1000m, is_erg)
+        eff_units.format_pace(sec_per_1000m, is_erg)
     } else if active.input_distance_m > 0.0 {
-        format!("{} target", s.units.format_distance(active.input_distance_m))
+        format!("{} target", eff_units.format_distance(active.input_distance_m))
     } else {
         String::new()
     };
@@ -1152,12 +1306,12 @@ fn conditioning_station_body(
         if is_loaded && row_item.display_weight_lb > 0.0 {
             parts.push(format!(
                 "{} {}",
-                s.units.format_weight_value(row_item.display_weight_lb),
-                s.units.short_unit_label(spec)
+                eff_units.format_weight_value(row_item.display_weight_lb),
+                eff_units.short_unit_label(spec)
             ));
         }
         if let Some(d) = row_item.distance_m {
-            parts.push(s.units.format_distance(d));
+            parts.push(eff_units.format_distance(d));
         } else if is_loaded && row_item.reps > 0 {
             parts.push(format!("{} reps", row_item.reps));
         }
@@ -1188,10 +1342,10 @@ fn conditioning_station_body(
     let (step_m, step_label) = distance_step_for_ui(
         active.input_distance_m,
         active.distance_step_m,
-        s.units.distance,
+        eff_units.distance,
     );
-    let step_disp = step_in_display_unit(active.weight_step_lb, s.units.weight);
-    let load_unit = s.units.short_unit_label(spec);
+    let step_disp = step_in_display_unit(active.weight_step_lb, eff_units.weight);
+    let load_unit = eff_units.short_unit_label(spec);
     let dist_row = row()
         .key("cond_dist_row")
         .w_full()
@@ -1211,7 +1365,7 @@ fn conditioning_station_body(
                 .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(KEYCAP_LIP))
                 .center()
                 .child(
-                    text(s.units.format_distance(active.input_distance_m))
+                    text(eff_units.format_distance(active.input_distance_m))
                         .font(mono(19.0, 700.0))
                         .color(Color::srgb(TEXT_PRIMARY)),
                 ),
@@ -1245,7 +1399,7 @@ fn conditioning_station_body(
                     .child(
                         text(format!(
                             "{} {load_unit}",
-                            s.units.format_weight_value(active.input_weight_lb)
+                            eff_units.format_weight_value(active.input_weight_lb)
                         ))
                             .font(mono(19.0, 700.0))
                             .color(Color::srgb(TEXT_PRIMARY)),
@@ -1340,7 +1494,7 @@ fn conditioning_station_body(
 
         let mut summary_parts: Vec<String> = Vec::new();
         if active.input_distance_m > 0.0 {
-            summary_parts.push(s.units.format_distance(active.input_distance_m));
+            summary_parts.push(eff_units.format_distance(active.input_distance_m));
         }
         if active.input_watts > 0.0 {
             summary_parts.push(format!("{}W", format_lb(active.input_watts)));
@@ -1429,6 +1583,69 @@ fn conditioning_station_body(
     let cta = primary_cta("log_set_btn", cta_label, locked)
         .on_press(move |st: &mut State, tx: &mut Tx| st.log_current_set(now_ms, tx));
 
+    let counter_band = match (has_weight_unit, has_dist_unit) {
+        (true, true) => col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(counter_label)
+                    .font(sans(18.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(weight_unit_rocker(s, b_idx, slot_idx, now_ms))
+                    .child(distance_unit_rocker(
+                        s,
+                        b_idx,
+                        slot_idx,
+                        active.input_distance_m,
+                        now_ms,
+                    )),
+            ),
+        (true, false) => row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(counter_label)
+                    .font(sans(18.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(weight_unit_rocker(s, b_idx, slot_idx, now_ms)),
+        (false, true) => row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(counter_label)
+                    .font(sans(18.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(distance_unit_rocker(
+                s,
+                b_idx,
+                slot_idx,
+                active.input_distance_m,
+                now_ms,
+            )),
+        (false, false) => text(counter_label)
+            .font(sans(18.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY)),
+    };
+
     col()
         .key("conditioning_station_body")
         .w_full()
@@ -1436,11 +1653,7 @@ fn conditioning_station_body(
         .min_h(0.0)
         .gap(8.0)
         .child(header)
-        .child(
-            text(counter_label)
-                .font(sans(18.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
-        )
+        .child(counter_band)
         .child(segmented_rail(rail_cur, rail_total, SAFETY_ORANGE))
         .child(stopwatch_band)
         .child(ledger)
@@ -1566,7 +1779,8 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     };
 
     // Recessed 56sp two-column target well (Load | Reps · 2 RIR) + optional static tempo cue
-    let unit_label = s.units.load_unit_label(spec);
+    let eff_units = s.effective_units_for_slot(b_idx, slot_idx);
+    let unit_label = eff_units.load_unit_label(spec);
     let rir_str = format!("REPS · {} RIR ⓘ", format_lb(slot.target_rir));
     let mut well_inner = col().w_full().gap(12.0).child(
         row()
@@ -1578,7 +1792,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                     .gap(4.0)
                     .child(
                         text(if slot.display_setting_lb > 0.0 {
-                            s.units.format_weight_value(slot.display_setting_lb)
+                            eff_units.format_weight_value(slot.display_setting_lb)
                         } else {
                             "BW".to_string()
                         })
@@ -1629,6 +1843,16 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     // Today's logged sets only (tappable to edit/delete; shows exercise name if mid-block swapped!)
     let mut ledger = col().w_full().gap(6.0);
     for row_item in blk.logged_sets.iter().rev().take(3) {
+        let row_units = s.effective_units_for_logged_set(b_idx, &row_item.exercise_id);
+        let row_weight_str = if row_units.weight != eff_units.weight {
+            format!(
+                "{} {}",
+                row_units.format_weight_value(row_item.display_weight_lb),
+                row_units.weight_short()
+            )
+        } else {
+            row_units.format_weight_value(row_item.display_weight_lb)
+        };
         let swap_tag = if row_item.exercise_id != slot.exercise_id {
             format!(" · {}", row_item.exercise_name)
         } else {
@@ -1640,9 +1864,8 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                 .key(format!("logged_set_row_{}", row_item.set_id))
                 .role("button")
                 .label(format!(
-                    "Edit set {}, {} by {} at {} RIR",
+                    "Edit set {}, {row_weight_str} by {} at {} RIR",
                     row_item.set_number,
-                    s.units.format_weight_value(row_item.display_weight_lb),
                     row_item.reps,
                     format_lb(row_item.rir)
                 ))
@@ -1662,9 +1885,8 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                 })
                 .child(
                     text(format!(
-                        "Set {}   {} × {} · {} RIR{swap_tag}",
+                        "Set {}   {row_weight_str} × {} · {} RIR{swap_tag}",
                         row_item.set_number,
-                        s.units.format_weight_value(row_item.display_weight_lb),
                         row_item.reps,
                         format_lb(row_item.rir)
                     ))
@@ -1686,7 +1908,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     let at_max = active
         .max_display_weight_lb
         .is_some_and(|m| active.input_weight_lb >= m - 0.01);
-    let unit_short = s.units.short_unit_label(spec);
+    let unit_short = eff_units.short_unit_label(spec);
 
     let weight_row = row()
         .w_full()
@@ -1707,7 +1929,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
                 .child(
                     text(format!(
                         "{} {unit_short}",
-                        s.units.format_weight_value(active.input_weight_lb)
+                        eff_units.format_weight_value(active.input_weight_lb)
                     ))
                         .font(mono(19.0, 700.0))
                         .color(Color::srgb(TEXT_PRIMARY)),
@@ -1751,7 +1973,7 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
     let cta_text = format!(
         "LOG SET {}  —  {} × {}",
         blk.current_round,
-        s.units.format_weight_value(active.input_weight_lb),
+        eff_units.format_weight_value(active.input_weight_lb),
         active.input_reps
     );
     let cta = primary_cta("log_set_btn", cta_text, locked)
@@ -1766,9 +1988,20 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         .child(header)
         .child(superset_strip)
         .child(
-            text(counter_label)
-                .font(sans(18.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(counter_label)
+                        .font(sans(18.0, 700.0))
+                        .color(Color::srgb(TEXT_PRIMARY))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(weight_unit_rocker(s, b_idx, slot_idx, now_ms)),
         )
         .child(segmented_rail(
             blk.current_round as usize,
@@ -1942,6 +2175,7 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
         );
 
     let is_cond = is_conditioning_mode(blk.execution_mode);
+    let setup_units = s.effective_units_for_slot(active.block_idx, 0);
 
     // Actionable Setup Card
     let setup_headline = if is_cond {
@@ -1949,19 +2183,19 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
         if active.input_weight_lb > 0.0 {
             parts.push(format!(
                 "{} {}",
-                s.units.format_weight_value(active.input_weight_lb),
-                s.units.short_unit_label(spec)
+                setup_units.format_weight_value(active.input_weight_lb),
+                setup_units.short_unit_label(spec)
             ));
         }
         if active.input_distance_m > 0.0 {
-            parts.push(s.units.format_distance(active.input_distance_m));
+            parts.push(setup_units.format_distance(active.input_distance_m));
         }
         parts.join(" · ")
     } else {
         format!(
             "{ex_name} · {} {}",
-            s.units.format_weight_value(active.input_weight_lb),
-            s.units.short_unit_label(spec)
+            setup_units.format_weight_value(active.input_weight_lb),
+            setup_units.short_unit_label(spec)
         )
     };
     let setup_subline = if is_cond {
@@ -2016,6 +2250,7 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                 last_logged_rpe = last_row.rpe;
                 let edit_set_id = last_row.set_id.clone();
                 let is_cond_row = last_row.rpe.is_some();
+                let last_units = s.effective_units_for_logged_set(last_b_idx, &last_row.exercise_id);
                 let summary_str = if is_cond_row {
                     let prefix = match active.blocks[last_b_idx].execution_mode {
                         ExecutionMode::Interval => "Int",
@@ -2025,10 +2260,10 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                     };
                     let mut parts = vec![format!("{prefix} {}", last_row.set_number)];
                     if last_row.display_weight_lb > 0.0 {
-                        parts.push(s.units.format_weight_with_unit(last_row.display_weight_lb));
+                        parts.push(last_units.format_weight_with_unit(last_row.display_weight_lb));
                     }
                     if let Some(d) = last_row.distance_m {
-                        parts.push(s.units.format_distance(d));
+                        parts.push(last_units.format_distance(d));
                     }
                     if let Some(w) = last_row.watts {
                         parts.push(format!("{}W", format_lb(w)));
@@ -2041,7 +2276,7 @@ fn long_rest_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms: 
                     }
                     parts.join(" · ")
                 } else {
-                    let w_str = s.units.format_weight_value(last_row.display_weight_lb);
+                    let w_str = last_units.format_weight_value(last_row.display_weight_lb);
                     let rir_str = format_lb(last_row.rir);
                     format!(
                         "Set {} · {w_str} × {} · {rir_str} RIR",
@@ -2265,6 +2500,7 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
     let mut summary_parts = Vec::new();
     let mut total_reps: u32 = 0;
     let mut burst_num: u16 = 0;
+    let eff_units = s.effective_units_for_slot(active.block_idx, blk.active_slot);
     for r in round_rows {
         total_reps += r.reps as u32;
         if r.is_myo_mini {
@@ -2273,7 +2509,7 @@ fn short_pause_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms
         } else {
             summary_parts.push(format!(
                 "Opening {} × {}",
-                s.units.format_weight_value(r.display_weight_lb),
+                eff_units.format_weight_value(r.display_weight_lb),
                 r.reps
             ));
         }
