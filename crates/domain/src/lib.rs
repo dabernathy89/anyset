@@ -475,12 +475,35 @@ pub struct MuscleContribution {
     pub weight: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPickTier {
+    /// Curated 60-100 mainstream strength lifts eligible for automatic workout picks.
+    Mainstream,
+    /// High-skill / advanced lifts (e.g., pistol squats, muscle-ups, barbell behind-the-neck,
+    /// Olympic lifts, dragon flags) — eligible for auto-pick ONLY when user opts in.
+    Advanced,
+    /// Default for non-curated RepDB entries, static holds, balance drills, and rehab moves:
+    /// excluded from automatic picks, always available via Swap & Search (or if user Favorites).
+    #[default]
+    ManualOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExercisePreference {
+    Favorite,
+    Disliked,
+    Excluded,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExerciseSpec {
     pub id: String,
     pub name: String,
     pub category: ExerciseCategory,
     pub pattern: MovementPattern,
+    pub auto_pick_tier: AutoPickTier,
     pub is_compound: bool,
     pub is_unilateral: bool,
     pub is_bodyweight: bool,
@@ -632,6 +655,14 @@ pub enum SetKind {
     Cluster,
     Interval,
     Station,
+}
+
+impl SetKind {
+    /// Whether a row counts as a set of its own in set totals. Warm-ups don't, and neither do
+    /// myo-rep mini-bursts, which are logged as rows but belong to their opening set.
+    pub fn counts_as_set(self) -> bool {
+        !matches!(self, Self::Warmup | Self::MyoMini)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
