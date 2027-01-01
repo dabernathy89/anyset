@@ -372,6 +372,7 @@ pub struct State {
     pub pin_input: TextEdit,
     pub increment_error: Option<String>,
     pub muscle_editor_note: Option<String>,
+    pub expanded_muscle_targets: HashSet<MuscleGroup>,
     // Clock anchor used when initializing outside a view frame
     pub now_ms: i64,
     // Phase 3: Persistent storage label, background Cloudflare Worker sync & OpenSet share status
@@ -728,6 +729,7 @@ impl State {
             pin_input: TextEdit::default(),
             increment_error: None,
             muscle_editor_note: None,
+            expanded_muscle_targets: HashSet::new(),
             now_ms,
             db_label,
             sync_config,
@@ -1693,6 +1695,53 @@ impl State {
             .unwrap_or_else(|| MuscleTarget::standard(muscle, self.now_ms / 1000))
     }
 
+    pub fn is_muscle_target_customized(&self, muscle: MuscleGroup) -> bool {
+        let cur = self.muscle_target_for(muscle);
+        let std_t = MuscleTarget::standard(muscle, 0);
+        (cur.weekly_target_sets - std_t.weekly_target_sets).abs() > 0.05
+            || (cur.recovery_hours - std_t.recovery_hours).abs() > 0.05
+    }
+
+    pub fn customized_muscle_count(&self) -> usize {
+        MuscleGroup::ALL
+            .into_iter()
+            .filter(|m| self.is_muscle_target_customized(*m))
+            .count()
+    }
+
+    pub fn has_any_muscle_overrides(&self) -> bool {
+        !self.specialized_muscles().is_empty() || self.customized_muscle_count() > 0
+    }
+
+    pub fn is_muscle_target_expanded(&self, muscle: MuscleGroup) -> bool {
+        self.expanded_muscle_targets.contains(&muscle)
+    }
+
+    pub fn toggle_muscle_target_expanded(&mut self, muscle: MuscleGroup, tx: &mut Tx) {
+        if !self.expanded_muscle_targets.remove(&muscle) {
+            self.expanded_muscle_targets.insert(muscle);
+        }
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn reset_muscle_target_to_default(
+        &mut self,
+        muscle: MuscleGroup,
+        now_ms: i64,
+        tx: &mut Tx,
+    ) {
+        let mut target = self.muscle_target_for(muscle);
+        let std_t = MuscleTarget::standard(muscle, now_ms / 1000);
+        target.weekly_min_sets = std_t.weekly_min_sets;
+        target.weekly_target_sets = std_t.weekly_target_sets;
+        target.recovery_hours = std_t.recovery_hours;
+        target.updated_at = now_ms / 1000;
+        let _ = self.store.upsert_muscle_target(&target);
+        self.expanded_muscle_targets.remove(&muscle);
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
     pub fn open_muscle_readiness(&mut self, tab: MuscleSheetTab, tx: &mut Tx) {
         self.muscle_editor_note = None;
         self.overlay = Overlay::MuscleReadiness { tab };
@@ -1769,6 +1818,7 @@ impl State {
 
     pub fn reset_muscle_targets(&mut self, now_ms: i64, tx: &mut Tx) {
         let _ = self.store.reset_muscle_targets_to_defaults(now_ms / 1000);
+        self.expanded_muscle_targets.clear();
         self.muscle_editor_note = None;
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
@@ -4570,6 +4620,9 @@ pub fn start() {
                 let now = s.now_ms;
                 s.toggle_muscle_specialization(MuscleGroup::Chest, now, &mut tx);
                 s.toggle_muscle_specialization(MuscleGroup::SideDelts, now, &mut tx);
+                s.toggle_muscle_target_expanded(MuscleGroup::Chest, &mut tx);
+                s.adjust_muscle_weekly_target(MuscleGroup::Chest, 2.0, now, &mut tx);
+                s.adjust_muscle_recovery_hours(MuscleGroup::Chest, 12.0, now, &mut tx);
                 s.overlay = Overlay::MuscleReadiness {
                     tab: MuscleSheetTab::Targets,
                 };
@@ -8228,12 +8281,16 @@ mod tests {
             tap(rt, key, t);
         };
 
+        // Global Reset All stays hidden when everything is already at defaults
+        assert!(rt.find("muscle_targets_reset_btn").is_none());
+
         // Specialize 3 muscles cleanly (scrolls down to Lats and back up as needed)
         scroll_and_tap(&mut rt, "muscle_spec_chest");
         scroll_and_tap(&mut rt, "muscle_spec_side_delts");
         scroll_and_tap(&mut rt, "muscle_spec_lats");
         assert_eq!(rt.state.specialized_muscles().len(), 3);
         assert!(rt.state.muscle_editor_note.is_none());
+        assert!(rt.find("muscle_targets_reset_btn").is_some());
 
         // Attempting a 4th triggers the 3-muscle cap + pinned inline note visible without scrolling
         scroll_and_tap(&mut rt, "muscle_spec_biceps");
@@ -8248,9 +8305,19 @@ mod tests {
             "expected note banner pinned near top of viewport, got y={note_y}"
         );
 
-        // Increment weekly target and recovery hours for Chest
+        // Target & recovery steppers stay hidden until user taps a muscle row to expand it
+        assert!(rt.find("muscle_tgt_inc_chest").is_none());
+        assert!(rt.find("muscle_rec_inc_chest").is_none());
+
+        // Tap Chest row to expand inline custom steppers (no "Use default" button yet while at defaults)
+        scroll_and_tap(&mut rt, "muscle_row_toggle_chest");
+        assert!(rt.find("muscle_tgt_inc_chest").is_some());
+        assert!(rt.find("muscle_use_default_chest").is_none());
+
+        // Increment weekly target and recovery hours -> persists & reveals one-tap Use default button
         scroll_and_tap(&mut rt, "muscle_tgt_inc_chest");
         scroll_and_tap(&mut rt, "muscle_rec_inc_chest");
+        assert!(rt.find("muscle_use_default_chest").is_some());
 
         let persisted = rt.state.store.list_muscle_targets().unwrap();
         let chest_db = persisted
@@ -8267,10 +8334,40 @@ mod tests {
             "expected chest due_score to increase from {initial_chest_due} to > it, got {updated_chest_due}"
         );
 
-        // Reset to defaults restores all 18 rows
+        // Collapsing and re-expanding the row preserves custom values
+        scroll_and_tap(&mut rt, "muscle_row_toggle_chest");
+        assert!(rt.find("muscle_tgt_inc_chest").is_none());
+        assert!(rt.state.is_muscle_target_customized(MuscleGroup::Chest));
+        scroll_and_tap(&mut rt, "muscle_row_toggle_chest");
+        assert!(rt.find("muscle_use_default_chest").is_some());
+
+        // Tapping "Use default" resets sets & recovery, collapses inputs, and keeps Priority untouched
+        scroll_and_tap(&mut rt, "muscle_use_default_chest");
+        assert!(rt.find("muscle_tgt_inc_chest").is_none());
+        assert!(!rt.state.is_muscle_target_customized(MuscleGroup::Chest));
+        let reverted_chest = rt
+            .state
+            .store
+            .list_muscle_targets()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.muscle == MuscleGroup::Chest)
+            .unwrap();
+        assert_eq!(
+            reverted_chest.weekly_target_sets,
+            MuscleTarget::standard(MuscleGroup::Chest, 0).weekly_target_sets
+        );
+        assert_eq!(
+            reverted_chest.recovery_hours,
+            MuscleTarget::standard(MuscleGroup::Chest, 0).recovery_hours
+        );
+        assert!((reverted_chest.priority_weight - SPECIALIZATION_PRIORITY).abs() < 0.001);
+
+        // Reset all restores all 18 rows including Priority and hides the reset button again
         scroll_and_tap(&mut rt, "muscle_targets_reset_btn");
         assert!(rt.state.specialized_muscles().is_empty());
         assert!(rt.state.muscle_editor_note.is_none());
+        assert!(rt.find("muscle_targets_reset_btn").is_none());
         let reset_chest = rt
             .state
             .store

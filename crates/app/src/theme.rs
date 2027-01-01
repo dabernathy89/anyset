@@ -23,6 +23,24 @@ pub static ICON_EDIT: Icon = Icon::svg(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>"#,
 );
 
+/// Crisp 24×24 stroke vector icon for collapsed disclosure rows (right chevron).
+pub static ICON_CHEVRON_RIGHT: Icon = Icon::svg(
+    "anyset-chevron-right",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for expanded disclosure rows (down chevron).
+pub static ICON_CHEVRON_DOWN: Icon = Icon::svg(
+    "anyset-chevron-down",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"#,
+);
+
+/// Crisp 24×24 stroke vector icon for restoring default values (counter-clockwise reset).
+pub static ICON_RESET: Icon = Icon::svg(
+    "anyset-reset",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>"#,
+);
+
 // Locked Field Instrument color tokens (DESIGN.md §3)
 pub const BG_CANVAS: u32 = 0x121514;
 pub const BG_SLAB: u32 = 0x1B201E;
