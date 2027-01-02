@@ -8,6 +8,7 @@ use anyset_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::conditioning::{plan_conditioning_blocks, station_kind, typical_round_sec};
 use crate::prescription::{
     PrescribedExercise, WarmupRampSet, calculate_feeler_warmup, calculate_warmup_ramp,
     prescribe_exercise,
@@ -105,7 +106,7 @@ pub struct PlanRequest<'a> {
     pub now_epoch_sec: i64,
 }
 
-fn scaled_rest_sec(base_sec: u16, scale: f32) -> u16 {
+pub(crate) fn scaled_rest_sec(base_sec: u16, scale: f32) -> u16 {
     let scaled = (base_sec as f32) * scale.clamp(0.5, 1.75);
     let rounded = (scaled / 15.0).round() * 15.0;
     (rounded as u16).clamp(30, 300)
@@ -501,20 +502,6 @@ fn is_complementary_accessory(ex: &ExerciseSpec) -> bool {
     }
     has_primary
 }
-fn is_conditioning_equipment(eq: &str) -> bool {
-    matches!(
-        eq,
-        "sled_turf"
-            | "ski_erg"
-            | "rower"
-            | "wall_ball"
-            | "sandbag"
-            | "plyo_box"
-            | "air_bike"
-            | "treadmill"
-    )
-}
-
 fn is_timed_cardio_equipment(eq: &str) -> bool {
     matches!(
         eq,
@@ -550,8 +537,14 @@ pub fn estimate_block_min(block: &PlannedBlock) -> f32 {
             }
         }
         ExecutionMode::ForTime => {
+            // Main blocks are full efforts. Finishers keep their own short budget.
+            let round_sec = (block.role == BlockRole::Main)
+                .then(|| block.exercises.first().and_then(|p| typical_round_sec(&p.exercise_id)))
+                .flatten();
             if let Some(cap) = block.block_time_cap_sec {
                 (cap as f32) / 60.0 + 0.5
+            } else if let Some(work) = round_sec {
+                (block.sets.max(1) as f32) * (work + block.rest_between_sets_sec as f32) / 60.0 + 0.75
             } else {
                 estimate_block_min_for_mode(
                     block.execution_mode,
@@ -994,7 +987,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
         let tier_ok = ex.auto_pick_tier == AutoPickTier::Mainstream
             || (req.include_advanced_lifts && ex.auto_pick_tier == AutoPickTier::Advanced)
-            || pref == Some(ExercisePreference::Favorite);
+            // A favorite conditioning station belongs on Conditioning days, not among the lifts.
+            || (pref == Some(ExercisePreference::Favorite) && station_kind(catalog, ex).is_none());
         if !tier_ok {
             if !allow_fallback {
                 return false;
@@ -1044,32 +1038,14 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 if req.exercise_preferences.get(&ex.id) == Some(&ExercisePreference::Excluded) {
                     return false;
                 }
-                let cat_ok = if chosen_split == SplitKind::Conditioning {
-                    matches!(
-                        ex.category,
-                        ExerciseCategory::Cardio
-                            | ExerciseCategory::Plyometrics
-                            | ExerciseCategory::Strength
-                    )
-                } else {
-                    ex.category == ExerciseCategory::Strength
-                };
-                if !cat_ok {
-                    return false;
-                }
                 // Gate automatic strength picks to curated Mainstream allowlist
                 // (+ opt-in Advanced + user-Favorited exercises).
-                if chosen_split != SplitKind::Conditioning
-                    && ex.category == ExerciseCategory::Strength
-                    && !auto_pick_eligible(ex, allow_fallback)
-                {
-                    return false;
-                }
-                exercise_available(ex, req.location_equipment)
-                    && (chosen_split == SplitKind::Conditioning
-                        || ex
-                            .primary_muscles()
-                            .any(|m| muscle_matches_split(m, chosen_split)))
+                ex.category == ExerciseCategory::Strength
+                    && auto_pick_eligible(ex, allow_fallback)
+                    && exercise_available(ex, req.location_equipment)
+                    && ex
+                        .primary_muscles()
+                        .any(|m| muscle_matches_split(m, chosen_split))
             })
             .map(|ex| {
                 let muscle_score: f32 = if ex.muscles.is_empty() {
@@ -1088,22 +1064,11 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 };
                 let compound_bonus = if ex.is_compound { 1.35 } else { 1.0 };
                 let curated_bonus = if !ex.cap_escalation_chain.is_empty() { 1.15 } else { 1.0 };
-                let conditioning_bonus = if chosen_split == SplitKind::Conditioning
-                    && (matches!(
-                        ex.category,
-                        ExerciseCategory::Cardio | ExerciseCategory::Plyometrics
-                    ) || is_conditioning_equipment(ex.primary_equipment.as_str()))
-                {
-                    2.2
-                } else {
-                    1.0
-                };
                 (
                     ex,
                     muscle_score
                         * compound_bonus
                         * curated_bonus
-                        * conditioning_bonus
                         * pref_and_rotation_mult(ex),
                 )
             })
@@ -1114,9 +1079,14 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
 
     // Primary pass uses curated Mainstream (+ opt-in Advanced + Favorites).
     // Safety fallback only engages if a sparse gym yields zero mainstream candidates.
-    let mut candidates = collect_candidates(false);
-    if candidates.is_empty() && chosen_split != SplitKind::Conditioning {
-        candidates = collect_candidates(true);
+    // Conditioning workouts are built separately by `plan_conditioning_blocks`.
+    let is_conditioning = chosen_split == SplitKind::Conditioning;
+    let mut candidates = Vec::new();
+    if !is_conditioning {
+        candidates = collect_candidates(false);
+        if candidates.is_empty() {
+            candidates = collect_candidates(true);
+        }
     }
 
     // Scale exercise count and per-muscle cap cleanly with the remaining main time budget
@@ -1150,7 +1120,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     // Pass 3 fills leftover budget with recovered, undertrained muscles (first low-fatigue accessories like
     //        abs/calves/rear delts/forearms, then any recovered undertrained strength muscle if still open)
     //        rather than exceeding per-session caps (6–8 target, hard stop 10) or weekly targets.
-    let enforce_volume_cap = chosen_split != SplitKind::Conditioning;
+    let enforce_volume_cap = !is_conditioning;
     let mut chosen: Vec<&ExerciseSpec> = Vec::new();
     let mut chosen_sets: Vec<u8> = Vec::new();
     let mut chosen_ids: HashSet<&str> = HashSet::new();
@@ -1179,32 +1149,19 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             }
 
             let desired_sets = base_sets_for(ex);
-            let sets = if enforce_volume_cap {
-                let (allowed, reason) = max_fitting_sets_under_cap(
-                    ex,
-                    desired_sets,
-                    &session_muscle_sets,
-                    req.recovery,
-                );
-                if allowed < 2 {
-                    cap_reason.merge(reason);
-                    continue;
-                }
-                if reason != CapBlockReason::None {
-                    cap_reason.merge(reason);
-                }
-                allowed
-            } else {
-                desired_sets
-            };
+            let (sets, reason) = max_fitting_sets_under_cap(
+                ex,
+                desired_sets,
+                &session_muscle_sets,
+                req.recovery,
+            );
+            cap_reason.merge(reason);
+            if sets < 2 {
+                continue;
+            }
 
-            let mode = if chosen_split == SplitKind::Conditioning {
-                conditioning_mode_for(ex)
-            } else {
-                ExecutionMode::Sequential
-            };
             let rest_sec = scaled_rest_sec(ex.default_rest_sec, req.rest_duration_scale);
-            let cost = estimate_block_min_for_mode(mode, sets, 1, rest_sec);
+            let cost = estimate_block_min_for_mode(ExecutionMode::Sequential, sets, 1, rest_sec);
             if used_min + cost <= work_budget + 2.0 || chosen.is_empty() {
                 used_min += cost;
                 used_patterns.insert(ex.pattern);
@@ -1212,9 +1169,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 for m in ex.primary_muscles() {
                     *muscle_hits.entry(m).or_insert(0) += 1;
                 }
-                if enforce_volume_cap {
-                    add_exercise_muscle_sets(ex, sets, &mut session_muscle_sets);
-                }
+                add_exercise_muscle_sets(ex, sets, &mut session_muscle_sets);
                 chosen.push(*ex);
                 chosen_sets.push(sets);
             }
@@ -1329,7 +1284,11 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     }
 
     // Build prescribed main blocks (pairing an antagonist superset if enabled)
-    let mut main_blocks: Vec<PlannedBlock> = Vec::new();
+    let mut main_blocks: Vec<PlannedBlock> = if is_conditioning {
+        plan_conditioning_blocks(catalog, req, work_budget)
+    } else {
+        Vec::new()
+    };
     let mut paired = vec![false; chosen.len()];
     let mut superset_idx = 0usize;
 
@@ -1350,7 +1309,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         let sets_a = chosen_sets[idx];
 
         // Pair antagonist superset for slots after the primary opener when allowed
-        let partner = if req.allow_supersets && chosen_split != SplitKind::Conditioning && idx > 0 {
+        let partner = if req.allow_supersets && idx > 0 {
             ex_a.pattern.antagonist().and_then(|ant| {
                 ((idx + 1)..chosen.len()).find(|&j| !paired[j] && chosen[j].pattern == ant)
             })
@@ -1385,9 +1344,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
             });
         } else {
             paired[idx] = true;
-            let mode = if chosen_split == SplitKind::Conditioning {
-                conditioning_mode_for(ex_a)
-            } else if presc_a.use_myo_reps {
+            let mode = if presc_a.use_myo_reps {
                 ExecutionMode::Cluster
             } else {
                 ExecutionMode::Sequential
@@ -1399,12 +1356,8 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                 exercises: vec![presc_a],
                 sets: sets_a,
                 rest_between_sets_sec: scaled_rest_sec(ex_a.default_rest_sec, req.rest_duration_scale),
-                block_time_cap_sec: match mode {
-                    ExecutionMode::Amrap => Some(600),
-                    ExecutionMode::Emom => Some((sets_a as u32) * 60),
-                    _ => None,
-                },
-                work_interval_sec: (mode == ExecutionMode::Interval).then_some(60),
+                block_time_cap_sec: None,
+                work_interval_sec: None,
             });
         }
     }
@@ -1419,7 +1372,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     // Fine-tune main block set counts so the planned workout actually hits the selected time budget:
     // - If under budget (e.g. 60m/75m or sparse gym), add sets up to 5 while respecting per-muscle caps.
     // - If over budget (e.g. tight 20m or when Plyo + Cardio are active), trim sets down to 2 starting from trailing accessories.
-    if !main_blocks.is_empty() {
+    if enforce_volume_cap && !main_blocks.is_empty() {
         let mut safety = 0usize;
         while total_work_min(&main_blocks) + 2.5 < work_budget && safety < 24 {
             safety += 1;
@@ -1441,7 +1394,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
                     if current_min + delta > work_budget + 2.0 {
                         continue;
                     }
-                    if enforce_volume_cap && !is_conditioning_mode(b.execution_mode) {
+                    if !is_conditioning_mode(b.execution_mode) {
                         // (added fractional sets, trained as a primary by any paired exercise)
                         let mut needed: HashMap<MuscleGroup, (f32, bool)> = HashMap::new();
                         for p in &b.exercises {
@@ -1710,7 +1663,11 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
         }
     }
 
-    let work_est = total_work_min(&blocks);
+    let work_est = if is_conditioning {
+        blocks.iter().map(estimate_block_min).sum()
+    } else {
+        total_work_min(&blocks)
+    };
     let estimated_duration_min =
         (work_est + warmup_min_f + (pre_set_warmup_min as f32) + stretch_min_f).ceil() as u16;
     let reacclimation_notice = if req.bypass_reacclimation {

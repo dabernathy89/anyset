@@ -137,6 +137,8 @@ Given `target_minutes` (e.g., 20, 30, 45, 60, 75, 90) and optional toggles (`inc
 4. **Automatic Superset Compression (when time-constrained or enabled):** Pair antagonist or non-overlapping exercises (`A1: DB Chest Press` + `A2: Chest-Supported DB Row`) sharing the same station/equipment where possible, cutting effective rest per set by ~40% while preserving local muscle recovery.
 5. **Complete Exercise Early (Mid-Session Control):** Rather than an opaque global set-trimmer, lifters can mark any active exercise or superset **Complete early** (keeping all logged sets for volume/progression, skipping remaining unlogged sets without recording failures) to advance directly to the next block and immediately recalculate finish time.
 
+**Conditioning days** are built separately (`crates/engine/src/conditioning.rs`). Stations come only from a curated list of runs, ergs, sled, carries, wall balls, lunges, burpees and similar, plus cardio the user created. Each workout has a run or erg when one is available, and one of each with about an hour. The other slots go to the stations done longest ago. A favorite station is picked more often on Conditioning days but never becomes a main lift on a lifting day.
+
 ### 3.4 Progression & Location Equipment Constraint Engine
 Every location stores a structured **Equipment Inventory** where each item carries a typed physical constraint model (not just a single max weight):
 ```rust

@@ -4698,6 +4698,7 @@ impl State {
             "ski_erg" | "rower" | "treadmill" => (1000.0, 100.0),
             "air_bike" => (1000.0, 200.0),
             "sandbag" => (100.0, 25.0),
+            _ if slot.exercise_id == "running" => (1000.0, 100.0),
             _ => (0.0, 50.0),
         };
         active.input_distance_m = dist_m;
