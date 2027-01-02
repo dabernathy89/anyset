@@ -258,10 +258,7 @@ impl State {
             .resolve_custom_workout_location(cw)
             .ok()
             .and_then(|(_, eq)| eq);
-        let step_lb = match self.units.weight {
-            WeightUnit::Lb => 5.0,
-            WeightUnit::Kg => crate::units::to_canonical_lb(2.5, WeightUnit::Kg),
-        };
+        let step_lb = self.unconstrained_step_lb();
         materialize_custom_workout(
             &self.catalog,
             &CustomPlanRequest {
@@ -895,10 +892,7 @@ impl State {
                 return;
             }
         };
-        let step_lb = match self.units.weight {
-            WeightUnit::Lb => 5.0,
-            WeightUnit::Kg => crate::units::to_canonical_lb(2.5, WeightUnit::Kg),
-        };
+        let step_lb = self.unconstrained_step_lb();
         let plan = materialize_custom_workout(
             &self.catalog,
             &CustomPlanRequest {

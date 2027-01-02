@@ -15,6 +15,7 @@ use crate::prescription::{
 use crate::recovery::{
     ReacclimationNotice, RecoverySnapshot, detect_reacclimation, working_exercise_e1rm,
 };
+use crate::starting_load::{guessed_start, starting_e1rm_lb, starts_unloaded, unloaded_start};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2034,7 +2035,8 @@ fn adjusted_sets_for_fatigue(ex: &ExerciseSpec, recovery: &RecoverySnapshot) -> 
 }
 
 /// Prescribes `ex` from logged history, reducing the load after a layoff unless
-/// `bypass_reacclimation` is set. Falls back to a generic e1RM for never-logged exercises.
+/// `bypass_reacclimation` is set. Lifts with no logged weight get a cautious starting guess, or no
+/// added weight for bodyweight lifts.
 #[allow(clippy::too_many_arguments)]
 pub fn prescribe_for_history(
     catalog: &ExerciseCatalog,
@@ -2049,8 +2051,20 @@ pub fn prescribe_for_history(
     let Some(est) =
         working_exercise_e1rm(&ex.id, history, now_epoch_sec, ex.default_rep_max, target_rir)
     else {
-        let default_e1rm = if ex.is_compound { 135.0 } else { 55.0 };
-        return prescribe_exercise(catalog, ex, location_equipment, default_e1rm, target_rir);
+        if starts_unloaded(ex) {
+            return unloaded_start(
+                prescribe_exercise(catalog, ex, location_equipment, 0.0, target_rir),
+                ex,
+                history,
+            );
+        }
+        let guess = starting_e1rm_lb(catalog, ex, history, now_epoch_sec);
+        let prescribed = prescribe_exercise(catalog, ex, location_equipment, guess, target_rir);
+        let max_setting_lb = location_equipment
+            .iter()
+            .find(|le| le.available && le.equipment_id == ex.primary_equipment)
+            .and_then(|le| le.constraint.max_setting_lb());
+        return guessed_start(prescribed, ex, max_setting_lb);
     };
 
     let (working_e1rm_lb, reacclimation_pct) = if bypass_reacclimation {
@@ -2171,6 +2185,7 @@ fn rank_similar_swaps_inner(
                 bypass_reacclimation,
             ),
             None => crate::custom::prescribe_unconstrained_for_history(
+                catalog,
                 cand,
                 history,
                 target_rir,

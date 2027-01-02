@@ -7,6 +7,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::recovery::{projected_reps_at_load, target_load_from_e1rm};
 
+/// What a prescribed load is based on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBasis {
+    /// Logged history, an explicit target, or no load at all.
+    #[default]
+    Known,
+    /// Nothing logged for this lift yet: a cautious estimate.
+    StartingGuess,
+    /// A guess replaced by the first set logged in this workout.
+    FirstSet,
+}
+
+impl LoadBasis {
+    pub(crate) fn guess_if(is_guess: bool) -> Self {
+        if is_guess { Self::StartingGuess } else { Self::Known }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrescribedExercise {
     pub exercise_id: String,
@@ -44,6 +63,9 @@ pub struct PrescribedExercise {
     /// True when an explicit load target was below the equipment's minimum and snapped upward.
     #[serde(default)]
     pub snapped_up_to_min: bool,
+    /// What the load is based on, so the app can flag guesses.
+    #[serde(default)]
+    pub load_basis: LoadBasis,
 }
 
 /// Minimum target rep floor (`reps_min`) that qualifies a set as high-rep for automatic tempo cues.
@@ -325,6 +347,7 @@ pub fn prescribe_unconstrained_exercise(
             missing_equipment: Vec::new(),
             is_missing_exercise: false,
             snapped_up_to_min: false,
+            load_basis: Default::default(),
         };
     }
 
@@ -359,6 +382,7 @@ pub fn prescribe_unconstrained_exercise(
         missing_equipment: Vec::new(),
         is_missing_exercise: false,
         snapped_up_to_min: false,
+        load_basis: Default::default(),
     }
 }
 
@@ -397,6 +421,7 @@ pub fn prescribe_exercise(
             missing_equipment: Vec::new(),
             is_missing_exercise: false,
             snapped_up_to_min: false,
+            load_basis: Default::default(),
         };
     };
 
@@ -430,6 +455,7 @@ pub fn prescribe_exercise(
             missing_equipment: Vec::new(),
             is_missing_exercise: false,
             snapped_up_to_min: false,
+            load_basis: Default::default(),
         };
     }
 
@@ -458,6 +484,7 @@ pub fn prescribe_exercise(
             missing_equipment: Vec::new(),
             is_missing_exercise: false,
             snapped_up_to_min: false,
+            load_basis: Default::default(),
         };
     }
 
@@ -537,6 +564,7 @@ pub fn prescribe_exercise(
         missing_equipment: Vec::new(),
         is_missing_exercise: false,
         snapped_up_to_min: false,
+        load_basis: Default::default(),
     }
 }
 

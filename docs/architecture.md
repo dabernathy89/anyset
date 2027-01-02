@@ -196,6 +196,7 @@ Suppose the lifter's current estimated 1RM on Flat DB Chest Press is `182 lb` to
      Follow the exercise's curated `cap_escalation_chain` (e.g., `Flat DB Press` → `Incline DB Press` → `Single-Arm DB Press` → `Deficit Weighted Push-Up` → `DB Squeeze Press`) and offer a 1-tap swap row: *"Too easy? Single-arm press >"*.
 4. **Cross-Location Progression Continuity:**
    All logged sets update the exercise's underlying **e1RM / strength index** normalized by RIR, so progress made doing `55 lb each × 16 @ 1 RIR` at home seamlessly carries over to prescribing `67.5–70 lb each × 9–10 @ 2 RIR` back at the commercial gym.
+   - **First-time loads:** bodyweight lifts start with nothing added. Other lifts get a cautious guess (marked `~`), scaled from related lifts the user has logged or started light for a new lifter. The first logged set replaces the guess for the rest of that exercise.
    - **Working strength:** suggested loads use the best e1RM from the 28 days up to the exercise's latest session. Older peaks count only as PRs, and myo-rep mini-bursts never count.
    - **Re-acclimation after time off:** once an exercise has gone more than 14 days without a session, its load is reduced gradually (−5% at 3 weeks, −10% at 5, −15% at 7 or more). Today shows a banner after 15 days with no training, with **Use Full Load** to skip the reduction.
 
