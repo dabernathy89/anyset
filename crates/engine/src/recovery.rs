@@ -12,7 +12,7 @@ pub struct MuscleStatus {
     pub muscle: MuscleGroup,
     /// `0.0` (completely fatigued) to `1.0` (fully recovered).
     pub readiness: f32,
-    /// Fractional effective hard sets (`RIR <= 4`) completed in the last 7 days.
+    /// Fractional effective hard sets (`RIR <= 4`) completed today and in the previous six days.
     pub weekly_effective_sets: f32,
     pub weekly_target_sets: f32,
     /// Combined priority score for recommending today's split/exercises.
@@ -80,13 +80,24 @@ fn conditioning_local_fatigue(minutes: f32) -> f32 {
     MAX_CONDITIONING_LOCAL_FATIGUE * (1.0 - (-minutes.max(0.0) / 20.0).exp())
 }
 
-/// Computes local muscle readiness, rolling 7-day effective sets (strictly per-set
-/// via `set.exercise_id` for accurate mid-block swaps), and systemic readiness.
+/// Start of the weekly volume window: local midnight six days ago, so it covers today and the
+/// previous six days. Counting calendar days keeps last week's workout on this weekday out, whatever
+/// time it was done.
+pub fn weekly_window_start(now_epoch_sec: i64, utc_offset_sec: i32) -> i64 {
+    let offset = i64::from(utc_offset_sec);
+    let local_day = (now_epoch_sec + offset).div_euclid(86_400);
+    (local_day - 6) * 86_400 - offset
+}
+
+/// Computes local muscle readiness, effective sets for the current 7 calendar days (strictly per-set
+/// via `set.exercise_id` for accurate mid-block swaps), and systemic readiness. Fatigue decays by
+/// exact elapsed time, while `utc_offset_sec` sets where calendar days start.
 pub fn compute_recovery(
     catalog: &ExerciseCatalog,
     targets: &[MuscleTarget],
     recent_sets: &[WorkoutSet],
     now_epoch_sec: i64,
+    utc_offset_sec: i32,
 ) -> RecoverySnapshot {
     let target_map: HashMap<MuscleGroup, &MuscleTarget> =
         targets.iter().map(|t| (t.muscle, t)).collect();
@@ -97,6 +108,7 @@ pub fn compute_recovery(
     let mut systemic_fatigue = 0.0f32;
 
     let seven_days_sec = 7 * 24 * 3600;
+    let week_start = weekly_window_start(now_epoch_sec, utc_offset_sec);
 
     for set in recent_sets {
         let Some(completed_at) = set.completed_at else {
@@ -155,7 +167,9 @@ pub fn compute_recovery(
         systemic_fatigue += 0.03 * ex.fatigue_cost * proximity_mult * sys_decay;
 
         for contrib in &ex.muscles {
-            *weekly_sets.entry(contrib.muscle).or_insert(0.0) += contrib.weight;
+            if completed_at >= week_start {
+                *weekly_sets.entry(contrib.muscle).or_insert(0.0) += contrib.weight;
+            }
 
             let rec_h = target_map
                 .get(&contrib.muscle)

@@ -31,7 +31,8 @@ pub use recovery::{
     ExerciseTrendSummary, MuscleStatus, ReacclimationNotice, RecoverySnapshot, WorkingE1rmEstimate,
     best_exercise_e1rm_lb, compute_exercise_trend, compute_recovery, counts_toward_weekly_volume,
     detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load,
-    reacclimation_factor_for_days, target_load_from_e1rm, working_exercise_e1rm,
+    reacclimation_factor_for_days, target_load_from_e1rm, weekly_window_start,
+    working_exercise_e1rm,
 };
 pub use starting_load::retune_starting_guess;
 
@@ -257,7 +258,7 @@ mod tests {
             },
         ];
 
-        let rec = compute_recovery(&cat, &targets, &history, now);
+        let rec = compute_recovery(&cat, &targets, &history, now, 0);
         assert_eq!(rec.muscles[&MuscleGroup::Chest].weekly_effective_sets, 2.0);
         // e1RM stays cleanly separated per exercise_id
         assert!(best_exercise_e1rm_lb("db-bench-press", &history).unwrap() > best_exercise_e1rm_lb("dumbbell-floor-press", &history).unwrap());
@@ -502,7 +503,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
 
         let mut eq = home_gym_equipment();
         eq.push(LocationEquipment {
@@ -603,7 +604,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let mut rec = compute_recovery(&cat, &targets, &[], now);
+        let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
 
         // Simulate wrecked lower body while upper body stays fresh
         for m in [
@@ -689,7 +690,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let empty_prefs = HashMap::new();
 
         let plan = plan_workout(
@@ -739,7 +740,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let home = home_gym_equipment();
         let empty_prefs = HashMap::new();
 
@@ -1415,7 +1416,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let eq = commercial_gym_equipment();
         let empty_prefs = HashMap::new();
 
@@ -1558,7 +1559,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let eq = commercial_gym_equipment();
 
         let mut prefs = HashMap::new();
@@ -1675,7 +1676,7 @@ mod tests {
         };
 
         // Case 1: Primary compound performed 30 days ago (within 6-8 weeks) stays prioritized
-        let baseline_rec = compute_recovery(&cat, &targets, &[], now);
+        let baseline_rec = compute_recovery(&cat, &targets, &[], now, 0);
         let compound_hist = vec![mk_set("c1", "decline-bench-press", now - 30 * 86_400)];
         let stable_plan = plan_workout(
             &cat,
@@ -1790,7 +1791,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let empty_prefs = HashMap::new();
 
         for split in [
@@ -1847,7 +1848,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let empty_prefs = HashMap::new();
 
         let plan = plan_workout(
@@ -1953,7 +1954,7 @@ mod tests {
             vec![MuscleGroup::FrontDelts],
             vec![MuscleGroup::Triceps, MuscleGroup::FrontDelts],
         ] {
-            let mut rec = compute_recovery(&cat, &targets, &[], now);
+            let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
             for m in &done {
                 let st = rec.muscles.get_mut(m).unwrap();
                 st.weekly_effective_sets = st.weekly_target_sets;
@@ -2043,9 +2044,9 @@ mod tests {
             .collect();
         let straight: Vec<WorkoutSet> = (0..3).map(|i| row(i, SetKind::Working, 16)).collect();
 
-        let myo_rec = compute_recovery(&cat, &targets, &myo, now);
+        let myo_rec = compute_recovery(&cat, &targets, &myo, now, 0);
         assert_eq!(myo_rec.muscles[&MuscleGroup::Chest].weekly_effective_sets, 3.0);
-        assert_eq!(myo_rec, compute_recovery(&cat, &targets, &straight, now));
+        assert_eq!(myo_rec, compute_recovery(&cat, &targets, &straight, now, 0));
     }
 
     #[test]
@@ -2057,7 +2058,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let mut rec = compute_recovery(&cat, &targets, &[], now);
+        let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
         let empty_prefs = HashMap::new();
 
         // Chest, FrontDelts, and Triceps already met their weekly targets!
@@ -2190,7 +2191,7 @@ mod tests {
                 .iter()
                 .map(|&m| MuscleTarget::standard(m, now))
                 .collect();
-            let mut rec = compute_recovery(&cat, &targets, &[], now);
+            let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
             let empty_prefs = HashMap::new();
             // Simulate partial-to-complete weekly volume already logged
             for st in rec.muscles.values_mut() {
@@ -2419,7 +2420,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let mut rec = compute_recovery(&cat, &targets, &[], now);
+        let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
 
         // Fresh recovery on recommended split names fresh muscles + "is due"
         let recommended = recommend_split(&rec);
@@ -2468,7 +2469,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let eq = home_gym_equipment();
         let empty_prefs = HashMap::new();
 
@@ -2574,7 +2575,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let empty_prefs = HashMap::new();
 
         for split in [SplitKind::Lower, SplitKind::Upper] {
@@ -2733,7 +2734,7 @@ mod tests {
             2.0,
             now - 5 * 86_400,
         )];
-        let rec = compute_recovery(&cat, &targets, &history, now);
+        let rec = compute_recovery(&cat, &targets, &history, now, 0);
         let prefs = HashMap::new();
         let plan_off = plan_workout(
             &cat,
@@ -2950,7 +2951,7 @@ mod tests {
             .iter()
             .map(|&m| MuscleTarget::standard(m, now))
             .collect();
-        let rec = compute_recovery(&cat, &targets, &[], now);
+        let rec = compute_recovery(&cat, &targets, &[], now, 0);
         let prefs = HashMap::new();
 
         // Both pre-workout warmup AND pre-set warmups enabled:
@@ -3492,7 +3493,7 @@ mod tests {
             let mut seen = std::collections::BTreeSet::new();
             for session in 0..24i64 {
                 let now = start + session * 3 * 86_400;
-                let rec = compute_recovery(&cat, &targets, &history, now);
+                let rec = compute_recovery(&cat, &targets, &history, now, 0);
                 let req =
                     plain_request(&eq, &history, &rec, &prefs, SplitKind::Conditioning, minutes, now);
                 let plan = plan_workout(&cat, &req);
@@ -3536,7 +3537,7 @@ mod tests {
     fn conditioning_runs_outside_when_the_treadmill_is_excluded() {
         let cat = load_real_catalog();
         let eq = full_gym_with_stations();
-        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000);
+        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000, 0);
         let runs = |id: &str, pref| {
             let prefs: HashMap<_, _> = [(id.to_string(), pref)].into();
             let plan = plan_workout(
@@ -3559,7 +3560,7 @@ mod tests {
         let cat = load_real_catalog();
         let eq = full_gym_with_stations();
         let prefs = HashMap::new();
-        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000);
+        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000, 0);
         let mut req =
             plain_request(&eq, &[], &rec, &prefs, SplitKind::Conditioning, 20, 1_800_000_000);
         (req.include_warmup, req.include_stretch) = (true, true);
@@ -3572,7 +3573,7 @@ mod tests {
         let cat = load_real_catalog();
         let eq = full_gym_with_stations();
         let now = 1_700_000_000i64;
-        let rec = compute_recovery(&cat, &standard_targets(now), &[], now);
+        let rec = compute_recovery(&cat, &standard_targets(now), &[], now, 0);
         let favorites = ["sled-push", "sled-row", "wall-ball", "sandbag-carry"];
         let prefs: HashMap<String, ExercisePreference> =
             favorites.iter().map(|id| (id.to_string(), ExercisePreference::Favorite)).collect();
@@ -3605,7 +3606,7 @@ mod tests {
                     ..mk_completed_set(&i.to_string(), "rowing-machine", 0.0, 1, 2.0, now - 20 * 3600)
                 })
                 .collect();
-            compute_recovery(&cat, &targets, &sets, now).muscles[&MuscleGroup::Quads].readiness
+            compute_recovery(&cat, &targets, &sets, now, 0).muscles[&MuscleGroup::Quads].readiness
         };
         let (one_min, twenty_min) = (quads(&[Some(60.0)]), quads(&[Some(1200.0)]));
         assert!(twenty_min < one_min - 0.15, "{twenty_min} vs {one_min}");
@@ -3614,5 +3615,27 @@ mod tests {
         assert!(quads(&[Some(60.0); 5]) > 0.8, "five 1-minute rows barely matter a day later");
         assert!((quads(&[None]) - quads(&[Some(180.0)])).abs() < 1e-6);
         assert!(quads(&[Some(7200.0)]) >= 0.3);
+    }
+
+    #[test]
+    fn weekly_volume_counts_calendar_days_so_last_weeks_workout_drops_out() {
+        let cat = load_real_catalog();
+        let day = 86_400i64;
+        let monday = 1_700_438_400i64; // 2023-11-20 00:00 UTC
+        for offset in [0i32, -6 * 3600, 9 * 3600 + 1800] {
+            let local = |days: i64, hour: i64| monday + days * day + hour * 3600 - i64::from(offset);
+            let chest = |done_at: i64, now: i64| {
+                let set = mk_completed_set("a", "bench-press", 185.0, 8, 2.0, done_at);
+                compute_recovery(&cat, &[], &[set], now, offset).muscles[&MuscleGroup::Chest]
+                    .weekly_effective_sets
+            };
+            // This Monday at 18:00, against last Monday earlier, at the same time and later.
+            for hour in [6, 17, 18, 19, 23] {
+                assert_eq!(chest(local(-7, hour), local(0, 18)), 0.0, "last Monday {hour}:00");
+            }
+            assert_eq!(chest(local(-6, 0), local(0, 18)), 1.0, "just after midnight on Tuesday");
+            assert_eq!(chest(local(-6, 23), local(0, 1)), 1.0);
+            assert_eq!(chest(local(0, 7), local(0, 18)), 1.0);
+        }
     }
 }
