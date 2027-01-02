@@ -71,6 +71,15 @@ pub fn counts_toward_weekly_volume(ex: &ExerciseSpec, set: &WorkoutSet) -> bool 
         && set.actual_rir.unwrap_or(2.0) <= 4.0
 }
 
+/// The most local fatigue that conditioning alone can add to a muscle.
+const MAX_CONDITIONING_LOCAL_FATIGUE: f32 = 0.7;
+
+/// Local fatigue from the minutes of conditioning a muscle has done. It works on the total, so five
+/// 1-minute sets count the same as one 5-minute set, and levels off as the total grows.
+fn conditioning_local_fatigue(minutes: f32) -> f32 {
+    MAX_CONDITIONING_LOCAL_FATIGUE * (1.0 - (-minutes.max(0.0) / 20.0).exp())
+}
+
 /// Computes local muscle readiness, rolling 7-day effective sets (strictly per-set
 /// via `set.exercise_id` for accurate mid-block swaps), and systemic readiness.
 pub fn compute_recovery(
@@ -84,6 +93,7 @@ pub fn compute_recovery(
 
     let mut weekly_sets: HashMap<MuscleGroup, f32> = HashMap::new();
     let mut local_fatigue: HashMap<MuscleGroup, f32> = HashMap::new();
+    let mut conditioning_min: HashMap<MuscleGroup, f32> = HashMap::new();
     let mut systemic_fatigue = 0.0f32;
 
     let seven_days_sec = 7 * 24 * 3600;
@@ -112,19 +122,21 @@ pub fn compute_recovery(
 
         // Conditioning / Cardio / Plyo sets contribute both systemic fatigue and local muscular fatigue
         if is_conditioning_set(ex, set) {
-            let duration_min = set.actual_duration_sec.unwrap_or(180.0) / 60.0;
+            let duration_min = set.actual_duration_sec.unwrap_or(180.0).max(0.0) / 60.0;
             let rpe_mult = (set.actual_rpe.unwrap_or(7.5) / 8.0).clamp(0.5, 1.4);
             let sys_decay = (-age_hours / 30.0).exp();
             systemic_fatigue += 0.06 * duration_min.min(20.0) * rpe_mult * sys_decay;
 
+            // A minute of sled, lunges, wall balls or jumps taxes muscle more than a minute of cardio.
+            let intensity = if ex.category == ExerciseCategory::Cardio { 1.0 } else { 2.0 };
             for contrib in &ex.muscles {
                 let rec_h = target_map
                     .get(&contrib.muscle)
                     .map(|t| t.recovery_hours)
                     .unwrap_or_else(|| contrib.muscle.default_recovery_hours());
                 let decay = (-age_hours / (rec_h * 0.65)).exp();
-                let load_credit = 0.22 * contrib.weight * rpe_mult * decay;
-                *local_fatigue.entry(contrib.muscle).or_insert(0.0) += load_credit;
+                *conditioning_min.entry(contrib.muscle).or_insert(0.0) +=
+                    duration_min * intensity * contrib.weight * rpe_mult * decay;
             }
             continue;
         }
@@ -153,6 +165,10 @@ pub fn compute_recovery(
             let fat = 0.16 * contrib.weight * ex.fatigue_cost * proximity_mult * decay;
             *local_fatigue.entry(contrib.muscle).or_insert(0.0) += fat;
         }
+    }
+
+    for (muscle, minutes) in conditioning_min {
+        *local_fatigue.entry(muscle).or_insert(0.0) += conditioning_local_fatigue(minutes);
     }
 
     let mut muscles = HashMap::with_capacity(MuscleGroup::ALL.len());

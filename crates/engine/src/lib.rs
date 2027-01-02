@@ -3589,4 +3589,30 @@ mod tests {
         }
         assert!(ids(SplitKind::Conditioning).iter().any(|id| favorites.contains(&id.as_str())));
     }
+
+    #[test]
+    fn conditioning_fatigue_follows_total_minutes_not_set_count() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let targets = standard_targets(now);
+        let quads = |durations: &[Option<f32>]| {
+            let sets: Vec<WorkoutSet> = durations
+                .iter()
+                .enumerate()
+                .map(|(i, secs)| WorkoutSet {
+                    set_kind: SetKind::Station,
+                    actual_duration_sec: *secs,
+                    ..mk_completed_set(&i.to_string(), "rowing-machine", 0.0, 1, 2.0, now - 20 * 3600)
+                })
+                .collect();
+            compute_recovery(&cat, &targets, &sets, now).muscles[&MuscleGroup::Quads].readiness
+        };
+        let (one_min, twenty_min) = (quads(&[Some(60.0)]), quads(&[Some(1200.0)]));
+        assert!(twenty_min < one_min - 0.15, "{twenty_min} vs {one_min}");
+        assert!((quads(&[Some(60.0); 5]) - quads(&[Some(300.0)])).abs() < 0.01);
+        assert!((quads(&[Some(60.0); 30]) - quads(&[Some(1800.0)])).abs() < 0.01);
+        assert!(quads(&[Some(60.0); 5]) > 0.8, "five 1-minute rows barely matter a day later");
+        assert!((quads(&[None]) - quads(&[Some(180.0)])).abs() < 1e-6);
+        assert!(quads(&[Some(7200.0)]) >= 0.3);
+    }
 }
