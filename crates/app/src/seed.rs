@@ -2,6 +2,7 @@
 //! and first-run location/equipment/history bootstrapping in `LocalStore`.
 
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 use anyset_catalog::ExerciseCatalog;
@@ -274,41 +275,56 @@ pub fn default_equipment_item(
     }
 }
 
-#[cfg(has_bundled_catalog)]
+#[cfg(all(has_bundled_catalog, not(target_arch = "wasm32")))]
 const BUNDLED_CATALOG_SQLITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/catalog.sqlite"));
 
-/// Loads the full 708-exercise RepDB SQLite seed (bundled directly into the APK
-/// or read from disk), falling back to a curated subset only on unseeded builds.
+#[cfg(has_bundled_catalog_json)]
+const BUNDLED_CATALOG_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/catalog.json"));
+
+/// Loads the full 708-exercise RepDB seed (SQLite on native/mobile or bundled JSON on
+/// `wasm32` PWA builds), falling back to a curated subset only on unseeded builds.
 pub fn load_catalog() -> ExerciseCatalog {
-    let candidates = [
-        PathBuf::from("data/generated/catalog.sqlite"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/generated/catalog.sqlite"),
-    ];
-    for p in &candidates {
-        if p.exists() {
-            if let Ok(cat) = ExerciseCatalog::from_sqlite(p) {
-                if !cat.is_empty() {
-                    return cat;
-                }
+    #[cfg(has_bundled_catalog_json)]
+    {
+        if let Ok(cat) = ExerciseCatalog::from_specs_json(BUNDLED_CATALOG_JSON) {
+            if !cat.is_empty() {
+                return cat;
             }
         }
     }
 
-    #[cfg(has_bundled_catalog)]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(target_path) = writable_catalog_path() {
-            let needs_write = std::fs::metadata(&target_path)
-                .map(|m| m.len() as usize != BUNDLED_CATALOG_SQLITE.len())
-                .unwrap_or(true);
-            if needs_write {
-                if let Some(parent) = target_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+        let candidates = [
+            PathBuf::from("data/generated/catalog.sqlite"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/generated/catalog.sqlite"),
+        ];
+        for p in &candidates {
+            if p.exists() {
+                if let Ok(cat) = ExerciseCatalog::from_sqlite(p) {
+                    if !cat.is_empty() {
+                        return cat;
+                    }
                 }
-                let _ = std::fs::write(&target_path, BUNDLED_CATALOG_SQLITE);
             }
-            if let Ok(cat) = ExerciseCatalog::from_sqlite(&target_path) {
-                if !cat.is_empty() {
-                    return cat;
+        }
+
+        #[cfg(has_bundled_catalog)]
+        {
+            if let Some(target_path) = writable_catalog_path() {
+                let needs_write = std::fs::metadata(&target_path)
+                    .map(|m| m.len() as usize != BUNDLED_CATALOG_SQLITE.len())
+                    .unwrap_or(true);
+                if needs_write {
+                    if let Some(parent) = target_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&target_path, BUNDLED_CATALOG_SQLITE);
+                }
+                if let Ok(cat) = ExerciseCatalog::from_sqlite(&target_path) {
+                    if !cat.is_empty() {
+                        return cat;
+                    }
                 }
             }
         }
@@ -317,7 +333,7 @@ pub fn load_catalog() -> ExerciseCatalog {
     ExerciseCatalog::from_specs(builtin_repdb_specs())
 }
 
-#[cfg(has_bundled_catalog)]
+#[cfg(all(has_bundled_catalog, not(target_arch = "wasm32")))]
 fn writable_catalog_path() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     {

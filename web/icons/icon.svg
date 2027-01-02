@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <!-- Field Instrument matte charcoal-olive canvas (#121514) -->
+  <rect x="0" y="0" width="108" height="108" fill="#121514"/>
+  <!-- Elevated brushed instrument slab (#1B201E) with hairline border (#2F3733) -->
+  <rect x="16" y="16" width="76" height="76" rx="14" ry="14" fill="#1B201E" stroke="#2F3733" stroke-width="1.1"/>
+  <!-- Corner instrument registration ticks -->
+  <path d="M25,22.5 H31 M77,22.5 H83 M25,85.5 H31 M77,85.5 H83" stroke="#2F3733" stroke-width="1.2" stroke-linecap="round"/>
+  <!-- Upper A chevron (Warm Bone #F0EDE6) -->
+  <path fill="#F0EDE6" d="M47,26 L61,26 L67.92,54.2 L57.72,54.2 L54,39.05 L50.28,54.2 L40.08,54.2 Z"/>
+  <!-- Lower stance feet -->
+  <path fill="#F0EDE6" d="M37.24,65.8 L47.44,65.8 L44.2,79 L34,79 Z"/>
+  <path fill="#F0EDE6" d="M60.56,65.8 L70.76,65.8 L74,79 L63.8,79 Z"/>
+  <!-- Barbell shaft tactile bottom lip (#8F2C08) & Safety Orange bar (#FF5A1F) -->
+  <rect x="35.3" y="58.4" width="37.4" height="5.4" rx="1.4" fill="#8F2C08"/>
+  <rect x="35.3" y="57.0" width="37.4" height="5.4" rx="1.4" fill="#FF5A1F"/>
+  <line x1="36.7" y1="57.55" x2="71.3" y2="57.55" stroke="#FF8A5C" stroke-opacity="0.35" stroke-width="0.45" stroke-linecap="round"/>
+  <!-- Left stacked bumper plates -->
+  <rect x="29.0" y="52.7" width="5.3" height="17.2" rx="1.5" fill="#8F2C08"/>
+  <rect x="29.0" y="51.1" width="5.3" height="17.2" rx="1.5" fill="#FF5A1F"/>
+  <rect x="23.8" y="55.2" width="3.6" height="12.2" rx="1.2" fill="#8F2C08"/>
+  <rect x="23.8" y="53.6" width="3.6" height="12.2" rx="1.2" fill="#FF5A1F"/>
+  <!-- Right stacked bumper plates -->
+  <rect x="73.7" y="52.7" width="5.3" height="17.2" rx="1.5" fill="#8F2C08"/>
+  <rect x="73.7" y="51.1" width="5.3" height="17.2" rx="1.5" fill="#FF5A1F"/>
+  <rect x="80.6" y="55.2" width="3.6" height="12.2" rx="1.2" fill="#8F2C08"/>
+  <rect x="80.6" y="53.6" width="3.6" height="12.2" rx="1.2" fill="#FF5A1F"/>
+</svg>

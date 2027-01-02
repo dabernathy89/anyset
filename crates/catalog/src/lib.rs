@@ -18,6 +18,7 @@ pub enum CatalogError {
     Json(#[from] serde_json::Error),
     #[error("toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("sqlite error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("invalid catalog reference: {0}")]
@@ -231,8 +232,22 @@ impl ExerciseCatalog {
             .collect()
     }
 
+    /// Serializes all exercises in display order as a compact JSON array for `wasm32` builds
+    /// that embed the full catalog without native SQLite.
+    pub fn to_specs_json(&self) -> Result<String, CatalogError> {
+        let specs: Vec<&ExerciseSpec> = self.all().collect();
+        Ok(serde_json::to_string(&specs)?)
+    }
+
+    /// Deserializes a catalog produced by [`Self::to_specs_json`].
+    pub fn from_specs_json(raw: &str) -> Result<Self, CatalogError> {
+        let specs: Vec<ExerciseSpec> = serde_json::from_str(raw)?;
+        Ok(Self::from_specs(specs))
+    }
+
     /// Writes the compiled, validated catalog into a compact SQLite seed database
     /// for sub-20ms offline startup on Android.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write_sqlite(&self, path: &Path) -> Result<(), CatalogError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -296,6 +311,7 @@ impl ExerciseCatalog {
     }
 
     /// Loads a compiled catalog seed from SQLite.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_sqlite(path: &Path) -> Result<Self, CatalogError> {
         let conn = rusqlite::Connection::open_with_flags(
             path,

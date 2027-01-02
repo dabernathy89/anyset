@@ -2,6 +2,7 @@
 //! `UserLiftingDO` (`/sync`, `/snapshot`, `/health`) with idempotent outbox drain,
 //! exponential backoff, and exact JSON schema parity.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use anyset_domain::SyncOp;
@@ -96,12 +97,14 @@ pub struct SyncCycleReport {
 
 /// Pure-Rust blocking HTTP sync client (`ureq` + `rustls`), safe to call on any
 /// background thread on desktop or Android (`aarch64-linux-android`).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct SyncClient {
     config: SyncConfig,
     agent: ureq::Agent,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SyncClient {
     pub fn new(config: SyncConfig) -> Self {
         let timeout = Duration::from_secs(config.timeout_secs.max(3));
@@ -254,6 +257,95 @@ impl SyncClient {
             req = req.set("authorization", &format!("Bearer {tok}"));
         }
         req
+    }
+}
+
+/// Browser `fetch`-backed async HTTP sync client for `wasm32` PWA builds.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone)]
+pub struct SyncClient {
+    config: SyncConfig,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SyncClient {
+    pub fn new(config: SyncConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &SyncConfig {
+        &self.config
+    }
+
+    pub async fn post_sync_async(&self, req: &SyncRequest) -> Result<SyncResponse, SyncError> {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_futures::JsFuture;
+
+        if !self.config.is_configured() {
+            return Err(SyncError::NotConfigured);
+        }
+        let window = web_sys::window()
+            .ok_or_else(|| SyncError::Transport("browser window unavailable".into()))?;
+        let url = format!("{}/sync", self.config.base_url);
+        let body_str = serde_json::to_string(req)?;
+
+        let headers = web_sys::Headers::new()
+            .map_err(|e| SyncError::Transport(format!("{e:?}")))?;
+        let _ = headers.set("content-type", "application/json");
+        let _ = headers.set("x-anyset-user-id", &self.config.user_id);
+        if let Some(tok) = &self.config.auth_token {
+            let _ = headers.set("authorization", &format!("Bearer {tok}"));
+        }
+
+        let init = web_sys::RequestInit::new();
+        init.set_method("POST");
+        init.set_mode(web_sys::RequestMode::Cors);
+        init.set_headers(&headers.into());
+        init.set_body(&wasm_bindgen::JsValue::from_str(&body_str));
+
+        let request = web_sys::Request::new_with_str_and_init(&url, &init)
+            .map_err(|e| SyncError::Transport(format!("{e:?}")))?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|e| SyncError::Transport(format!("{e:?}")))?;
+        let resp: web_sys::Response = resp_val
+            .dyn_into()
+            .map_err(|_| SyncError::Transport("invalid fetch Response".into()))?;
+
+        let status = resp.status();
+        let text_promise = resp
+            .text()
+            .map_err(|e| SyncError::Transport(format!("{e:?}")))?;
+        let raw = JsFuture::from(text_promise)
+            .await
+            .map_err(|e| SyncError::Transport(format!("{e:?}")))?
+            .as_string()
+            .unwrap_or_default();
+
+        if (200..300).contains(&status) {
+            Ok(serde_json::from_str(&raw)?)
+        } else {
+            Err(SyncError::HttpStatus { status, body: raw })
+        }
+    }
+
+    pub async fn post_sync_with_backoff_async(
+        &self,
+        req: &SyncRequest,
+        max_attempts: u8,
+    ) -> Result<SyncResponse, SyncError> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            match self.post_sync_async(req).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.is_retryable() && attempt + 1 < attempts => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| SyncError::Transport("sync attempts exhausted".into())))
     }
 }
 
