@@ -10,7 +10,34 @@ import {
 import { createWorkerHandler } from "../src/index";
 import type { SnapshotResponse, SyncOpRpc, SyncResponse } from "../src/schema";
 
+// Matches the binding in vitest.config.ts
+const AUTH = { authorization: "Bearer test-token" };
+
 describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
+  it("refuses requests without the right token, or when no token is set", async () => {
+    const url = "https://anyset.local/snapshot";
+    expect((await exports.default.fetch(new Request(url))).status).toBe(401);
+    const wrong = new Request(url, { headers: { authorization: "Bearer nope" } });
+    expect((await exports.default.fetch(wrong)).status).toBe(401);
+    expect((await exports.default.fetch(new Request(url, { headers: AUTH }))).status).toBe(200);
+
+    const unset = { ...env, API_AUTH_TOKEN: undefined };
+    const handler = createWorkerHandler();
+    const res = await handler.fetch(new Request(url, { headers: AUTH }), unset);
+    expect(res.status).toBe(503);
+    const health = await handler.fetch(new Request("https://anyset.local/health"), unset);
+    expect(health.status).toBe(200);
+  });
+
+  it("answers malformed JSON with 400", async () => {
+    for (const path of ["/sync", "/vision/scan"]) {
+      const res = await exports.default.fetch(
+        new Request(`https://anyset.local${path}`, { method: "POST", headers: AUTH, body: "{nope" }),
+      );
+      expect(res.status).toBe(400);
+    }
+  });
+
   it("responds to /health", async () => {
     const res = await exports.default.fetch(new Request("https://anyset.local/health"));
     expect(res.status).toBe(200);
@@ -20,7 +47,7 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
   });
 
   it("persists locations, weighted bands, and mid-block swaps idempotently in DO SQLite", async () => {
-    const userHeader = { "x-anyset-user-id": "user-sync-test", "content-type": "application/json" };
+    const userHeader = { "x-anyset-user-id": "user-sync-test", "content-type": "application/json", ...AUTH };
     const now = Date.now();
 
     const ops = [
@@ -158,7 +185,7 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
   });
 
   it("syncs custom_workouts, custom_exercises, session names, LWW conflicts, and >500-op pagination", async () => {
-    const userHeader = { "x-anyset-user-id": "user-custom-workouts", "content-type": "application/json" };
+    const userHeader = { "x-anyset-user-id": "user-custom-workouts", "content-type": "application/json", ...AUTH };
     const now = Date.now();
 
     const cwPayload = {
@@ -265,7 +292,7 @@ describe("Anyset Cloudflare Worker + UserLiftingDO", () => {
     expect(snap.workout_sessions[0]?.location_id).toBe("none");
 
     // Verify >500-op pagination reports page last seq instead of global MAX(seq)
-    const pagUser = { "x-anyset-user-id": "user-pagination-test", "content-type": "application/json" };
+    const pagUser = { "x-anyset-user-id": "user-pagination-test", "content-type": "application/json", ...AUTH };
     const bulkOps = Array.from({ length: 505 }, (_, i) => ({
       op_id: `op-bulk-${i}`,
       client_id: "seed-device",
@@ -431,13 +458,13 @@ describe("Gemini Decision 2 gym equipment scanner", () => {
     const httpRes = await handler.fetch(
       new Request("https://anyset.local/vision/scan", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...AUTH },
         body: JSON.stringify({
           location_id: "loc-home",
           frames: [{ mime_type: "image/jpeg", data_base64: "ZmFrZQ==" }],
         }),
       }),
-      env,
+      { ...env, API_AUTH_TOKEN: "test-token" },
     );
     expect(httpRes.status).toBe(200);
     const httpBody = (await httpRes.json()) as { auto_added: Array<{ equipment_id: string }> };

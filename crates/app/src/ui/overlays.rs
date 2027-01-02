@@ -5421,9 +5421,12 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
     let status_line = match &s.sync_status {
         crate::app::SyncStatus::Idle => format!("Ready · {pending} ops queued · seq #{seq}"),
         crate::app::SyncStatus::Syncing => "Syncing outbox with Cloudflare UserLiftingDO…".into(),
-        crate::app::SyncStatus::Synced { pushed, pulled, seq } => {
+        crate::app::SyncStatus::Synced { pushed, pulled, unapplied: 0, seq } => {
             format!("Synced ✓ · pushed {pushed}, pulled {pulled} · seq #{seq}")
         }
+        crate::app::SyncStatus::Synced { pushed, pulled, unapplied, seq } => format!(
+            "Synced · pushed {pushed}, pulled {pulled}, {unapplied} could not be applied · seq #{seq}"
+        ),
         crate::app::SyncStatus::Error(msg) => format!("Sync note: {msg}"),
     };
 
@@ -5606,7 +5609,7 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                         .on_edit(|st: &mut State| &mut st.sync_user_input),
                 ))
                 .child(
-                    text("Auth Token (optional)")
+                    text("Auth Token")
                         .font(mono(11.0, 600.0))
                         .color(Color::srgb(TEXT_SECONDARY)),
                 )

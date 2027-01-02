@@ -13,6 +13,15 @@ export type WorkerRuntimeEnv = Omit<Env, "GEMINI_API_KEY"> & {
   API_AUTH_TOKEN?: string;
 };
 
+/** Parses the request body, or returns null when it isn't valid JSON. */
+async function readJson<T>(request: Request): Promise<Partial<T> | null> {
+  try {
+    return (await request.json()) as Partial<T> | null;
+  } catch {
+    return null;
+  }
+}
+
 export function createWorkerHandler(deps?: { decisionsRunner?: DecisionsRunner }) {
   return {
     async fetch(request: Request, env: WorkerRuntimeEnv): Promise<Response> {
@@ -26,19 +35,25 @@ export function createWorkerHandler(deps?: { decisionsRunner?: DecisionsRunner }
         });
       }
 
-      // Simple personal token check when configured in Worker secrets
-      if (env.API_AUTH_TOKEN) {
-        const auth = request.headers.get("authorization");
-        if (auth !== `Bearer ${env.API_AUTH_TOKEN}`) {
-          return Response.json({ error: "unauthorized" }, { status: 401 });
-        }
+      // Without a token anyone who finds the URL could read and change the data, so refuse.
+      if (!env.API_AUTH_TOKEN) {
+        return Response.json(
+          {
+            error: "missing_api_auth_token",
+            hint: "Set API_AUTH_TOKEN via wrangler secret put API_AUTH_TOKEN",
+          },
+          { status: 503 },
+        );
+      }
+      if (request.headers.get("authorization") !== `Bearer ${env.API_AUTH_TOKEN}`) {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
       }
 
       const userId = request.headers.get("x-anyset-user-id")?.trim() || "default-user";
 
       if (url.pathname === "/sync" && request.method === "POST") {
-        const body = (await request.json()) as Partial<SyncRequestHttp>;
-        if (!body.client_id || typeof body.last_seq !== "number" || !Array.isArray(body.ops)) {
+        const body = await readJson<SyncRequestHttp>(request);
+        if (!body?.client_id || typeof body.last_seq !== "number" || !Array.isArray(body.ops)) {
           return Response.json(
             { error: "invalid_sync_payload", expected: "{ client_id, last_seq, ops[] }" },
             { status: 400 },
@@ -70,8 +85,8 @@ export function createWorkerHandler(deps?: { decisionsRunner?: DecisionsRunner }
       }
 
       if (url.pathname === "/vision/scan" && request.method === "POST") {
-        const body = (await request.json()) as Partial<VisionScanRequest>;
-        if (!Array.isArray(body.frames) || body.frames.length === 0) {
+        const body = await readJson<VisionScanRequest>(request);
+        if (!Array.isArray(body?.frames) || body.frames.length === 0) {
           return Response.json(
             { error: "invalid_scan_payload", expected: "{ frames: [{ mime_type, data_base64 }] }" },
             { status: 400 },

@@ -316,10 +316,13 @@ const result = await genai.decisions.create({
 - **Client (`crates/storage` + `crates/sync`):**
   - Every UI mutation writes atomically to local SQLite domain tables **and** appends a serialized domain event to `local_outbox` with a UUIDv7 `op_id`.
   - Deletes are ordinary ops (`action: "delete"`, payload `{ "id": … }`), one per row. Neither side cascades, so deleting a session queues its sets, then its blocks, then the session.
-  - The server returns a device's own ops too. While a workout row's delete is still in the outbox, pulled upserts for that row are skipped so it can't reappear before the delete is sent.
+  - The server returns a device's own ops too. While a row has a local change in the outbox, pulled ops for that row are skipped, because the server will order the local change after them.
+  - **Joining:** the first sync with a server and user only pulls. Once caught up, the device queues the local rows the server has never heard of, then pushes. First-run sample data is never queued directly, so a new device can't overwrite real data. Switching server or user starts a new join.
+  - One sync repeats `/sync` until the outbox is empty and the last page is not full (500 ops).
+  - A pulled op that can't be applied is kept in the local `unapplied_ops` table with the reason, and sync carries on.
   - Sync runs on: app foreground, workout completion, equipment change, and debounced background flush (every 15s during an active workout if online).
 - **Cloudflare Worker (`cloudflare/src/index.ts`):**
-  - Authenticates bearer JWT (Cloudflare Access / passkey / lightweight personal API token for v1).
+  - Checks the `API_AUTH_TOKEN` bearer token, and refuses every request except `/health` if that secret is not set.
   - Routes `/sync` and `/snapshot` to `env.USER_LIFTING_DO.get(env.USER_LIFTING_DO.idFromName(userId))`.
   - Routes `/vision/scan` to the Gemini Decisions API worker handler (keeps API key strictly server-side, never bundled in the APK).
 - **Durable Object (`UserLiftingDO`):**

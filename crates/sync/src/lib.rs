@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use anyset_domain::SyncOp;
-use anyset_storage::{ApplyRemoteResult, LocalStore, StorageError};
+use anyset_storage::{ApplyRemoteResult, LocalStore, SYNC_PAGE_SIZE, StorageError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -57,6 +57,11 @@ impl SyncConfig {
         let t = token.into();
         self.auth_token = if t.trim().is_empty() { None } else { Some(t) };
         self
+    }
+
+    /// Identifies the server and user whose op log `last_seq` counts into.
+    pub fn target(&self) -> String {
+        format!("{}\n{}", self.base_url, self.user_id.trim())
     }
 
     pub fn is_configured(&self) -> bool {
@@ -191,9 +196,9 @@ impl SyncClient {
         let mut accepted_count = 0usize;
         let mut deduped_count = 0usize;
         let mut pulled_applied_count = 0usize;
-        let mut latest_seq = store.last_synced_seq()?;
+        store.bind_sync_target(&self.config.target())?;
 
-        for _batch in 0..20 {
+        let latest_seq = loop {
             let req = build_sync_request(store, self.config.batch_limit)?;
             let sent_ids: Vec<String> = req.ops.iter().map(|o| o.op_id.clone()).collect();
             let batch_len = sent_ids.len();
@@ -205,13 +210,11 @@ impl SyncClient {
             accepted_count += resp.accepted_count;
             deduped_count += resp.deduped_count;
             pulled_applied_count += apply_res.applied_count;
-            latest_seq = apply_res.latest_seq;
 
-            let remaining = store.pending_outbox(1)?.len();
-            if remaining == 0 && resp.new_ops.len() < 500 {
-                break;
+            if !needs_another_round(store, &resp)? {
+                break apply_res.latest_seq;
             }
-        }
+        };
 
         let remaining_pending = store.pending_outbox(500)?.len();
         Ok(SyncCycleReport {
@@ -254,15 +257,27 @@ impl SyncClient {
     }
 }
 
-/// Builds the next outbound `/sync` batch from the local SQLite outbox.
+/// Whether another `/sync` round trip is needed after committing `resp`. Each round either moves the
+/// sync position by a full page or sends queued ops, so this can't loop forever.
+pub fn needs_another_round(store: &LocalStore, resp: &SyncResponse) -> Result<bool, StorageError> {
+    Ok(resp.new_ops.len() >= SYNC_PAGE_SIZE || !store.pending_outbox(1)?.is_empty())
+}
+
+/// Builds the next outbound `/sync` batch from the local SQLite outbox. The batch is empty while
+/// the store is joining a server, so it pulls the other devices' data before sending its own.
 pub fn build_sync_request(
     store: &LocalStore,
     batch_limit: usize,
 ) -> Result<SyncRequest, StorageError> {
+    let ops = if store.is_joining()? {
+        Vec::new()
+    } else {
+        store.pending_outbox(batch_limit.max(1))?
+    };
     Ok(SyncRequest {
         client_id: store.client_id().to_string(),
         last_seq: store.last_synced_seq()?,
-        ops: store.pending_outbox(batch_limit)?,
+        ops,
     })
 }
 
@@ -274,7 +289,14 @@ pub fn commit_sync_response(
     sent_op_ids: &[String],
     resp: &SyncResponse,
 ) -> Result<ApplyRemoteResult, StorageError> {
-    store.commit_sync_batch(sent_op_ids, &resp.new_ops, resp.latest_seq)
+    if resp.new_ops.len() >= SYNC_PAGE_SIZE && resp.latest_seq <= store.last_synced_seq()? {
+        return Err(StorageError::SyncStalled);
+    }
+    if store.is_joining()? {
+        store.commit_join_page(&resp.new_ops, resp.latest_seq)
+    } else {
+        store.commit_sync_batch(sent_op_ids, &resp.new_ops, resp.latest_seq)
+    }
 }
 
 #[cfg(test)]
@@ -283,7 +305,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
-    use anyset_domain::Location;
+    use anyset_domain::{EquipmentConstraint, Location, LocationEquipment, WorkoutSet};
 
     #[test]
     fn builds_and_commits_sync_batch_against_local_store() {
@@ -299,6 +321,17 @@ mod tests {
                 updated_at: 3000,
             })
             .unwrap();
+
+        // The first round only pulls.
+        let join = build_sync_request(&phone, 50).unwrap();
+        assert!(join.ops.is_empty());
+        let empty = SyncResponse {
+            accepted_count: 0,
+            deduped_count: 0,
+            latest_seq: 0,
+            new_ops: Vec::new(),
+        };
+        commit_sync_response(&mut phone, &[], &empty).unwrap();
 
         let req = build_sync_request(&phone, 50).unwrap();
         assert_eq!(req.ops.len(), 1);
@@ -334,8 +367,8 @@ mod tests {
         let calls_srv = Arc::clone(&calls);
 
         let server = std::thread::spawn(move || {
-            // Serve 3 requests: 1) transient 503, 2) phone push succeeds, 3) tablet pull succeeds
-            for _ in 0..3 {
+            // Serve 4 requests: 1) transient 503, 2) phone joins, 3) phone pushes, 4) tablet joins
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut raw_bytes = Vec::new();
                 let mut chunk = [0u8; 8192];
@@ -450,5 +483,380 @@ mod tests {
         assert_eq!(tablet.list_locations().unwrap()[0].name, "Home Gym");
 
         server.join().unwrap();
+    }
+
+    /// In-memory stand-in for `UserLiftingDO::syncOps`: same dedupe, paging, and echo behavior.
+    #[derive(Default)]
+    struct FakeServer {
+        log: Vec<SyncOp>,
+    }
+
+    impl FakeServer {
+        fn handle(&mut self, req: &SyncRequest) -> SyncResponse {
+            let mut accepted_count = 0;
+            for op in &req.ops {
+                if !self.log.iter().any(|e| e.op_id == op.op_id) {
+                    self.log.push(op.clone());
+                    accepted_count += 1;
+                }
+            }
+            let start = req.last_seq as usize;
+            let end = self.log.len().min(start + SYNC_PAGE_SIZE);
+            SyncResponse {
+                accepted_count,
+                deduped_count: req.ops.len() - accepted_count,
+                latest_seq: end as i64,
+                new_ops: self.log[start..end].to_vec(),
+            }
+        }
+
+        /// One full sync. Returns how many ops could not be applied.
+        fn sync(&mut self, store: &mut LocalStore) -> usize {
+            let mut unapplied = 0;
+            for _ in 0..50 {
+                let req = build_sync_request(store, 200).unwrap();
+                let sent: Vec<String> = req.ops.iter().map(|o| o.op_id.clone()).collect();
+                let resp = self.handle(&req);
+                unapplied += commit_sync_response(store, &sent, &resp).unwrap().unapplied_count;
+                if !needs_another_round(store, &resp).unwrap() {
+                    return unapplied;
+                }
+            }
+            panic!("sync did not finish");
+        }
+    }
+
+    fn device(id: &str) -> LocalStore {
+        LocalStore::open_in_memory(id).unwrap()
+    }
+
+    fn gym(id: &str, name: &str) -> Location {
+        Location {
+            id: id.into(),
+            name: name.into(),
+            kind: "home".into(),
+            is_default: false,
+            updated_at: 1,
+        }
+    }
+
+    fn dumbbells(location_id: &str, max_lb: f32) -> LocationEquipment {
+        LocationEquipment {
+            location_id: location_id.into(),
+            equipment_id: "dumbbell_pair".into(),
+            available: true,
+            constraint: EquipmentConstraint::FreeWeight {
+                per_hand: true,
+                min_lb: 5.0,
+                max_lb,
+                increment_lb: 5.0,
+                discrete_lb: None,
+            },
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 1,
+        }
+    }
+
+    fn set(id: &str) -> WorkoutSet {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "block_id": "blk", "exercise_id": "db-bench-press", "set_index": 0,
+            "set_kind": "working", "actual_weight_lb": 100.0, "actual_reps": 5, "completed_at": 100
+        }))
+        .unwrap()
+    }
+
+    fn cap(store: &LocalStore, location_id: &str) -> Option<f32> {
+        store.list_location_equipment(location_id).unwrap().first()?.constraint.max_setting_lb()
+    }
+
+    fn names(store: &LocalStore) -> Vec<String> {
+        let mut out: Vec<String> =
+            store.list_locations().unwrap().into_iter().map(|l| l.name).collect();
+        out.sort();
+        out
+    }
+
+    fn set_ids(store: &LocalStore) -> Vec<String> {
+        store.list_sets_since(0).unwrap().into_iter().map(|s| s.id).collect()
+    }
+
+    /// Gives `store` a gym without queuing it, the way first-run sample data is added.
+    fn add_sample_gym(store: &mut LocalStore, max_lb: f32) {
+        store.upsert_location(&gym("home", "Home Gym")).unwrap();
+        store.upsert_location_equipment(&dumbbells("home", max_lb)).unwrap();
+        store.discard_unsent_ops(|_| true).unwrap();
+    }
+
+    #[test]
+    fn new_device_takes_the_servers_data_instead_of_overwriting_it() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        add_sample_gym(&mut phone, 55.0);
+        phone.upsert_location_equipment(&dumbbells("home", 80.0)).unwrap();
+        server.sync(&mut phone);
+        assert!(server.log.iter().any(|op| op.entity_type == "location"), "sample gym is uploaded");
+
+        add_sample_gym(&mut tablet, 55.0);
+        server.sync(&mut tablet);
+        server.sync(&mut phone);
+        assert_eq!(cap(&phone, "home"), Some(80.0));
+        assert_eq!(cap(&tablet, "home"), Some(80.0));
+    }
+
+    #[test]
+    fn gym_deleted_elsewhere_while_its_equipment_is_edited_does_not_block_sync() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        phone.upsert_location(&gym("garage", "Garage")).unwrap();
+        phone.upsert_location_equipment(&dumbbells("garage", 50.0)).unwrap();
+        server.sync(&mut phone);
+        server.sync(&mut tablet);
+
+        phone.delete_location("garage", 5).unwrap();
+        server.sync(&mut phone);
+        tablet.upsert_location_equipment(&dumbbells("garage", 60.0)).unwrap();
+        server.sync(&mut tablet);
+        phone.upsert_location(&gym("hotel", "Hotel")).unwrap();
+        server.sync(&mut phone);
+        server.sync(&mut tablet);
+        assert_eq!(names(&phone), ["Hotel"]);
+        assert_eq!(names(&tablet), ["Hotel"]);
+    }
+
+    #[test]
+    fn device_far_behind_pulls_every_page_in_one_sync() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        for i in 0..1200 {
+            phone.upsert_location(&gym(&format!("gym-{i}"), "Gym")).unwrap();
+        }
+        server.sync(&mut phone);
+        assert!(phone.pending_outbox(1).unwrap().is_empty());
+        server.sync(&mut tablet);
+        assert_eq!(tablet.list_locations().unwrap().len(), 1200);
+        assert!(tablet.pending_outbox(1).unwrap().is_empty(), "pulled rows are not sent back");
+    }
+
+    #[test]
+    fn renames_and_set_deletes_reach_other_devices_whenever_they_sync() {
+        for synced_first in [true, false] {
+            let (mut phone, mut tablet, mut server) =
+                (device("a"), device("b"), FakeServer::default());
+            phone.upsert_location(&gym("garage", "Old")).unwrap();
+            phone.upsert_location_equipment(&dumbbells("garage", 50.0)).unwrap();
+            phone.upsert_workout_set(&set("s1"), 100).unwrap();
+            if synced_first {
+                server.sync(&mut phone);
+                server.sync(&mut tablet);
+            }
+            phone.rename_location("garage", "New", 2).unwrap();
+            phone.delete_workout_set("s1", 101).unwrap();
+            server.sync(&mut phone);
+            server.sync(&mut tablet);
+            for store in [&phone, &tablet] {
+                assert_eq!(names(store), ["New"]);
+                assert_eq!(cap(store, "garage"), Some(50.0), "renaming keeps the equipment");
+                assert!(set_ids(store).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn local_change_made_during_a_sync_is_not_undone() {
+        let (mut phone, mut server) = (device("a"), FakeServer::default());
+        server.sync(&mut phone);
+        phone.upsert_location(&gym("garage", "Old")).unwrap();
+        let req = build_sync_request(&phone, 200).unwrap();
+        let sent: Vec<String> = req.ops.iter().map(|o| o.op_id.clone()).collect();
+        let resp = server.handle(&req);
+
+        phone.rename_location("garage", "New", 2).unwrap();
+        commit_sync_response(&mut phone, &sent, &resp).unwrap();
+        assert_eq!(names(&phone), ["New"]);
+        assert!(needs_another_round(&phone, &resp).unwrap());
+    }
+
+    #[test]
+    fn switching_servers_sends_history_and_keeps_what_the_new_server_has() {
+        let (mut phone, mut tablet) = (device("a"), device("b"));
+        let (mut one, mut two) = (FakeServer::default(), FakeServer::default());
+        phone.bind_sync_target("one").unwrap();
+        phone.upsert_location(&gym("home", "From phone")).unwrap();
+        phone.upsert_workout_set(&set("phone-set"), 100).unwrap();
+        one.sync(&mut phone);
+
+        tablet.upsert_location(&gym("home", "From tablet")).unwrap();
+        tablet.upsert_workout_set(&set("tablet-set"), 100).unwrap();
+        two.sync(&mut tablet);
+
+        assert!(phone.bind_sync_target("two").unwrap());
+        assert!(!phone.bind_sync_target("two").unwrap());
+        two.sync(&mut phone);
+        two.sync(&mut tablet);
+        for store in [&phone, &tablet] {
+            assert_eq!(names(store), ["From tablet"]);
+            let mut ids = set_ids(store);
+            ids.sort();
+            assert_eq!(ids, ["phone-set", "tablet-set"]);
+        }
+    }
+
+    #[test]
+    fn store_synced_by_an_older_version_keeps_its_position() {
+        let (mut phone, mut server) = (device("a"), FakeServer::default());
+        phone.upsert_location(&gym("home", "Home")).unwrap();
+        // Older versions recorded only `last_seq`.
+        let sent: Vec<String> =
+            phone.pending_outbox(10).unwrap().into_iter().map(|o| o.op_id).collect();
+        phone.mark_outbox_synced(&sent, 1).unwrap();
+        server.log.push(SyncOp::new("a", "future_type", "upsert", "{}".into(), 1));
+
+        assert!(!phone.is_joining().unwrap());
+        phone.adopt_sync_target("one").unwrap();
+        assert!(!phone.bind_sync_target("one").unwrap());
+        server.sync(&mut phone);
+        assert_eq!(server.log.len(), 1, "nothing is sent twice");
+    }
+
+    #[test]
+    fn equipment_edit_waiting_before_a_join_is_sent_after_its_gym() {
+        let (mut phone, mut tablet) = (device("a"), device("b"));
+        let (mut one, mut two) = (FakeServer::default(), FakeServer::default());
+        phone.bind_sync_target("one").unwrap();
+        phone.upsert_location(&gym("garage", "Garage")).unwrap();
+        phone.upsert_location_equipment(&dumbbells("garage", 70.0)).unwrap();
+        one.sync(&mut phone);
+        phone.upsert_location_equipment(&dumbbells("garage", 75.0)).unwrap();
+
+        phone.bind_sync_target("two").unwrap();
+        two.sync(&mut phone);
+        two.sync(&mut tablet);
+        assert_eq!(cap(&tablet, "garage"), Some(75.0));
+    }
+
+    #[test]
+    fn leaving_a_half_finished_join_drops_what_it_queued_but_not_the_users_changes() {
+        let (mut phone, mut tablet) = (device("a"), device("b"));
+        let (mut wrong, mut right) = (FakeServer::default(), FakeServer::default());
+        add_sample_gym(&mut phone, 80.0);
+        phone.upsert_workout_set(&set("old"), 100).unwrap();
+        right.sync(&mut phone);
+
+        add_sample_gym(&mut tablet, 55.0);
+        tablet.upsert_workout_set(&set("new"), 100).unwrap();
+        tablet.bind_sync_target("wrong").unwrap();
+        let resp = wrong.handle(&build_sync_request(&tablet, 200).unwrap());
+        commit_sync_response(&mut tablet, &[], &resp).unwrap();
+        assert!(tablet.pending_outbox(10).unwrap().len() > 1, "the join queued the sample gym");
+
+        tablet.bind_sync_target("right").unwrap();
+        right.sync(&mut tablet);
+        right.sync(&mut phone);
+        for store in [&phone, &tablet] {
+            assert_eq!(cap(store, "home"), Some(80.0));
+            assert_eq!(set_ids(store).len(), 2);
+        }
+    }
+
+    #[test]
+    fn gym_deleted_elsewhere_while_it_is_renamed_ends_up_the_same_everywhere() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        phone.upsert_location(&gym("garage", "Garage")).unwrap();
+        phone.upsert_location_equipment(&dumbbells("garage", 50.0)).unwrap();
+        server.sync(&mut phone);
+        server.sync(&mut tablet);
+        phone.delete_location("garage", 5).unwrap();
+        server.sync(&mut phone);
+
+        let req = build_sync_request(&tablet, 200).unwrap();
+        tablet.rename_location("garage", "Home Garage", 6).unwrap();
+        let resp = server.handle(&req);
+        commit_sync_response(&mut tablet, &[], &resp).unwrap();
+        server.sync(&mut tablet);
+        server.sync(&mut phone);
+        for store in [&phone, &tablet] {
+            assert_eq!(names(store), ["Home Garage"]);
+            assert_eq!(cap(store, "garage"), None);
+        }
+    }
+
+    fn workout(name: &str, updated_at: i64) -> anyset_domain::CustomWorkout {
+        serde_json::from_value(serde_json::json!({
+            "id": "cw", "name": name, "blocks": [], "created_at": 1, "updated_at": updated_at
+        }))
+        .unwrap()
+    }
+
+    fn workout_names(store: &LocalStore) -> Vec<String> {
+        store.list_custom_workouts().unwrap().into_iter().map(|w| w.name).collect()
+    }
+
+    #[test]
+    fn custom_workout_edited_then_deleted_elsewhere_ends_up_the_same_everywhere() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        phone.upsert_custom_workout(&workout("First", 1000)).unwrap();
+        server.sync(&mut phone);
+        server.sync(&mut tablet);
+        phone.upsert_custom_workout(&workout("Phone", 2000)).unwrap();
+        phone.delete_custom_workout("cw", 2001).unwrap();
+        server.sync(&mut phone);
+
+        let req = build_sync_request(&tablet, 200).unwrap();
+        tablet.upsert_custom_workout(&workout("Tablet", 1500)).unwrap();
+        let resp = server.handle(&req);
+        commit_sync_response(&mut tablet, &[], &resp).unwrap();
+        server.sync(&mut tablet);
+        server.sync(&mut phone);
+        assert_eq!(workout_names(&phone), ["Tablet"]);
+        assert_eq!(workout_names(&tablet), ["Tablet"]);
+    }
+
+    #[test]
+    fn joining_a_server_with_an_older_custom_workout_sends_the_newer_one() {
+        let (mut phone, mut tablet) = (device("a"), device("b"));
+        let (mut one, mut two) = (FakeServer::default(), FakeServer::default());
+        phone.bind_sync_target("one").unwrap();
+        phone.upsert_custom_workout(&workout("Newer", 2000)).unwrap();
+        one.sync(&mut phone);
+        tablet.upsert_custom_workout(&workout("Older", 1000)).unwrap();
+        two.sync(&mut tablet);
+
+        phone.bind_sync_target("two").unwrap();
+        two.sync(&mut phone);
+        two.sync(&mut tablet);
+        assert_eq!(workout_names(&phone), ["Newer"]);
+        assert_eq!(workout_names(&tablet), ["Newer"]);
+    }
+
+    #[test]
+    fn older_ops_in_the_first_page_do_not_undo_a_change_sent_with_it() {
+        let (mut phone, mut tablet, mut server) = (device("a"), device("b"), FakeServer::default());
+        phone.upsert_location(&gym("garage", "Old")).unwrap();
+        server.sync(&mut phone);
+        server.sync(&mut tablet);
+        for i in 0..600 {
+            phone.rename_location("garage", &format!("Phone {i}"), 2).unwrap();
+        }
+        server.sync(&mut phone);
+
+        tablet.rename_location("garage", "Tablet", 3).unwrap();
+        let req = build_sync_request(&tablet, 200).unwrap();
+        let sent: Vec<String> = req.ops.iter().map(|o| o.op_id.clone()).collect();
+        let resp = server.handle(&req);
+        commit_sync_response(&mut tablet, &sent, &resp).unwrap();
+        assert_eq!(names(&tablet), ["Tablet"]);
+        assert!(tablet.pending_outbox(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn full_page_that_does_not_move_the_position_is_an_error() {
+        let mut phone = device("a");
+        let ops = (0..SYNC_PAGE_SIZE)
+            .map(|_| SyncOp::new("b", "future_type", "upsert", "{}".into(), 1))
+            .collect();
+        let resp =
+            SyncResponse { accepted_count: 0, deduped_count: 0, latest_seq: 0, new_ops: ops };
+        assert!(matches!(
+            commit_sync_response(&mut phone, &[], &resp),
+            Err(StorageError::SyncStalled)
+        ));
     }
 }

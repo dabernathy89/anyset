@@ -52,6 +52,8 @@ npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put API_AUTH_TOKEN
 ```
 
+`API_AUTH_TOKEN` is required: without it, the Worker refuses every request except `/health`. For `npm run dev`, put it in the gitignored `cloudflare/.dev.vars`.
+
 ### 2. Pre-fill the Worker URL in local Android builds
 
 ```bash

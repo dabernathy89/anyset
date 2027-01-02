@@ -12,6 +12,9 @@ use anyset_domain::{
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
+/// Most ops the server returns per `/sync` response. A full page means there may be more to pull.
+pub const SYNC_PAGE_SIZE: usize = 500;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("sqlite error: {0}")]
@@ -20,12 +23,27 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("invalid op payload for {entity_type}: {reason}")]
     InvalidPayload { entity_type: String, reason: String },
+    #[error("the server sent a full page of changes without moving the sync position forward")]
+    SyncStalled,
+}
+
+impl StorageError {
+    /// True when the op itself is bad, so retrying can't help. Disk and lock errors are not.
+    fn is_bad_op(&self) -> bool {
+        match self {
+            Self::Json(_) | Self::InvalidPayload { .. } => true,
+            Self::Sql(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation),
+            Self::SyncStalled => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplyRemoteResult {
     pub applied_count: usize,
     pub deduped_count: usize,
+    /// Ops that could not be applied. They are kept in `unapplied_ops` so they don't block the rest.
+    pub unapplied_count: usize,
     pub latest_seq: i64,
 }
 
@@ -176,6 +194,26 @@ impl LocalStore {
                 applied_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS unapplied_ops (
+                op_id TEXT PRIMARY KEY,
+                entity_type TEXT NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                error TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_join_seen (
+                entity_type TEXT NOT NULL,
+                row_key TEXT NOT NULL,
+                PRIMARY KEY (entity_type, row_key)
+            );
+
+            -- Ops the end of a join queued, as opposed to changes the user made.
+            CREATE TABLE IF NOT EXISTS join_queued_ops (
+                op_id TEXT PRIMARY KEY
+            );
+
             CREATE TABLE IF NOT EXISTS sync_state (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -245,18 +283,7 @@ impl LocalStore {
         now: i64,
     ) -> Result<SyncOp, StorageError> {
         let spec_json = serde_json::to_string(spec)?;
-        let payload_json = serde_json::to_string(&serde_json::json!({
-            "id": spec.id,
-            "spec_json": spec_json,
-            "updated_at": now,
-        }))?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "custom_exercise",
-            "upsert",
-            payload_json,
-            now,
-        );
+        let op = custom_exercise_op(&self.client_id, &spec.id, &spec_json, now)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO custom_exercises (id, spec_json, updated_at) VALUES (?1, ?2, ?3)",
@@ -410,17 +437,10 @@ impl LocalStore {
     }
 
     pub fn upsert_location(&mut self, loc: &Location) -> Result<SyncOp, StorageError> {
-        let payload_json = serde_json::to_string(loc)?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "location",
-            "upsert",
-            payload_json,
-            loc.updated_at,
-        );
+        let op = location_op(&self.client_id, loc)?;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO locations (id, name, kind, is_default, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            UPSERT_LOCATION_SQL,
             params![
                 loc.id,
                 loc.name,
@@ -450,10 +470,13 @@ impl LocalStore {
         new_name: &str,
         now: i64,
     ) -> Result<(), StorageError> {
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE locations SET name = ?1, updated_at = ?2 WHERE id = ?3",
             params![new_name, now, location_id],
         )?;
+        queue_location(&tx, &self.client_id, location_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -463,11 +486,19 @@ impl LocalStore {
         now: i64,
     ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
-        tx.execute("UPDATE locations SET is_default = 0 WHERE is_default != 0", [])?;
+        let previous: Vec<String> = tx
+            .prepare("SELECT id FROM locations WHERE is_default != 0 AND id != ?1")?
+            .query_map(params![location_id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in &previous {
+            tx.execute("UPDATE locations SET is_default = 0 WHERE id = ?1", params![id])?;
+            queue_location(&tx, &self.client_id, id)?;
+        }
         tx.execute(
             "UPDATE locations SET is_default = 1, updated_at = ?1 WHERE id = ?2",
             params![now, location_id],
         )?;
+        queue_location(&tx, &self.client_id, location_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -505,23 +536,7 @@ impl LocalStore {
     ) -> Result<SyncOp, StorageError> {
         let constraint_json = serde_json::to_string(&eq.constraint)?;
         let load_model = eq.constraint.load_model_tag();
-        let payload_json = serde_json::to_string(&serde_json::json!({
-            "location_id": eq.location_id,
-            "equipment_id": eq.equipment_id,
-            "available": eq.available,
-            "load_model": load_model,
-            "constraint_json": constraint_json,
-            "custom_photo_uri": eq.custom_photo_uri,
-            "notes": eq.notes,
-            "updated_at": eq.updated_at,
-        }))?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "location_equipment",
-            "upsert",
-            payload_json,
-            eq.updated_at,
-        );
+        let op = location_equipment_op(&self.client_id, eq)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO location_equipment
@@ -545,21 +560,7 @@ impl LocalStore {
 
     pub fn upsert_muscle_target(&mut self, target: &MuscleTarget) -> Result<SyncOp, StorageError> {
         let muscle_id = enum_to_snake(&target.muscle)?;
-        let payload_json = serde_json::to_string(&serde_json::json!({
-            "muscle_id": muscle_id,
-            "weekly_min_sets": target.weekly_min_sets,
-            "weekly_target_sets": target.weekly_target_sets,
-            "priority_weight": target.priority_weight,
-            "recovery_hours": target.recovery_hours,
-            "updated_at": target.updated_at,
-        }))?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "muscle_target",
-            "upsert",
-            payload_json,
-            target.updated_at,
-        );
+        let op = muscle_target_op(&self.client_id, target)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO muscle_targets
@@ -588,21 +589,7 @@ impl LocalStore {
         for muscle in MuscleGroup::ALL {
             let target = MuscleTarget::standard(muscle, now);
             let muscle_id = enum_to_snake(&target.muscle)?;
-            let payload_json = serde_json::to_string(&serde_json::json!({
-                "muscle_id": muscle_id,
-                "weekly_min_sets": target.weekly_min_sets,
-                "weekly_target_sets": target.weekly_target_sets,
-                "priority_weight": target.priority_weight,
-                "recovery_hours": target.recovery_hours,
-                "updated_at": target.updated_at,
-            }))?;
-            let op = SyncOp::new(
-                &self.client_id,
-                "muscle_target",
-                "upsert",
-                payload_json,
-                target.updated_at,
-            );
+            let op = muscle_target_op(&self.client_id, &target)?;
             tx.execute(
                 "INSERT OR REPLACE INTO muscle_targets
                  (muscle_id, weekly_min_sets, weekly_target_sets, priority_weight, recovery_hours, updated_at)
@@ -628,16 +615,9 @@ impl LocalStore {
         session: &WorkoutSession,
         now: i64,
     ) -> Result<SyncOp, StorageError> {
-        let payload_json = serde_json::to_string(session)?;
         let rec_split = enum_to_snake(&session.recommended_split)?;
         let chosen_split = enum_to_snake(&session.chosen_split)?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "workout_session",
-            "upsert",
-            payload_json,
-            now,
-        );
+        let op = workout_session_op(&self.client_id, session, now)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO workout_sessions
@@ -674,29 +654,7 @@ impl LocalStore {
             Some(c) => Some(serde_json::to_string(c)?),
             None => None,
         };
-        let payload_json = serde_json::to_string(&serde_json::json!({
-            "id": block.id,
-            "session_id": block.session_id,
-            "block_order": block.block_order,
-            "execution_mode": execution_mode,
-            "group_label": block.group_label,
-            "group_slot": block.group_slot,
-            "transition_sec": block.transition_sec,
-            "planned_exercise_id": block.planned_exercise_id,
-            "cap_adaptation_json": cap_adaptation_json,
-            "tempo_cue": block.tempo_cue,
-            "burst_target_count": block.burst_target_count,
-            "block_time_cap_sec": block.block_time_cap_sec,
-            "rest_between_sets_sec": block.rest_between_sets_sec,
-            "intra_set_rest_sec": block.intra_set_rest_sec,
-        }))?;
-        let op = SyncOp::new(
-            &self.client_id,
-            "exercise_block",
-            "upsert",
-            payload_json,
-            now,
-        );
+        let op = exercise_block_op(&self.client_id, block, now)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO exercise_blocks
@@ -729,9 +687,8 @@ impl LocalStore {
         set: &WorkoutSet,
         now: i64,
     ) -> Result<SyncOp, StorageError> {
-        let payload_json = serde_json::to_string(set)?;
         let set_kind = enum_to_snake(&set.set_kind)?;
-        let op = SyncOp::new(&self.client_id, "workout_set", "upsert", payload_json, now);
+        let op = workout_set_op(&self.client_id, set, now)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO workout_sets
@@ -768,9 +725,10 @@ impl LocalStore {
         Ok(op)
     }
 
-    pub fn delete_workout_set(&mut self, set_id: &str) -> Result<(), StorageError> {
-        self.conn
-            .execute("DELETE FROM workout_sets WHERE id = ?1", params![set_id])?;
+    pub fn delete_workout_set(&mut self, set_id: &str, now: i64) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        delete_row_and_queue(&tx, &self.client_id, DeletableRow::WorkoutSet, set_id, now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -799,7 +757,7 @@ impl LocalStore {
 
     /// Atomically commits an imported history batch (sessions, blocks, and sets) into local SQLite
     /// using `INSERT OR IGNORE` so re-importing the same batch is 100% idempotent with zero duplicates.
-    /// Returns `(inserted_sets, skipped_duplicate_sets)`.
+    /// Inserted rows are queued for sync. Returns `(inserted_sets, skipped_duplicate_sets)`.
     pub fn import_history_batch(
         &mut self,
         sessions: &[WorkoutSession],
@@ -807,6 +765,12 @@ impl LocalStore {
         sets: &[WorkoutSet],
     ) -> Result<(usize, usize), StorageError> {
         let tx = self.conn.transaction()?;
+        let imported_at = |session_id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .map_or(0, |s| s.started_at)
+        };
 
         {
             let mut stmt = tx.prepare(
@@ -817,7 +781,7 @@ impl LocalStore {
             for session in sessions {
                 let rec_split = enum_to_snake(&session.recommended_split)?;
                 let chosen_split = enum_to_snake(&session.chosen_split)?;
-                stmt.execute(params![
+                let changed = stmt.execute(params![
                     session.id,
                     session.location_id,
                     session.name,
@@ -832,6 +796,10 @@ impl LocalStore {
                     if session.include_stretch { 1 } else { 0 },
                     session.status,
                 ])?;
+                if changed > 0 {
+                    let op = workout_session_op(&self.client_id, session, session.started_at)?;
+                    insert_outbox(&tx, &op)?;
+                }
             }
         }
 
@@ -847,7 +815,7 @@ impl LocalStore {
                     Some(c) => Some(serde_json::to_string(c)?),
                     None => None,
                 };
-                stmt.execute(params![
+                let changed = stmt.execute(params![
                     block.id,
                     block.session_id,
                     block.block_order,
@@ -863,6 +831,10 @@ impl LocalStore {
                     block.rest_between_sets_sec,
                     block.intra_set_rest_sec,
                 ])?;
+                if changed > 0 {
+                    let op = exercise_block_op(&self.client_id, block, imported_at(&block.session_id))?;
+                    insert_outbox(&tx, &op)?;
+                }
             }
         }
 
@@ -903,6 +875,9 @@ impl LocalStore {
                 ])?;
                 if changed > 0 {
                     inserted_sets += 1;
+                    let op =
+                        workout_set_op(&self.client_id, set, set.completed_at.unwrap_or_default())?;
+                    insert_outbox(&tx, &op)?;
                 } else {
                     skipped_duplicates += 1;
                 }
@@ -914,7 +889,10 @@ impl LocalStore {
     }
 
     /// Atomically marks `sent_op_ids` as synced, applies remote `ops` idempotently, and advances
-    /// `last_seq` inside a single SQLite transaction so a failure never skips unseen remote ops.
+    /// `last_seq` inside a single SQLite transaction.
+    ///
+    /// An op that can't be applied is set aside in `unapplied_ops`, so it can't block every later
+    /// sync. Errors that might clear up, such as a full disk, roll the whole batch back.
     pub fn commit_sync_batch(
         &mut self,
         sent_op_ids: &[String],
@@ -922,79 +900,238 @@ impl LocalStore {
         latest_seq: i64,
     ) -> Result<ApplyRemoteResult, StorageError> {
         let tx = self.conn.transaction()?;
+        // Sent ops count as pending while the page is applied: on a device more than a page behind,
+        // it holds older ops for the same rows.
+        let result = apply_ops(&tx, ops, latest_seq)?;
         for id in sent_op_ids {
             tx.execute(
                 "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
                 params![id],
             )?;
         }
-        let mut applied_count = 0usize;
-        let mut deduped_count = 0usize;
-        let pending_deletes = pending_workout_deletes(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
 
+    /// True until this device has pulled everything its sync target already has. While joining,
+    /// a device only pulls: pushing first would overwrite the other devices' data with its own
+    /// defaults.
+    pub fn is_joining(&self) -> Result<bool, StorageError> {
+        Ok(match self.get_setting(SYNC_JOINED_KEY)?.as_deref() {
+            Some("1") => false,
+            Some(_) => true,
+            None => self.last_synced_seq()? == 0,
+        })
+    }
+
+    /// Applies one pulled page while joining. Once caught up, queues every local row the server
+    /// has never heard of, and ends the join.
+    pub fn commit_join_page(
+        &mut self,
+        ops: &[SyncOp],
+        latest_seq: i64,
+    ) -> Result<ApplyRemoteResult, StorageError> {
+        // `unchecked_transaction` leaves `self` readable for the row queries below.
+        let tx = self.conn.unchecked_transaction()?;
         for op in ops {
-            let already_applied: Option<String> = tx
-                .query_row(
-                    "SELECT op_id FROM applied_ops WHERE op_id = ?1",
-                    params![op.op_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-
-            if already_applied.is_some() {
-                deduped_count += 1;
+            if newer_local_row_exists(&tx, op)? {
+                // This device's version wins, so the server still needs it.
                 continue;
             }
-
-            // Also mark any matching local outbox entry as synced if echoed back from server
-            tx.execute(
-                "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
-                params![op.op_id],
-            )?;
-
-            let superseded = op.action != "delete"
-                && workout_row_key(&op.entity_type, &op.payload_json)?
-                    .is_some_and(|key| pending_deletes.contains(&key));
-            if !superseded && project_remote_op(&tx, op)? {
-                applied_count += 1;
+            if let Ok(Some((entity_type, row_key))) = row_key(&op.entity_type, &op.payload_json) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_join_seen (entity_type, row_key) VALUES (?1, ?2)",
+                    params![entity_type, row_key],
+                )?;
             }
-
-            tx.execute(
-                "INSERT OR IGNORE INTO applied_ops (op_id, applied_at) VALUES (?1, ?2)",
-                params![op.op_id, op.created_at],
-            )?;
         }
-
-        let current_seq: i64 = tx
-            .query_row(
-                "SELECT value FROM sync_state WHERE key = 'last_seq'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        let next_seq = current_seq.max(latest_seq);
+        let result = apply_ops(&tx, ops, latest_seq)?;
+        let caught_up = ops.len() < SYNC_PAGE_SIZE;
+        if caught_up {
+            self.queue_rows_missing_from_server(&tx)?;
+            tx.execute("DELETE FROM sync_join_seen", [])?;
+        }
         tx.execute(
-            "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', ?1)",
-            params![next_seq.to_string()],
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+            params![SYNC_JOINED_KEY, if caught_up { "1" } else { "0" }],
         )?;
         tx.commit()?;
+        Ok(result)
+    }
 
-        Ok(ApplyRemoteResult {
-            applied_count,
-            deduped_count,
-            latest_seq: next_seq,
-        })
+    fn queue_rows_missing_from_server(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<(), StorageError> {
+        let client_id = &self.client_id;
+        let mut ops = Vec::new();
+        // Locations first: other devices can't apply equipment before its location.
+        for loc in self.list_locations()? {
+            ops.push(location_op(client_id, &loc)?);
+            for eq in self.list_location_equipment(&loc.id)? {
+                ops.push(location_equipment_op(client_id, &eq)?);
+            }
+        }
+        for target in self.list_muscle_targets()? {
+            ops.push(muscle_target_op(client_id, &target)?);
+        }
+        for session in self.list_workout_sessions()? {
+            ops.push(workout_session_op(client_id, &session, session.started_at)?);
+        }
+        let block_sessions: Vec<String> = tx
+            .prepare("SELECT DISTINCT session_id FROM exercise_blocks")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for session_id in &block_sessions {
+            for block in self.list_exercise_blocks(session_id)? {
+                ops.push(exercise_block_op(client_id, &block, 0)?);
+            }
+        }
+        let set_blocks: Vec<String> = tx
+            .prepare("SELECT DISTINCT block_id FROM workout_sets")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for block_id in &set_blocks {
+            for set in self.list_sets_for_block(block_id)? {
+                ops.push(workout_set_op(client_id, &set, set.completed_at.unwrap_or_default())?);
+            }
+        }
+        let custom_exercises: Vec<(String, String, i64)> = tx
+            .prepare("SELECT id, spec_json, updated_at FROM custom_exercises")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, spec_json, updated_at) in &custom_exercises {
+            ops.push(custom_exercise_op(client_id, id, spec_json, *updated_at)?);
+        }
+        let custom_workouts: Vec<(String, i64)> = tx
+            .prepare("SELECT payload_json, updated_at FROM custom_workouts")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (payload_json, updated_at) in custom_workouts {
+            ops.push(SyncOp::new(client_id, "custom_workout", "upsert", payload_json, updated_at));
+        }
+
+        let pending = PendingRows::load(tx)?;
+        let seen: HashSet<(String, String)> = tx
+            .prepare("SELECT entity_type, row_key FROM sync_join_seen")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut queued = HashSet::new();
+        for op in &ops {
+            let Some(key) = row_key(&op.entity_type, &op.payload_json)? else {
+                continue;
+            };
+            if !seen.contains(&key) && !pending.contains(&key) {
+                insert_outbox(tx, op)?;
+                tx.execute("INSERT INTO join_queued_ops (op_id) VALUES (?1)", params![op.op_id])?;
+                queued.insert(key);
+            }
+        }
+        // Equipment edits that were already waiting have to follow the locations queued just now.
+        for op in self.pending_outbox(i64::MAX as usize)? {
+            if op.entity_type != "location_equipment" {
+                continue;
+            }
+            let Some((_, key)) = row_key(&op.entity_type, &op.payload_json)? else {
+                continue;
+            };
+            let location_id = key.split(KEY_SEPARATOR).next().unwrap_or_default();
+            if queued.contains(&("location".to_string(), location_id.to_string()))
+                && !queued.contains(&("location_equipment".to_string(), key.clone()))
+            {
+                tx.execute("DELETE FROM local_outbox WHERE op_id = ?1", params![op.op_id])?;
+                insert_outbox(tx, &op)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ties the sync position to one server and user. If this store was last synced with a
+    /// different one, starts over with a fresh join, so the new target gets the existing history.
+    /// Returns true when that happened.
+    pub fn bind_sync_target(&mut self, target: &str) -> Result<bool, StorageError> {
+        let previous = self.get_setting(SYNC_TARGET_KEY)?;
+        if previous.as_deref() == Some(target) {
+            return Ok(false);
+        }
+        let started = self.last_synced_seq()? > 0 || self.get_setting(SYNC_JOINED_KEY)?.is_some();
+        let tx = self.conn.transaction()?;
+        if started {
+            tx.execute("DELETE FROM applied_ops", [])?;
+            tx.execute("DELETE FROM sync_join_seen", [])?;
+            tx.execute("DELETE FROM unapplied_ops", [])?;
+            // What the last join queued was meant for the old target, and would overwrite the new
+            // one's rows. The next join queues whatever is missing there. The user's own unsent
+            // changes stay.
+            tx.execute(
+                "DELETE FROM local_outbox
+                 WHERE synced = 0 AND op_id IN (SELECT op_id FROM join_queued_ops)",
+                [],
+            )?;
+            tx.execute("DELETE FROM join_queued_ops", [])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', '0'), (?1, '0')",
+                params![SYNC_JOINED_KEY],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value) VALUES (?1, ?2)",
+            params![SYNC_TARGET_KEY, target],
+        )?;
+        tx.commit()?;
+        Ok(started)
+    }
+
+    /// Records the target of a store synced by an older version, which didn't save it.
+    pub fn adopt_sync_target(&mut self, target: &str) -> Result<(), StorageError> {
+        if self.get_setting(SYNC_TARGET_KEY)?.is_none() {
+            self.set_setting(SYNC_TARGET_KEY, target)?;
+        }
+        Ok(())
+    }
+
+    /// Drops unsent ops that match `discard`, leaving the rows they describe in place.
+    pub fn discard_unsent_ops(
+        &mut self,
+        discard: impl Fn(&SyncOp) -> bool,
+    ) -> Result<(), StorageError> {
+        let ops = self.pending_outbox(i64::MAX as usize)?;
+        let tx = self.conn.transaction()?;
+        for op in ops.iter().filter(|op| discard(op)) {
+            tx.execute("DELETE FROM local_outbox WHERE op_id = ?1", params![op.op_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Pulled ops that could not be applied, with the reason.
+    pub fn list_unapplied_ops(&self) -> Result<Vec<(SyncOp, String)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, entity_type, action, payload_json, created_at, error
+             FROM unapplied_ops ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                SyncOp {
+                    op_id: row.get(0)?,
+                    client_id: String::new(),
+                    entity_type: row.get(1)?,
+                    action: row.get(2)?,
+                    payload_json: row.get(3)?,
+                    created_at: row.get(4)?,
+                },
+                row.get(5)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Idempotently projects remote operations pulled from Cloudflare `UserLiftingDO`
     /// into local SQLite without re-enqueuing them into `local_outbox`.
     ///
-    /// Upserts for a workout row whose delete is still waiting in the outbox are skipped. The server
-    /// will order that delete after every op pulled here, so applying them would only bring the row
-    /// back until the next sync.
+    /// Ops for a row that has a local change waiting in the outbox are skipped. The server will
+    /// order that change after every op pulled here, so applying them would only undo it until the
+    /// next sync.
     pub fn apply_remote_ops(
         &mut self,
         ops: &[SyncOp],
@@ -1007,15 +1144,7 @@ impl LocalStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, kind, is_default, updated_at FROM locations ORDER BY is_default DESC, updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Location {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                is_default: row.get::<_, i64>(3)? != 0,
-                updated_at: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_location_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -1499,6 +1628,120 @@ impl LocalStore {
     }
 }
 
+/// Updates in place: `INSERT OR REPLACE` would delete the old row first, and that cascades to the
+/// gym's equipment.
+const UPSERT_LOCATION_SQL: &str = "INSERT INTO locations (id, name, kind, is_default, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       kind = excluded.kind,
+       is_default = excluded.is_default,
+       updated_at = excluded.updated_at";
+
+fn location_op(client_id: &str, loc: &Location) -> Result<SyncOp, StorageError> {
+    Ok(SyncOp::new(
+        client_id,
+        "location",
+        "upsert",
+        serde_json::to_string(loc)?,
+        loc.updated_at,
+    ))
+}
+
+fn location_equipment_op(client_id: &str, eq: &LocationEquipment) -> Result<SyncOp, StorageError> {
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "location_id": eq.location_id,
+        "equipment_id": eq.equipment_id,
+        "available": eq.available,
+        "load_model": eq.constraint.load_model_tag(),
+        "constraint_json": serde_json::to_string(&eq.constraint)?,
+        "custom_photo_uri": eq.custom_photo_uri,
+        "notes": eq.notes,
+        "updated_at": eq.updated_at,
+    }))?;
+    Ok(SyncOp::new(
+        client_id,
+        "location_equipment",
+        "upsert",
+        payload_json,
+        eq.updated_at,
+    ))
+}
+
+fn muscle_target_op(client_id: &str, target: &MuscleTarget) -> Result<SyncOp, StorageError> {
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "muscle_id": enum_to_snake(&target.muscle)?,
+        "weekly_min_sets": target.weekly_min_sets,
+        "weekly_target_sets": target.weekly_target_sets,
+        "priority_weight": target.priority_weight,
+        "recovery_hours": target.recovery_hours,
+        "updated_at": target.updated_at,
+    }))?;
+    Ok(SyncOp::new(
+        client_id,
+        "muscle_target",
+        "upsert",
+        payload_json,
+        target.updated_at,
+    ))
+}
+
+fn workout_session_op(
+    client_id: &str,
+    session: &WorkoutSession,
+    now: i64,
+) -> Result<SyncOp, StorageError> {
+    let payload_json = serde_json::to_string(session)?;
+    Ok(SyncOp::new(client_id, "workout_session", "upsert", payload_json, now))
+}
+
+fn exercise_block_op(
+    client_id: &str,
+    block: &ExerciseBlock,
+    now: i64,
+) -> Result<SyncOp, StorageError> {
+    let cap_adaptation_json = match &block.cap_adaptation {
+        Some(c) => Some(serde_json::to_string(c)?),
+        None => None,
+    };
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "id": block.id,
+        "session_id": block.session_id,
+        "block_order": block.block_order,
+        "execution_mode": enum_to_snake(&block.execution_mode)?,
+        "group_label": block.group_label,
+        "group_slot": block.group_slot,
+        "transition_sec": block.transition_sec,
+        "planned_exercise_id": block.planned_exercise_id,
+        "cap_adaptation_json": cap_adaptation_json,
+        "tempo_cue": block.tempo_cue,
+        "burst_target_count": block.burst_target_count,
+        "block_time_cap_sec": block.block_time_cap_sec,
+        "rest_between_sets_sec": block.rest_between_sets_sec,
+        "intra_set_rest_sec": block.intra_set_rest_sec,
+    }))?;
+    Ok(SyncOp::new(client_id, "exercise_block", "upsert", payload_json, now))
+}
+
+fn workout_set_op(client_id: &str, set: &WorkoutSet, now: i64) -> Result<SyncOp, StorageError> {
+    let payload_json = serde_json::to_string(set)?;
+    Ok(SyncOp::new(client_id, "workout_set", "upsert", payload_json, now))
+}
+
+fn custom_exercise_op(
+    client_id: &str,
+    id: &str,
+    spec_json: &str,
+    updated_at: i64,
+) -> Result<SyncOp, StorageError> {
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "id": id,
+        "spec_json": spec_json,
+        "updated_at": updated_at,
+    }))?;
+    Ok(SyncOp::new(client_id, "custom_exercise", "upsert", payload_json, updated_at))
+}
+
 fn enum_to_snake<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
     let v = serde_json::to_value(val)?;
     Ok(v.as_str().unwrap_or_default().to_string())
@@ -1577,7 +1820,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool
                 return Ok(true);
             }
             tx.execute(
-                "INSERT OR REPLACE INTO locations (id, name, kind, is_default, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                UPSERT_LOCATION_SQL,
                 params![
                     id,
                     req_str("name")?,
@@ -1596,6 +1839,14 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool
                     params![location_id, equipment_id],
                 )?;
                 return Ok(true);
+            }
+            // Another device may edit a gym's equipment after this one deleted the gym.
+            let location_exists = tx
+                .query_row("SELECT 1 FROM locations WHERE id = ?1", params![location_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !location_exists {
+                return Ok(false);
             }
             let constraint_json = match p.get("constraint_json").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(),
@@ -1817,6 +2068,35 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool
     Ok(true)
 }
 
+/// Queues the current contents of one location row. Does nothing if the row is gone.
+fn queue_location(
+    tx: &rusqlite::Transaction<'_>,
+    client_id: &str,
+    id: &str,
+) -> Result<(), StorageError> {
+    let loc = tx
+        .query_row(
+            "SELECT id, name, kind, is_default, updated_at FROM locations WHERE id = ?1",
+            params![id],
+            map_location_row,
+        )
+        .optional()?;
+    if let Some(loc) = loc {
+        insert_outbox(tx, &location_op(client_id, &loc)?)?;
+    }
+    Ok(())
+}
+
+fn map_location_row(row: &rusqlite::Row<'_>) -> Result<Location, rusqlite::Error> {
+    Ok(Location {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        is_default: row.get::<_, i64>(3)? != 0,
+        updated_at: row.get(4)?,
+    })
+}
+
 /// Workout tables whose rows can be deleted by `id`.
 #[derive(Debug, Clone, Copy)]
 enum DeletableRow {
@@ -1865,44 +2145,203 @@ fn delete_row_and_queue(
     Ok(())
 }
 
-/// `(entity_type, id)` for ops on workout rows, or `None` for other entities. Locations are left out
-/// on purpose: skipping a location upsert would make its equipment ops fail their foreign key.
-fn workout_row_key(
+const SYNC_JOINED_KEY: &str = "sync_joined";
+const SYNC_TARGET_KEY: &str = "sync_target";
+
+fn apply_ops(
+    tx: &rusqlite::Transaction<'_>,
+    ops: &[SyncOp],
+    latest_seq: i64,
+) -> Result<ApplyRemoteResult, StorageError> {
+    let mut applied_count = 0usize;
+    let mut deduped_count = 0usize;
+    let mut unapplied_count = 0usize;
+    // The server sends a device's own ops back, which proves it has them.
+    for op in ops {
+        tx.execute(
+            "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
+            params![op.op_id],
+        )?;
+    }
+    let pending = PendingRows::load(tx)?;
+
+    for op in ops {
+        let already_applied = tx
+            .query_row(
+                "SELECT 1 FROM applied_ops WHERE op_id = ?1",
+                params![op.op_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if already_applied.is_some() {
+            deduped_count += 1;
+            continue;
+        }
+
+        tx.execute_batch("SAVEPOINT remote_op")?;
+        let applied = pending
+            .supersede(op)
+            .and_then(|superseded| Ok(!superseded && project_remote_op(tx, op)?));
+        match applied {
+            Ok(true) => applied_count += 1,
+            Ok(false) => {}
+            Err(e) if e.is_bad_op() => {
+                tx.execute_batch("ROLLBACK TO remote_op")?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO unapplied_ops
+                     (op_id, entity_type, action, payload_json, created_at, error)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        op.op_id,
+                        op.entity_type,
+                        op.action,
+                        op.payload_json,
+                        op.created_at,
+                        e.to_string(),
+                    ],
+                )?;
+                unapplied_count += 1;
+            }
+            Err(e) => return Err(e),
+        }
+        tx.execute_batch("RELEASE remote_op")?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO applied_ops (op_id, applied_at) VALUES (?1, ?2)",
+            params![op.op_id, op.created_at],
+        )?;
+    }
+
+    let current_seq: i64 = tx
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = 'last_seq'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next_seq = current_seq.max(latest_seq);
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', ?1)",
+        params![next_seq.to_string()],
+    )?;
+
+    Ok(ApplyRemoteResult {
+        applied_count,
+        deduped_count,
+        unapplied_count,
+        latest_seq: next_seq,
+    })
+}
+
+/// Whether `op` is an upsert that loses to this device's newer copy of the same custom workout or
+/// exercise.
+fn newer_local_row_exists(
+    tx: &rusqlite::Transaction<'_>,
+    op: &SyncOp,
+) -> Result<bool, StorageError> {
+    let table = match op.entity_type.as_str() {
+        "custom_workout" => "custom_workouts",
+        "custom_exercise" => "custom_exercises",
+        _ => return Ok(false),
+    };
+    if op.action == "delete" {
+        return Ok(false);
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&op.payload_json) else {
+        return Ok(false);
+    };
+    let local: Option<i64> = tx
+        .query_row(
+            &format!("SELECT updated_at FROM {table} WHERE id = ?1"),
+            params![payload.get("id").and_then(|v| v.as_str())],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let remote = payload.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at);
+    Ok(local.is_some_and(|local| local > remote))
+}
+
+/// Joins the parts of a row key that has more than one.
+const KEY_SEPARATOR: char = '\u{1f}';
+
+/// `(entity_type, key)` of the row an op writes, or `None` for entity types this version doesn't
+/// know.
+fn row_key(
     entity_type: &str,
     payload_json: &str,
 ) -> Result<Option<(String, String)>, StorageError> {
-    if !matches!(
-        entity_type,
-        "workout_session"
-            | "exercise_block"
-            | "workout_set"
-            | "custom_workout"
-            | "custom_exercise"
-    ) {
-        return Ok(None);
-    }
+    let fields: &[&str] = match entity_type {
+        "location" | "workout_session" | "exercise_block" | "workout_set" | "custom_workout"
+        | "custom_exercise" => &["id"],
+        "location_equipment" => &["location_id", "equipment_id"],
+        "muscle_target" => &["muscle_id"],
+        _ => return Ok(None),
+    };
     let payload: serde_json::Value = serde_json::from_str(payload_json)?;
-    Ok(payload
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(|id| (entity_type.to_string(), id.to_string())))
+    let parts: Option<Vec<&str>> = fields
+        .iter()
+        .map(|f| payload.get(f).and_then(|v| v.as_str()))
+        .collect();
+    Ok(parts.map(|p| (entity_type.to_string(), p.join(&KEY_SEPARATOR.to_string()))))
 }
 
-fn pending_workout_deletes(
-    tx: &rusqlite::Transaction<'_>,
-) -> Result<HashSet<(String, String)>, StorageError> {
-    let mut stmt = tx.prepare(
-        "SELECT entity_type, payload_json FROM local_outbox WHERE synced = 0 AND action = 'delete'",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = HashSet::new();
-    for r in rows {
-        let (entity_type, payload_json) = r?;
-        out.extend(workout_row_key(&entity_type, &payload_json)?);
+/// Rows with a local change that hasn't been sent yet.
+struct PendingRows {
+    upserts: HashSet<(String, String)>,
+    deletes: HashSet<(String, String)>,
+}
+
+impl PendingRows {
+    fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, StorageError> {
+        let mut stmt = tx
+            .prepare("SELECT entity_type, action, payload_json FROM local_outbox WHERE synced = 0")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut pending = Self {
+            upserts: HashSet::new(),
+            deletes: HashSet::new(),
+        };
+        for r in rows {
+            let (entity_type, action, payload_json) = r?;
+            let set = if action == "delete" {
+                &mut pending.deletes
+            } else {
+                &mut pending.upserts
+            };
+            set.extend(row_key(&entity_type, &payload_json)?);
+        }
+        Ok(pending)
     }
-    Ok(out)
+
+    fn contains(&self, key: &(String, String)) -> bool {
+        self.upserts.contains(key) || self.deletes.contains(key)
+    }
+
+    /// Whether a pending local change will replace what `op` does once it is sent.
+    fn supersede(&self, op: &SyncOp) -> Result<bool, StorageError> {
+        let Some(key) = row_key(&op.entity_type, &op.payload_json)? else {
+            return Ok(false);
+        };
+        let only_a_delete_replaces_it = match op.entity_type.as_str() {
+            // These keep the newest `updated_at`, not the last to arrive, so every op has to be
+            // applied in the server's order to end up with the same version.
+            "custom_workout" | "custom_exercise" => true,
+            // Deleting a location also deletes its equipment, which a pending upsert won't restore.
+            "location" => op.action == "delete",
+            _ => false,
+        };
+        if only_a_delete_replaces_it {
+            return Ok(self.deletes.contains(&key));
+        }
+        Ok(self.contains(&key))
+    }
 }
 
 fn insert_outbox(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), rusqlite::Error> {
@@ -2762,6 +3201,24 @@ mod tests {
         assert_eq!(locs[1].name, "Home Gym");
         assert!(!locs[1].is_default);
 
+        // Every change is queued, including the one to the gym that stopped being the default.
+        let queued: Vec<(String, bool)> = store
+            .pending_outbox(10)
+            .unwrap()
+            .iter()
+            .skip(2)
+            .map(|op| serde_json::from_str::<Location>(&op.payload_json).unwrap())
+            .map(|l| (l.name, l.is_default))
+            .collect();
+        assert_eq!(
+            queued,
+            [
+                ("Lifetime Fitness".to_string(), false),
+                ("Home Gym".to_string(), false),
+                ("Lifetime Fitness".to_string(), true),
+            ]
+        );
+
         // Switching default back clears loc-b and sets loc-a cleanly
         store.set_default_location("loc-a", 1060).unwrap();
         let locs2 = store.list_locations().unwrap();
@@ -2804,7 +3261,7 @@ mod tests {
         store.upsert_workout_set(&mk_set("set-b", 1), 2001).unwrap();
         assert_eq!(store.list_sets_for_block("blk-del").unwrap().len(), 2);
 
-        store.delete_workout_set("set-a").unwrap();
+        store.delete_workout_set("set-a", 2002).unwrap();
         let remaining = store.list_sets_for_block("blk-del").unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "set-b");
@@ -2974,7 +3431,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_sync_batch_rolls_back_last_seq_on_malformed_op() {
+    fn malformed_op_is_set_aside_and_does_not_block_the_rest() {
         let mut store = LocalStore::open_in_memory("pixel-9").unwrap();
         let loc = Location {
             id: "loc-1".into(),
@@ -2991,10 +3448,19 @@ mod tests {
             r#"{"missing_id":true}"#.into(),
             101,
         );
-        assert!(store.commit_sync_batch(&[sent.op_id.clone()], &[bad_op], 99).is_err());
-        // Neither last_seq nor outbox synced flag may advance on error.
-        assert_eq!(store.last_synced_seq().unwrap(), 0);
-        assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
+        let good_op = location_op("other", &Location { id: "loc-2".into(), ..loc }).unwrap();
+        let res = store
+            .commit_sync_batch(&[sent.op_id.clone()], &[bad_op.clone(), good_op], 99)
+            .unwrap();
+        assert_eq!((res.applied_count, res.unapplied_count), (1, 1));
+        assert_eq!(store.last_synced_seq().unwrap(), 99);
+        assert!(store.pending_outbox(10).unwrap().is_empty());
+        assert_eq!(store.list_locations().unwrap().len(), 2);
+
+        let unapplied = store.list_unapplied_ops().unwrap();
+        assert_eq!(unapplied.len(), 1);
+        assert_eq!(unapplied[0].0.op_id, bad_op.op_id);
+        assert!(unapplied[0].1.contains("missing string field `id`"));
     }
 
     #[test]
@@ -3091,6 +3557,12 @@ mod tests {
 
         let (ins1, skip1) = store.import_history_batch(&[sess.clone()], &[blk.clone()], &sets).unwrap();
         assert_eq!((ins1, skip1), (2, 0));
+        let queued: Vec<String> =
+            store.pending_outbox(10).unwrap().into_iter().map(|op| op.entity_type).collect();
+        assert_eq!(
+            queued,
+            ["workout_session", "exercise_block", "workout_set", "workout_set"]
+        );
         assert_eq!(store.list_all_completed_sets().unwrap().len(), 2);
 
         let existing = store
@@ -3102,6 +3574,7 @@ mod tests {
 
         let (ins2, skip2) = store.import_history_batch(&[sess], &[blk], &sets).unwrap();
         assert_eq!((ins2, skip2), (0, 2));
+        assert_eq!(store.pending_outbox(10).unwrap().len(), 4, "a re-import queues nothing");
         assert_eq!(store.list_all_completed_sets().unwrap().len(), 2);
     }
 }

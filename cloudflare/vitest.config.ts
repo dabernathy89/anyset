@@ -7,6 +7,9 @@ export default defineConfig({
       wrangler: {
         configPath: "./wrangler.jsonc",
       },
+      miniflare: {
+        bindings: { API_AUTH_TOKEN: "test-token" },
+      },
     }),
   ],
 });
