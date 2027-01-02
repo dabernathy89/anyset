@@ -46,6 +46,33 @@ fn mode_chip(key: impl Into<String>, label: &'static str, active: bool) -> El {
         )
 }
 
+fn location_chip(key: impl Into<String>, label: String, active: bool) -> El {
+    let fill = if active { BG_KEYCAP_PRESSED } else { BG_KEYCAP };
+    let border = if active { SAFETY_ORANGE } else { KEYCAP_LIP };
+    let bottom_lip = if active { 1.0 } else { 3.0 };
+    let text_col = if active { SAFETY_ORANGE } else { TEXT_PRIMARY };
+
+    el().key(key.into())
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(44.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(Color::srgb(fill))
+        .border_sides([1.0, 1.0, bottom_lip, 1.0], Color::srgb(border))
+        .center()
+        .child(
+            text(label)
+                .font(sans(12.0, 600.0))
+                .color(Color::srgb(text_col))
+                .wrap(),
+        )
+}
+
 fn mini_step_btn(key: impl Into<String>, symbol: &'static str, label: String, disabled: bool) -> El {
     el().key(key.into())
         .role("button")
@@ -364,7 +391,7 @@ pub(crate) fn custom_workouts_sheet(s: &State, now_ms: i64, insets: SafeInsets) 
         .child(top_actions)
         .child(list);
 
-    modal_shell("custom_workouts_sheet", "Custom Workouts", insets, body)
+    modal_shell("custom_workouts_sheet", "Saved Workouts", insets, body)
 }
 
 pub(crate) fn custom_workout_builder_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
@@ -411,16 +438,45 @@ pub(crate) fn custom_workout_builder_sheet(s: &State, now_ms: i64, insets: SafeI
                 ),
         );
 
-    // Location binding selector (Current Gym / Pick Gym / No Location)
-    let is_active_loc = matches!(s.cw_draft.location, CustomWorkoutLocation::ActiveLocation);
-    let is_fixed_loc = matches!(s.cw_draft.location, CustomWorkoutLocation::FixedLocation { .. });
+    // Direct gym selector: show each configured gym by name alongside No Location
     let is_no_loc = matches!(s.cw_draft.location, CustomWorkoutLocation::NoLocation);
+    let selected_loc_id: Option<&str> = match &s.cw_draft.location {
+        CustomWorkoutLocation::FixedLocation { location_id } => Some(location_id.as_str()),
+        CustomWorkoutLocation::ActiveLocation => Some(s.active_location_id.as_str()),
+        CustomWorkoutLocation::NoLocation => None,
+    };
 
-    let first_loc_id = s
-        .locations
-        .first()
-        .map(|l| l.id.clone())
-        .unwrap_or_else(|| s.active_location_id.clone());
+    let mut loc_chips: Vec<El> = Vec::with_capacity(s.locations.len() + 1);
+    for (i, loc) in s.locations.iter().enumerate() {
+        let selected = selected_loc_id == Some(loc.id.as_str());
+        let lid = loc.id.clone();
+        loc_chips.push(
+            location_chip(format!("cw_pick_gym_{i}"), loc.name.clone(), selected).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.cw_set_location(
+                        CustomWorkoutLocation::FixedLocation {
+                            location_id: lid.clone(),
+                        },
+                        tx,
+                    );
+                },
+            ),
+        );
+    }
+    loc_chips.push(
+        location_chip("cw_loc_none", "No Location".into(), is_no_loc).on_press(
+            |st: &mut State, tx: &mut Tx| {
+                st.cw_set_location(CustomWorkoutLocation::NoLocation, tx);
+            },
+        ),
+    );
+
+    let has_long_name = s.locations.iter().any(|l| l.name.chars().count() > 16);
+    let per_row = if loc_chips.len() <= 3 && !has_long_name {
+        3
+    } else {
+        2
+    };
 
     let mut loc_section = col()
         .w_full()
@@ -429,77 +485,28 @@ pub(crate) fn custom_workout_builder_sheet(s: &State, now_ms: i64, insets: SafeI
             text("LOCATION & EQUIPMENT CAPS")
                 .font(mono(11.0, 700.0))
                 .color(Color::srgb(TEXT_SECONDARY)),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    mode_chip("cw_loc_active", "Current Gym", is_active_loc).on_press(
-                        |st: &mut State, tx: &mut Tx| {
-                            st.cw_set_location(CustomWorkoutLocation::ActiveLocation, tx);
-                        },
-                    ),
-                )
-                .child(
-                    mode_chip("cw_loc_fixed", "Pick Gym", is_fixed_loc).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            let target_id = match &st.cw_draft.location {
-                                CustomWorkoutLocation::FixedLocation { location_id } => {
-                                    location_id.clone()
-                                }
-                                _ => first_loc_id.clone(),
-                            };
-                            st.cw_set_location(
-                                CustomWorkoutLocation::FixedLocation {
-                                    location_id: target_id,
-                                },
-                                tx,
-                            );
-                        },
-                    ),
-                )
-                .child(
-                    mode_chip("cw_loc_none", "No Location", is_no_loc).on_press(
-                        |st: &mut State, tx: &mut Tx| {
-                            st.cw_set_location(CustomWorkoutLocation::NoLocation, tx);
-                        },
-                    ),
-                ),
         );
 
-    if is_fixed_loc {
-        let mut gym_row = row().w_full().gap(6.0);
-        for (i, loc) in s.locations.iter().take(4).enumerate() {
-            let selected = matches!(
-                &s.cw_draft.location,
-                CustomWorkoutLocation::FixedLocation { location_id } if location_id == &loc.id
-            );
-            let lid = loc.id.clone();
-            gym_row = gym_row.child(
-                keycap(format!("cw_pick_gym_{i}"), loc.name.clone(), selected, 44.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .px(6.0)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        st.cw_set_location(
-                            CustomWorkoutLocation::FixedLocation {
-                                location_id: lid.clone(),
-                            },
-                            tx,
-                        );
-                    }),
-            );
+    let mut iter = loc_chips.into_iter();
+    loop {
+        let mut r = row().w_full().gap(6.0);
+        let mut count = 0;
+        for chip in iter.by_ref().take(per_row) {
+            r = r.child(chip);
+            count += 1;
         }
-        loc_section = loc_section.child(gym_row);
+        if count == 0 {
+            break;
+        }
+        loc_section = loc_section.child(r);
     }
 
     let loc_hint = if gym_deleted {
-        "Pinned gym was deleted — pick Current Gym, another gym, or No Location."
+        "Pinned gym was deleted — choose another gym or No Location."
     } else if is_no_loc {
         "Unconstrained · No gym weight caps or equipment limits apply."
     } else {
-        "Uses gym weight caps & increments; exercises missing gear run as overrides."
+        "Uses selected gym's weight caps & increments; missing gear runs as overrides."
     };
     loc_section = loc_section.child(
         text(loc_hint)

@@ -67,6 +67,9 @@ impl State {
         tx: &mut Tx,
     ) {
         self.cw_draft = Self::blank_custom_workout_draft(now_ms / 1000);
+        self.cw_draft.location = CustomWorkoutLocation::FixedLocation {
+            location_id: self.active_location_id.clone(),
+        };
         self.cw_draft_name = TextEdit::default();
         self.cw_draft_editing_id = None;
         self.cw_draft_dirty = false;
@@ -103,7 +106,9 @@ impl State {
             format!("cw-{}", Uuid::now_v7()),
             name.clone(),
             &self.plan,
-            CustomWorkoutLocation::ActiveLocation,
+            CustomWorkoutLocation::FixedLocation {
+                location_id: self.active_location_id.clone(),
+            },
             self.include_warmup,
             self.include_stretch,
             now_sec,
@@ -218,8 +223,8 @@ impl State {
                 let name = self
                     .active_location()
                     .map(|l| l.name.as_str())
-                    .unwrap_or("Current Gym");
-                (format!("Current ({name})"), false)
+                    .unwrap_or("Any Gym");
+                (name.to_string(), false)
             }
             CustomWorkoutLocation::NoLocation => ("No Location".into(), false),
             CustomWorkoutLocation::FixedLocation { location_id } => {
