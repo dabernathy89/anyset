@@ -22,7 +22,18 @@ warn() {
   printf '[remote-env-setup] warning: %s\n' "$*" >&2
 }
 
-# 1. Rust toolchain (Rust 2024 edition requires rustc >= 1.85)
+# Compare the numeric components of rustc and Node release versions.
+version_at_least() {
+  local major minor patch
+  [[ "$1" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] || return 1
+  major="${BASH_REMATCH[1]}"
+  minor="${BASH_REMATCH[2]}"
+  patch="${BASH_REMATCH[3]}"
+  (( major > $2 || (major == $2 && (minor > $3 || (minor == $3 && patch >= $4))) ))
+}
+
+# 1. The pinned Rune workspace requires Rust 1.99.
+cd "$REPO_ROOT"
 if ! command -v cargo >/dev/null 2>&1; then
   log "Installing Rust stable toolchain via rustup..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -30,13 +41,22 @@ if ! command -v cargo >/dev/null 2>&1; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-if command -v rustup >/dev/null 2>&1; then
-  RUSTC_MINOR="$(rustc --version | sed -n 's/^rustc 1\.\([0-9]*\)\..*/\1/p')"
-  if [[ -n "$RUSTC_MINOR" && "$RUSTC_MINOR" -lt 85 ]]; then
-    log "Updating Rust toolchain (found 1.${RUSTC_MINOR}, Rust 2024 edition requires >= 1.85)..."
+rust_version() {
+  rustc --version 2>/dev/null | awk '{print $2}' || true
+}
+
+if ! version_at_least "$(rust_version)" 1 99 0; then
+  if command -v rustup >/dev/null 2>&1; then
+    log "Updating stable for Rune (requires Rust >= 1.99)..."
     rustup update stable
   fi
+  if ! version_at_least "$(rust_version)" 1 99 0; then
+    warn "Rune requires Rust >= 1.99. Install or select a compatible compiler and check PATH and rustup overrides."
+    exit 1
+  fi
+fi
 
+if command -v rustup >/dev/null 2>&1; then
   INSTALLED_COMPONENTS="$(rustup component list --installed)"
   for component in rustfmt clippy; do
     if ! grep -Eq "^${component}(-|$)" <<<"$INSTALLED_COMPONENTS"; then
@@ -106,7 +126,11 @@ fi
 # 5. Cloudflare Worker dependencies & generated Wrangler types
 CF_DIR="$REPO_ROOT/cloudflare"
 if [[ -f "$CF_DIR/package.json" ]]; then
-  if command -v npm >/dev/null 2>&1; then
+  # Wrangler's minimum Node version is recorded in cloudflare/package-lock.json.
+  NODE_VERSION="$(node --version 2>/dev/null || true)"
+  if ! version_at_least "${NODE_VERSION#v}" 22 19 0; then
+    warn "Wrangler requires Node.js >= 22.19.0 (found ${NODE_VERSION:-none}). Skipping cloudflare/ setup."
+  elif command -v npm >/dev/null 2>&1; then
     if [[ -f "$CF_DIR/package-lock.json" ]]; then
       LOCK_STAMP="$CF_DIR/node_modules/.anyset-lock-sha256"
       if command -v sha256sum >/dev/null 2>&1; then
