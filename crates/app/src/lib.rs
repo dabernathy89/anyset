@@ -2,6 +2,7 @@
 
 mod app;
 mod assets;
+mod custom_workouts;
 mod seed;
 mod theme;
 mod ui;

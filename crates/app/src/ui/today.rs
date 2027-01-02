@@ -858,7 +858,10 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 text(format!(
                     "{} · Block {cur_blk} of {total_blk} · {logged_count} {sets_word} logged",
-                    split_label(active.split_kind)
+                    active
+                        .custom_workout_name
+                        .as_deref()
+                        .unwrap_or_else(|| split_label(active.split_kind))
                 ))
                 .font(sans(15.0, 700.0))
                 .color(Color::srgb(TEXT_PRIMARY))
@@ -941,27 +944,71 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     scroll_body = scroll_body
         .child(gauges)
         .child(
-            text(if s.active.is_some() {
-                "NEXT PLAN"
-            } else {
-                "TODAY'S PLAN"
-            })
-            .key("today_plan_heading")
-            .font(mono(12.0, 700.0))
-            .color(Color::srgb(TEXT_SECONDARY)),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(if s.active.is_some() {
+                        "NEXT PLAN"
+                    } else {
+                        "TODAY'S PLAN"
+                    })
+                    .key("today_plan_heading")
+                    .font(mono(12.0, 700.0))
+                    .color(Color::srgb(TEXT_SECONDARY)),
+                )
+                .child(
+                    keycap(
+                        "today_custom_workouts_btn",
+                        if s.custom_workouts.is_empty() {
+                            "Saved Workouts".to_string()
+                        } else {
+                            format!("Saved ({})", s.custom_workouts.len())
+                        },
+                        false,
+                        36.0,
+                    )
+                    .px(10.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.open_custom_workouts_library(tx);
+                    }),
+                ),
         )
         .child(plan_rows.key("today_plan_rows"))
         .child(
-            keycap(
-                "today_add_exercise_btn",
-                "+ Add Exercise to Plan",
-                false,
-                48.0,
-            )
-            .w_full()
-            .on_press(|st: &mut State, tx: &mut Tx| {
-                st.open_add_exercise_picker(AddExerciseTarget::TodayPlan, tx);
-            }),
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    keycap(
+                        "today_add_exercise_btn",
+                        "+ Add Exercise",
+                        false,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .on_press(|st: &mut State, tx: &mut Tx| {
+                        st.open_add_exercise_picker(AddExerciseTarget::TodayPlan, tx);
+                    }),
+                )
+                .child(
+                    keycap(
+                        "today_customize_plan_btn",
+                        "Customize Plan",
+                        false,
+                        48.0,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        st.open_custom_builder_from_today_plan(now_ms, tx);
+                    }),
+                ),
         )
         .child(toggles.key("today_toggles"));
 

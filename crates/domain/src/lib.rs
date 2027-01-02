@@ -640,6 +640,13 @@ impl MuscleTarget {
     }
 }
 
+/// Sentinel `location_id` for workouts executed with no bound gym location (unconstrained mode).
+pub const UNCONSTRAINED_LOCATION_ID: &str = "none";
+
+pub fn is_unconstrained_location(location_id: &str) -> bool {
+    location_id.is_empty() || location_id == UNCONSTRAINED_LOCATION_ID
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitKind {
@@ -651,6 +658,7 @@ pub enum SplitKind {
     ArmsDelts,
     ChestBack,
     Conditioning,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +747,8 @@ impl PreSetWarmupMode {
 pub struct WorkoutSession {
     pub id: String,
     pub location_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub target_duration_min: u16,
@@ -749,6 +759,81 @@ pub struct WorkoutSession {
     pub include_cardio: bool,
     pub include_stretch: bool,
     pub status: String,
+}
+
+/// Location binding strategy for a reusable custom workout template.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CustomWorkoutLocation {
+    /// Use whichever gym is currently selected on Today when the workout starts.
+    #[default]
+    ActiveLocation,
+    /// Pin to a specific gym location (uses that gym's caps & gear without changing Today's gym).
+    FixedLocation { location_id: String },
+    /// No location assigned — run unconstrained with exact targets and no gym weight caps.
+    NoLocation,
+}
+
+/// One exercise slot inside a `CustomWorkoutBlock` (1 slot normally, 2 slots for Supersets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomWorkoutSlot {
+    pub exercise_id: String,
+    /// Optional explicit target load in **canonical total lb** (2× per-hand for dumbbell pairs;
+    /// effective resistance for cable stacks). When `None`, Anyset prescribes from history & gym.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_weight_lb: Option<f32>,
+    /// Optional rep range floor override. When `None`, uses exercise defaults (or cap adaptation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reps_min: Option<u16>,
+    /// Optional rep range ceiling override. When `None`, uses exercise defaults (or cap adaptation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_reps_max: Option<u16>,
+    /// Optional RIR override. When `None`, uses user's default target RIR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_rir: Option<f32>,
+}
+
+/// One block inside a `CustomWorkout` template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomWorkoutBlock {
+    pub id: String,
+    pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_label: Option<String>,
+    pub slots: Vec<CustomWorkoutSlot>,
+    pub sets: u8,
+    pub rest_between_sets_sec: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_time_cap_sec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_interval_sec: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra_set_rest_sec: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo_cue: Option<String>,
+}
+
+/// A user-authored reusable custom workout template.
+///
+/// Note: `last_used_at` is intentionally local-only (not serialized into synced payloads) so
+/// launching a template on one device never overwrites a template edit made on another device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomWorkout {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub location: CustomWorkoutLocation,
+    #[serde(default)]
+    pub include_warmup: bool,
+    #[serde(default)]
+    pub include_stretch: bool,
+    pub blocks: Vec<CustomWorkoutBlock>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing)]
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -705,6 +705,7 @@ pub fn build_history_import_batch(
                         .location_id
                         .clone()
                         .unwrap_or_else(|| default_location_id.to_string()),
+                    name: (!sess.name.trim().is_empty()).then(|| sess.name.clone()),
                     started_at: sess.started_at,
                     ended_at: Some(sess.ended_at),
                     target_duration_min: dur_min,

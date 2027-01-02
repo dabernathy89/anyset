@@ -174,7 +174,7 @@ fn muscle_matches_split(m: MuscleGroup, split: SplitKind) -> bool {
             m,
             MuscleGroup::Chest | MuscleGroup::Lats | MuscleGroup::UpperBack | MuscleGroup::Traps
         ),
-        SplitKind::Conditioning => true,
+        SplitKind::Conditioning | SplitKind::Custom => true,
     }
 }
 
@@ -199,6 +199,7 @@ fn split_short_name(split: SplitKind) -> &'static str {
         SplitKind::ArmsDelts => "Arms & Delts",
         SplitKind::ChestBack => "Chest & Back",
         SplitKind::Conditioning => "Conditioning",
+        SplitKind::Custom => "Custom",
     }
 }
 
@@ -277,6 +278,9 @@ pub fn build_reason_summary(
 
     if chosen == SplitKind::Conditioning {
         return "Conditioning instead · Aerobic & station focus today".to_string();
+    }
+    if chosen == SplitKind::Custom {
+        return "Custom workout · Built to your specification".to_string();
     }
 
     let mut tired: Vec<_> = recovery
@@ -530,6 +534,42 @@ fn conditioning_mode_for(ex: &ExerciseSpec) -> ExecutionMode {
         ExecutionMode::Interval
     } else {
         ExecutionMode::ForTime
+    }
+}
+
+/// Accurate duration estimate (in minutes) for a materialized `PlannedBlock`, using explicit
+/// time caps for `EMOM`/`AMRAP`/`ForTime` and work+rest intervals for `Interval` blocks.
+pub fn estimate_block_min(block: &PlannedBlock) -> f32 {
+    match block.execution_mode {
+        ExecutionMode::Emom | ExecutionMode::Amrap => {
+            if let Some(cap) = block.block_time_cap_sec {
+                (cap as f32) / 60.0 + 0.5
+            } else {
+                (block.sets.max(1) as f32) + 0.5
+            }
+        }
+        ExecutionMode::ForTime => {
+            if let Some(cap) = block.block_time_cap_sec {
+                (cap as f32) / 60.0 + 0.5
+            } else {
+                estimate_block_min_for_mode(
+                    block.execution_mode,
+                    block.sets,
+                    block.exercises.len().max(1),
+                    block.rest_between_sets_sec,
+                )
+            }
+        }
+        ExecutionMode::Interval => {
+            let work = block.work_interval_sec.unwrap_or(60) as f32;
+            (block.sets.max(1) as f32) * (work + block.rest_between_sets_sec as f32) / 60.0 + 0.75
+        }
+        _ => estimate_block_min_for_mode(
+            block.execution_mode,
+            block.sets,
+            block.exercises.len().max(1),
+            block.rest_between_sets_sec,
+        ),
     }
 }
 
@@ -1744,7 +1784,7 @@ pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> Planned
     }
 }
 
-fn select_warmup_mobility_drills(
+pub(crate) fn select_warmup_mobility_drills(
     catalog: &ExerciseCatalog,
     trained_primary_muscles: &[MuscleGroup],
     location_equipment: &[LocationEquipment],
@@ -2044,6 +2084,60 @@ pub fn rank_similar_swaps(
     bypass_reacclimation: bool,
     limit: usize,
 ) -> Vec<SwapCandidate> {
+    rank_similar_swaps_inner(
+        catalog,
+        current,
+        current_is_capped,
+        Some(location_equipment),
+        history,
+        target_rir,
+        exercise_preferences,
+        now_epoch_sec,
+        bypass_reacclimation,
+        limit,
+    )
+}
+
+/// Ranks biomechanically similar exercises across the full catalog without filtering by location
+/// equipment (used in `NoLocation` custom workouts).
+#[allow(clippy::too_many_arguments)]
+pub fn rank_similar_swaps_unconstrained(
+    catalog: &ExerciseCatalog,
+    current: &ExerciseSpec,
+    history: &[WorkoutSet],
+    target_rir: f32,
+    exercise_preferences: &HashMap<String, ExercisePreference>,
+    now_epoch_sec: i64,
+    bypass_reacclimation: bool,
+    limit: usize,
+) -> Vec<SwapCandidate> {
+    rank_similar_swaps_inner(
+        catalog,
+        current,
+        false,
+        None,
+        history,
+        target_rir,
+        exercise_preferences,
+        now_epoch_sec,
+        bypass_reacclimation,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_similar_swaps_inner(
+    catalog: &ExerciseCatalog,
+    current: &ExerciseSpec,
+    current_is_capped: bool,
+    location_equipment: Option<&[LocationEquipment]>,
+    history: &[WorkoutSet],
+    target_rir: f32,
+    exercise_preferences: &HashMap<String, ExercisePreference>,
+    now_epoch_sec: i64,
+    bypass_reacclimation: bool,
+    limit: usize,
+) -> Vec<SwapCandidate> {
     let cur_primary: HashSet<MuscleGroup> = current.primary_muscles().collect();
     let mut regular = Vec::new();
     let mut excluded = Vec::new();
@@ -2052,8 +2146,10 @@ pub fn rank_similar_swaps(
         if cand.id == current.id || cand.category != current.category {
             continue;
         }
-        if !exercise_available(cand, location_equipment) {
-            continue;
+        if let Some(eq_list) = location_equipment {
+            if !exercise_available(cand, eq_list) {
+                continue;
+            }
         }
         let cand_primary: HashSet<MuscleGroup> = cand.primary_muscles().collect();
         let overlap = if cur_primary.is_empty() {
@@ -2064,15 +2160,25 @@ pub fn rank_similar_swaps(
         if overlap < 0.5 {
             continue;
         }
-        let prescribed = prescribe_for_history(
-            catalog,
-            cand,
-            location_equipment,
-            history,
-            target_rir,
-            now_epoch_sec,
-            bypass_reacclimation,
-        );
+        let prescribed = match location_equipment {
+            Some(eq_list) => prescribe_for_history(
+                catalog,
+                cand,
+                eq_list,
+                history,
+                target_rir,
+                now_epoch_sec,
+                bypass_reacclimation,
+            ),
+            None => crate::custom::prescribe_unconstrained_for_history(
+                cand,
+                history,
+                target_rir,
+                now_epoch_sec,
+                bypass_reacclimation,
+                5.0,
+            ),
+        };
         let avoids_cap = current_is_capped && prescribed.cap_adaptation.is_none();
         let item = SwapCandidate {
             exercise_id: cand.id.clone(),

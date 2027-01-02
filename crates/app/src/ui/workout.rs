@@ -1702,30 +1702,28 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         );
     }
 
-    let title_col = if blk.role == BlockRole::PlyoPrimer {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text("PLYO PRIMER")
-                    .font(mono(11.0, 700.0))
-                    .color(Color::srgb(SOLAR_YELLOW)),
-            )
-            .child(
-                text(ex_name)
-                    .font(sans(22.0, 700.0))
-                    .color(Color::srgb(TEXT_PRIMARY))
-                    .wrap(),
-            )
-    } else {
-        col().grow(1.0).min_w(0.0).child(
-            text(ex_name)
-                .font(sans(22.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY))
+    let mut title_col = col().grow(1.0).min_w(0.0).gap(2.0);
+    if blk.role == BlockRole::PlyoPrimer {
+        title_col = title_col.child(
+            text("PLYO PRIMER")
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(SOLAR_YELLOW)),
+        );
+    } else if slot.is_location_override {
+        title_col = title_col.child(
+            text("OVERRIDE · MISSING GEAR (TAP SWAP TO SUBSTITUTE)")
+                .key("active_override_badge")
+                .font(mono(10.0, 700.0))
+                .color(Color::srgb(SAFETY_ORANGE))
                 .wrap(),
-        )
-    };
+        );
+    }
+    title_col = title_col.child(
+        text(ex_name)
+            .font(sans(22.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY))
+            .wrap(),
+    );
 
     let header = row()
         .w_full()
@@ -2870,9 +2868,16 @@ pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
                 .color(Color::srgb(STATE_READY)),
         )
         .child(
-            text(split_label(active.split_kind).to_uppercase())
-                .font(sans(26.0, 700.0))
-                .color(Color::srgb(TEXT_PRIMARY)),
+            text(
+                active
+                    .custom_workout_name
+                    .as_deref()
+                    .unwrap_or_else(|| split_label(active.split_kind))
+                    .to_uppercase(),
+            )
+            .font(sans(26.0, 700.0))
+            .color(Color::srgb(TEXT_PRIMARY))
+            .wrap(),
         )
         .child(
             recessed_well().px(14.0).py(16.0).child(
@@ -2937,9 +2942,27 @@ pub fn summary_screen(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         )
         .child(
-            keycap("share_openset_btn", "SHARE OPENSET v1 JSON", false, 52.0)
+            row()
                 .w_full()
-                .on_press(|st: &mut State, tx: &mut Tx| st.share_openset_json("share_openset_btn", tx)),
+                .gap(8.0)
+                .child(
+                    keycap("summary_save_custom_btn", "SAVE AS CUSTOM", false, 52.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            st.open_custom_builder_from_summary(now_ms, tx);
+                        }),
+                )
+                .child(
+                    keycap("share_openset_btn", "SHARE OPENSET", false, 52.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .on_press(|st: &mut State, tx: &mut Tx| {
+                            st.share_openset_json("share_openset_btn", tx)
+                        }),
+                ),
         )
         .child(
             primary_cta("summary_done_btn", "DONE — BACK TO TODAY", false)
