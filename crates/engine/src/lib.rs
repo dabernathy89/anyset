@@ -2,6 +2,7 @@
 //! RIR/RPE double progression, equipment weight-cap adaptation ladder,
 //! and similar-exercise swap ranking.
 
+mod conditioning;
 pub mod custom;
 pub mod planner;
 pub mod prescription;
@@ -3428,5 +3429,164 @@ mod tests {
         let set = mk_completed_set("b", "bench-press", 24.0 * step, 8, 2.0, 1_800_000_000);
         assert!(retune_starting_guess(&mut slot, bench, &[], &set, step));
         assert!((slot.display_setting_lb - 24.0 * step).abs() < 0.01);
+    }
+
+    /// A plan request with every optional block turned off.
+    fn plain_request<'a>(
+        eq: &'a [LocationEquipment],
+        history: &'a [WorkoutSet],
+        recovery: &'a RecoverySnapshot,
+        prefs: &'a HashMap<String, ExercisePreference>,
+        split: SplitKind,
+        minutes: u16,
+        now: i64,
+    ) -> PlanRequest<'a> {
+        PlanRequest {
+            location_equipment: eq,
+            history,
+            recovery,
+            target_duration_min: minutes,
+            split_override: Some(split),
+            include_warmup: false,
+            include_pre_set_warmups: false,
+            pre_set_warmup_mode: PreSetWarmupMode::SmartPerLift,
+            include_plyo: false,
+            include_cardio: false,
+            include_stretch: false,
+            allow_supersets: true,
+            default_target_rir: 2.0,
+            rest_duration_scale: 1.0,
+            exercise_preferences: prefs,
+            include_advanced_lifts: false,
+            show_high_rep_tempo_cues: true,
+            bypass_reacclimation: false,
+            now_epoch_sec: now,
+        }
+    }
+
+    fn standard_targets(now: i64) -> Vec<MuscleTarget> {
+        MuscleGroup::ALL.iter().map(|&m| MuscleTarget::standard(m, now)).collect()
+    }
+
+    fn full_gym_with_stations() -> Vec<LocationEquipment> {
+        let mut eq = commercial_gym_equipment();
+        let template = eq.last().unwrap().clone();
+        for id in [
+            "treadmill", "rower", "ski_erg", "air_bike", "sled_turf", "sandbag", "wall_ball",
+            "plyo_box", "kettlebells", "accessories",
+        ] {
+            eq.push(LocationEquipment { equipment_id: id.into(), ..template.clone() });
+        }
+        eq
+    }
+
+    #[test]
+    fn conditioning_days_use_curated_stations_with_an_engine_and_rotate() {
+        let cat = load_real_catalog();
+        let eq = full_gym_with_stations();
+        let start = 1_700_000_000i64;
+        let targets = standard_targets(start);
+        let prefs = HashMap::new();
+        for minutes in [30u16, 45, 60] {
+            let mut history: Vec<WorkoutSet> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for session in 0..24i64 {
+                let now = start + session * 3 * 86_400;
+                let rec = compute_recovery(&cat, &targets, &history, now);
+                let req =
+                    plain_request(&eq, &history, &rec, &prefs, SplitKind::Conditioning, minutes, now);
+                let plan = plan_workout(&cat, &req);
+                assert!(
+                    plan.estimated_duration_min.abs_diff(minutes) <= 7,
+                    "{minutes} min request planned at {}",
+                    plan.estimated_duration_min
+                );
+                let ids: Vec<String> =
+                    plan.blocks.iter().map(|b| b.exercises[0].exercise_id.clone()).collect();
+                assert!(ids.len() >= 2, "{ids:?}");
+                assert!(
+                    ids.iter().any(|id| {
+                        let eq = &cat.get(id).unwrap().primary_equipment;
+                        matches!(eq.as_str(), "treadmill" | "rower" | "ski_erg" | "air_bike")
+                    }),
+                    "no run or erg in {ids:?}"
+                );
+                for (b, id) in plan.blocks.iter().zip(&ids) {
+                    let ex = cat.get(id).unwrap();
+                    assert!(crate::conditioning::station_kind(&cat, ex).is_some(), "{id} is not a station");
+                    let mut set =
+                        mk_completed_set(&format!("{session}-{id}"), id, 0.0, 1, 2.0, now);
+                    set.set_kind = SetKind::Station;
+                    set.actual_duration_sec = Some(60.0);
+                    history.extend(std::iter::repeat_n(set, b.sets as usize));
+                }
+                seen.extend(ids);
+            }
+            for id in [
+                "treadmill-running", "rowing-machine", "ski-erg", "air-bike", "sled-push",
+                "sled-row", "sandbag-carry", "dumbbell-farmers-walk", "wall-ball", "walking-lunge",
+                "burpees", "box-jump", "jump-rope", "battle-ropes", "mountain-climbers",
+            ] {
+                assert!(seen.contains(id), "{id} never appeared in {minutes} min workouts: {seen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn conditioning_runs_outside_when_the_treadmill_is_excluded() {
+        let cat = load_real_catalog();
+        let eq = full_gym_with_stations();
+        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000);
+        let runs = |id: &str, pref| {
+            let prefs: HashMap<_, _> = [(id.to_string(), pref)].into();
+            let plan = plan_workout(
+                &cat,
+                &plain_request(&eq, &[], &rec, &prefs, SplitKind::Conditioning, 60, 1_800_000_000),
+            );
+            plan.blocks
+                .iter()
+                .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.clone()))
+                .filter(|id| id.ends_with("running"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs("treadmill-running", ExercisePreference::Excluded), ["running"]);
+        assert_eq!(runs("running", ExercisePreference::Favorite), ["running"]);
+        assert_eq!(runs("running", ExercisePreference::Disliked), ["treadmill-running"]);
+    }
+
+    #[test]
+    fn short_conditioning_days_fit_their_warmup_and_stretch() {
+        let cat = load_real_catalog();
+        let eq = full_gym_with_stations();
+        let prefs = HashMap::new();
+        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_800_000_000);
+        let mut req =
+            plain_request(&eq, &[], &rec, &prefs, SplitKind::Conditioning, 20, 1_800_000_000);
+        (req.include_warmup, req.include_stretch) = (true, true);
+        let plan = plan_workout(&cat, &req);
+        assert!(plan.estimated_duration_min <= 23, "{}", plan.estimated_duration_min);
+    }
+
+    #[test]
+    fn favorite_stations_stay_off_lifting_days() {
+        let cat = load_real_catalog();
+        let eq = full_gym_with_stations();
+        let now = 1_700_000_000i64;
+        let rec = compute_recovery(&cat, &standard_targets(now), &[], now);
+        let favorites = ["sled-push", "sled-row", "wall-ball", "sandbag-carry"];
+        let prefs: HashMap<String, ExercisePreference> =
+            favorites.iter().map(|id| (id.to_string(), ExercisePreference::Favorite)).collect();
+        let ids = |split| -> Vec<String> {
+            plan_workout(&cat, &plain_request(&eq, &[], &rec, &prefs, split, 75, now))
+                .blocks
+                .iter()
+                .flat_map(|b| b.exercises.iter().map(|e| e.exercise_id.clone()))
+                .collect()
+        };
+        for split in [SplitKind::Lower, SplitKind::FullBody, SplitKind::Upper, SplitKind::Pull] {
+            let picked = ids(split);
+            assert!(!picked.iter().any(|id| favorites.contains(&id.as_str())), "{picked:?}");
+        }
+        assert!(ids(SplitKind::Conditioning).iter().any(|id| favorites.contains(&id.as_str())));
     }
 }
