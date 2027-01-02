@@ -2,12 +2,15 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_bundled_catalog)");
+    println!("cargo::rustc-check-cfg=cfg(has_bundled_catalog_json)");
     println!("cargo::rustc-check-cfg=cfg(has_bundled_repdb_assets)");
+    println!("cargo::rustc-check-cfg=cfg(has_web_repdb_keys)");
     println!("cargo:rerun-if-env-changed=ANYSET_DEFAULT_API_URL");
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.join("../..");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let is_wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
 
     // Optional gitignored local build config (e.g. ANYSET_DEFAULT_API_URL=https://anyset-api.example.com)
     let local_env = repo_root.join("anyset.local.env");
@@ -25,6 +28,28 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=ANYSET_DEFAULT_API_URL={default_api_url}");
+
+    if is_wasm {
+        // Optional compiled 708-exercise RepDB JSON seed for zero-SQLite wasm32 PWA builds.
+        // Skip embedding the 22 MiB RepDB WebP blobs into app_bg.wasm; instead emit a compact
+        // sorted key list so the PWA fetches `./images/{flat,equipment}/*.webp` lazily on demand.
+        let json_src = repo_root.join("data/generated/catalog.json");
+        println!("cargo:rerun-if-changed={}", json_src.display());
+        if json_src.exists() {
+            let dst = out_dir.join("catalog.json");
+            std::fs::copy(&json_src, &dst).expect("copy catalog.json into OUT_DIR");
+            println!("cargo:rustc-cfg=has_bundled_catalog_json");
+        }
+        let repdb_images_dir = repo_root.join("data/sources/repdb/images");
+        println!("cargo:rerun-if-changed={}", repdb_images_dir.display());
+        let keys = collect_repdb_webp_keys(&repdb_images_dir);
+        if !keys.is_empty() {
+            let dst = out_dir.join("repdb_asset_keys.txt");
+            std::fs::write(&dst, keys.join("\n")).expect("write repdb_asset_keys.txt into OUT_DIR");
+            println!("cargo:rustc-cfg=has_web_repdb_keys");
+        }
+        return;
+    }
 
     // Optional compiled 708-exercise RepDB SQLite seed
     let seed_src = repo_root.join("data/generated/catalog.sqlite");
@@ -44,6 +69,36 @@ fn main() {
         std::fs::write(&dst, &packed).expect("write repdb_assets.pack into OUT_DIR");
         println!("cargo:rustc-cfg=has_bundled_repdb_assets");
     }
+}
+
+/// Collects sorted relative keys (`images/{equipment,flat}/*.webp`) for lazy URL fetching in wasm32 PWA builds.
+fn collect_repdb_webp_keys(images_root: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for subdir in ["equipment", "flat"] {
+        let dir = images_root.join(subdir);
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_webp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+            if !is_webp {
+                continue;
+            }
+            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                keys.push(format!("images/{subdir}/{file_name}"));
+            }
+        }
+    }
+    keys.sort();
+    keys
 }
 
 /// Packs local RepDB `.webp` files from `images/flat/` and `images/equipment/` into a compact,

@@ -6,6 +6,7 @@ version = 4
 name = "anyset-android-bridge"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "libc",
 ]
 
@@ -21,10 +22,13 @@ dependencies = [
  "anyset-storage",
  "anyset-sync",
  "anyset-vision-bridge",
+ "js-sys",
  "rune",
  "serde",
  "serde_json",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -80,6 +84,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "web-sys",
 ]
 
 [[package]]
@@ -88,10 +93,14 @@ version = "0.1.0"
 dependencies = [
  "anyset-domain",
  "anyset-storage",
+ "js-sys",
  "serde",
  "serde_json",
  "thiserror",
  "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -99,10 +108,14 @@ name = "anyset-vision-bridge"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "js-sys",
  "serde",
  "serde_json",
  "thiserror",
  "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -346,9 +359,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi",
  "rand_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1910,7 +1925,17 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2c75f4744a3b7d07c79642eee6187eadfda91debb219b8d95d535aff7db91e9"
+dependencies = [
+ "getrandom 0.4.4",
 ]
 
 [[package]]

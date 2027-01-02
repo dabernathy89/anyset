@@ -1,22 +1,36 @@
 //! Local-first SQLite persistence, atomic outbox queue, and idempotent remote op projection
 //! matching Cloudflare `UserLiftingDO` schema and payload contracts.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use anyset_domain::{
-    CapAdaptation, CustomWorkout, EquipmentConstraint, ExerciseBlock, ExercisePreference,
-    ExerciseSpec, ExecutionMode, Location, LocationEquipment, MuscleGroup, MuscleTarget, SetKind,
-    SplitKind, SyncOp, WorkoutSession, WorkoutSet,
+    ExerciseBlock, Location, LocationEquipment, MuscleTarget, SyncOp, WorkoutSession, WorkoutSet,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use anyset_domain::{
+    CapAdaptation, CustomWorkout, EquipmentConstraint, ExercisePreference, ExerciseSpec,
+    ExecutionMode, MuscleGroup, SetKind, SplitKind,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 /// Most ops the server returns per `/sync` response. A full page means there may be more to pull.
 pub const SYNC_PAGE_SIZE: usize = 500;
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod web_store;
+
+#[cfg(target_arch = "wasm32")]
+pub use web_store::LocalStore;
+
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("sqlite error: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("json error: {0}")]
@@ -32,6 +46,7 @@ impl StorageError {
     fn is_bad_op(&self) -> bool {
         match self {
             Self::Json(_) | Self::InvalidPayload { .. } => true,
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Sql(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation),
             Self::SyncStalled => false,
         }
@@ -54,11 +69,13 @@ pub struct ExerciseHistoryEntry {
     pub location_id: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct LocalStore {
     conn: Connection,
     client_id: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LocalStore {
     pub fn open(path: &Path, client_id: impl Into<String>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
@@ -1630,6 +1647,7 @@ impl LocalStore {
 
 /// Updates in place: `INSERT OR REPLACE` would delete the old row first, and that cascades to the
 /// gym's equipment.
+#[cfg(not(target_arch = "wasm32"))]
 const UPSERT_LOCATION_SQL: &str = "INSERT INTO locations (id, name, kind, is_default, updated_at)
      VALUES (?1, ?2, ?3, ?4, ?5)
      ON CONFLICT(id) DO UPDATE SET
@@ -1747,6 +1765,7 @@ fn enum_to_snake<T: serde::Serialize>(val: &T) -> Result<String, StorageError> {
     Ok(v.as_str().unwrap_or_default().to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn map_workout_session_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSession, rusqlite::Error> {
     let rec: String = row.get(5)?;
     let chosen: String = row.get(6)?;
@@ -1769,6 +1788,7 @@ fn map_workout_session_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSession, ru
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn map_workout_set_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSet, rusqlite::Error> {
     let kind_str: String = row.get(4)?;
     let set_kind = serde_json::from_str::<SetKind>(&format!("\"{kind_str}\""))
@@ -1800,6 +1820,7 @@ fn map_workout_set_row(row: &rusqlite::Row<'_>) -> Result<WorkoutSet, rusqlite::
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool, StorageError> {
     let p: serde_json::Value = serde_json::from_str(&op.payload_json)?;
     let req_str = |k: &str| -> Result<String, StorageError> {
@@ -2069,6 +2090,7 @@ fn project_remote_op(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<bool
 }
 
 /// Queues the current contents of one location row. Does nothing if the row is gone.
+#[cfg(not(target_arch = "wasm32"))]
 fn queue_location(
     tx: &rusqlite::Transaction<'_>,
     client_id: &str,
@@ -2087,6 +2109,7 @@ fn queue_location(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn map_location_row(row: &rusqlite::Row<'_>) -> Result<Location, rusqlite::Error> {
     Ok(Location {
         id: row.get(0)?,
@@ -2098,6 +2121,7 @@ fn map_location_row(row: &rusqlite::Row<'_>) -> Result<Location, rusqlite::Error
 }
 
 /// Workout tables whose rows can be deleted by `id`.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy)]
 enum DeletableRow {
     WorkoutSession,
@@ -2105,6 +2129,7 @@ enum DeletableRow {
     WorkoutSet,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DeletableRow {
     fn table(self) -> &'static str {
         match self {
@@ -2124,6 +2149,7 @@ impl DeletableRow {
 }
 
 /// Deletes one workout row and queues the delete for sync. Does nothing if the row is already gone.
+#[cfg(not(target_arch = "wasm32"))]
 fn delete_row_and_queue(
     tx: &rusqlite::Transaction<'_>,
     client_id: &str,
@@ -2148,6 +2174,7 @@ fn delete_row_and_queue(
 const SYNC_JOINED_KEY: &str = "sync_joined";
 const SYNC_TARGET_KEY: &str = "sync_target";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_ops(
     tx: &rusqlite::Transaction<'_>,
     ops: &[SyncOp],
@@ -2237,6 +2264,7 @@ fn apply_ops(
 
 /// Whether `op` is an upsert that loses to this device's newer copy of the same custom workout or
 /// exercise.
+#[cfg(not(target_arch = "wasm32"))]
 fn newer_local_row_exists(
     tx: &rusqlite::Transaction<'_>,
     op: &SyncOp,
@@ -2288,11 +2316,13 @@ fn row_key(
 }
 
 /// Rows with a local change that hasn't been sent yet.
+#[cfg(not(target_arch = "wasm32"))]
 struct PendingRows {
     upserts: HashSet<(String, String)>,
     deletes: HashSet<(String, String)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PendingRows {
     fn load(tx: &rusqlite::Transaction<'_>) -> Result<Self, StorageError> {
         let mut stmt = tx
@@ -2344,6 +2374,7 @@ impl PendingRows {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn insert_outbox(tx: &rusqlite::Transaction<'_>, op: &SyncOp) -> Result<(), rusqlite::Error> {
     tx.execute(
         "INSERT INTO local_outbox (op_id, client_id, entity_type, action, payload_json, created_at, synced)

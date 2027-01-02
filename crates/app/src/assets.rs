@@ -22,6 +22,24 @@ const BUNDLED_REPDB_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/repd
 #[cfg(not(has_bundled_repdb_assets))]
 const BUNDLED_REPDB_PACK: &[u8] = &[];
 
+#[cfg(all(target_arch = "wasm32", has_web_repdb_keys))]
+const BUNDLED_WEB_ASSET_KEYS: &str = include_str!(concat!(env!("OUT_DIR"), "/repdb_asset_keys.txt"));
+
+#[cfg(target_arch = "wasm32")]
+fn has_web_asset_key(target: &str) -> bool {
+    #[cfg(has_web_repdb_keys)]
+    {
+        static KEYS: OnceLock<Vec<&'static str>> = OnceLock::new();
+        let list = KEYS.get_or_init(|| BUNDLED_WEB_ASSET_KEYS.lines().collect());
+        list.binary_search(&target).is_ok()
+    }
+    #[cfg(not(has_web_repdb_keys))]
+    {
+        let _ = target;
+        false
+    }
+}
+
 /// Zero-copy reader for the build-time packed RepDB WebP binary archive (`ASRP` v1).
 #[derive(Clone, Copy, Debug)]
 pub struct AssetPack {
@@ -250,6 +268,19 @@ impl AssetLoader {
         self.load_packed_scaled(key, size_pt, scale)
     }
 
+    fn has_asset(&self, key: &str) -> bool {
+        if self.pack.get(key).is_some() {
+            return true;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if has_web_asset_key(key) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn resolve_exercise_start_key(
         &self,
         spec: Option<&ExerciseSpec>,
@@ -257,7 +288,7 @@ impl AssetLoader {
     ) -> Option<String> {
         if let Some(raw) = spec.and_then(|s| s.image_start.as_deref()) {
             let norm = normalize_flat_key(raw);
-            if self.pack.get(&norm).is_some() {
+            if self.has_asset(&norm) {
                 return Some(norm);
             }
         }
@@ -267,7 +298,7 @@ impl AssetLoader {
             format!("images/flat/{mapped}-start.webp"),
             format!("images/flat/{mapped}-main.webp"),
         ] {
-            if self.pack.get(&candidate).is_some() {
+            if self.has_asset(&candidate) {
                 return Some(candidate);
             }
         }
@@ -281,21 +312,20 @@ impl AssetLoader {
     ) -> Option<String> {
         if let Some(raw) = spec.and_then(|s| s.image_peak.as_deref()) {
             let norm = normalize_flat_key(raw);
-            if self.pack.get(&norm).is_some() {
+            if self.has_asset(&norm) {
                 return Some(norm);
             }
         }
         let slug = spec.map(|s| s.id.as_str()).unwrap_or(fallback_id);
         let mapped = exercise_slug_alias(slug);
         let candidate = format!("images/flat/{mapped}-peak.webp");
-        if self.pack.get(&candidate).is_some() {
+        if self.has_asset(&candidate) {
             return Some(candidate);
         }
         None
     }
 
     fn load_packed_scaled(&self, key: &str, size_pt: f32, scale: f32) -> Option<Image> {
-        let bytes = self.pack.get(key)?;
         let safe_scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -314,9 +344,22 @@ impl AssetLoader {
             }
         }
 
-        let img = self
-            .image_cache
-            .load_scaled(bytes, target_px as f32, 1.0);
+        let img = if let Some(bytes) = self.pack.get(key) {
+            self.image_cache.load_scaled(bytes, target_px as f32, 1.0)
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if !has_web_asset_key(key) {
+                    return None;
+                }
+                self.image_cache
+                    .url(&format!("./{key}"), safe_pt, safe_scale)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return None;
+            }
+        };
 
         if let Ok(mut guard) = self.decoded.lock() {
             guard.insert(key.to_string(), target_px, img.clone());

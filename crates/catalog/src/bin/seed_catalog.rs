@@ -31,18 +31,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let catalog = ExerciseCatalog::from_files(&repdb_path, Some(&enrichment_path))?;
     catalog.write_sqlite(&out_path)?;
+    let json_path = out_path.with_extension("json");
+    let specs_json = catalog.to_specs_json()?;
+    std::fs::write(&json_path, &specs_json)?;
     let elapsed_ms = t0.elapsed().as_millis();
 
     let t1 = Instant::now();
     let verified = ExerciseCatalog::from_sqlite(&out_path)?;
+    let verified_json = ExerciseCatalog::from_specs_json(&specs_json)?;
+    assert_eq!(verified.len(), verified_json.len());
     let reload_ms = t1.elapsed().as_millis();
     let size_kb = std::fs::metadata(&out_path)?.len() / 1024;
+    let json_kb = std::fs::metadata(&json_path)?.len() / 1024;
 
     println!(
-        "Built {} ({} exercises, {} KiB) in {} ms; verified reload in {} ms.",
+        "Built {} ({} exercises, {} KiB) and {} ({} KiB) in {} ms; verified reload in {} ms.",
         out_path.display(),
         verified.len(),
         size_kb,
+        json_path.display(),
+        json_kb,
         elapsed_ms,
         reload_ms
     );

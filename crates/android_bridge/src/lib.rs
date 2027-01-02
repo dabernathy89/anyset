@@ -106,7 +106,20 @@ pub fn system_local_utc_offset_sec(unix_sec: i64) -> i32 {
 }
 
 /// Returns the local timezone offset from UTC in seconds at `unix_sec`.
-#[cfg(not(unix))]
+#[cfg(target_arch = "wasm32")]
+pub fn system_local_utc_offset_sec(unix_sec: i64) -> i32 {
+    let ms = (unix_sec as f64) * 1000.0;
+    let date = js_sys::Date::new(&js_sys::wasm_bindgen::JsValue::from_f64(ms));
+    let offset_min = date.get_timezone_offset();
+    if offset_min.is_finite() {
+        -(offset_min as i32) * 60
+    } else {
+        0
+    }
+}
+
+/// Returns the local timezone offset from UTC in seconds at `unix_sec`.
+#[cfg(not(any(unix, target_arch = "wasm32")))]
 pub fn system_local_utc_offset_sec(_unix_sec: i64) -> i32 {
     0
 }

@@ -3,9 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyset_android_bridge::{
     PlatformBridge, PlatformTimerAction, RestAlertMode, TimerKind, TimerNotificationSpec,
@@ -694,18 +698,33 @@ pub struct State {
 const EXERCISE_HISTORY_LIMIT: usize = 20_000;
 
 fn system_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(1_798_500_000_000)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ms = js_sys::Date::now();
+        if ms.is_finite() && ms > 0.0 {
+            ms as i64
+        } else {
+            1_798_500_000_000
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_798_500_000_000)
+    }
 }
 
 /// Sync client id stamped on ops recorded by this install.
+#[cfg(target_arch = "wasm32")]
+const PRIMARY_CLIENT_ID: &str = "web-primary";
 #[cfg(target_os = "ios")]
 const PRIMARY_CLIENT_ID: &str = "ios-primary";
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
 const PRIMARY_CLIENT_ID: &str = "android-primary";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_db_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ANYSET_DB_PATH") {
         return Some(PathBuf::from(p));
@@ -737,6 +756,7 @@ fn default_db_path() -> Option<PathBuf> {
 
 /// Database path shown in Settings. The iOS sandbox container prefix is long and meaningless to
 /// the user, so it is dropped there.
+#[cfg(not(target_arch = "wasm32"))]
 fn db_display_path(path: &Path) -> &Path {
     #[cfg(target_os = "ios")]
     if let Some(relative) =
@@ -750,20 +770,36 @@ fn db_display_path(path: &Path) -> &Path {
 impl State {
     pub fn new_live() -> Self {
         let now_ms = system_now_ms();
-        let (store, db_label) = match default_db_path() {
-            Some(p) => match LocalStore::open(&p, PRIMARY_CLIENT_ID) {
-                Ok(s) => (s, format!("SQLite ({})", db_display_path(&p).display())),
-                Err(_) => (
+        #[cfg(target_arch = "wasm32")]
+        {
+            let store = LocalStore::open(Path::new("anyset:store:v1"), PRIMARY_CLIENT_ID)
+                .unwrap_or_else(|_| {
+                    LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("web store")
+                });
+            return Self::from_store_with_label(
+                load_catalog(),
+                store,
+                now_ms,
+                "Browser Storage (Offline PWA)".into(),
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (store, db_label) = match default_db_path() {
+                Some(p) => match LocalStore::open(&p, PRIMARY_CLIENT_ID) {
+                    Ok(s) => (s, format!("SQLite ({})", db_display_path(&p).display())),
+                    Err(_) => (
+                        LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
+                        "In-memory fallback".into(),
+                    ),
+                },
+                None => (
                     LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
                     "In-memory fallback".into(),
                 ),
-            },
-            None => (
-                LocalStore::open_in_memory(PRIMARY_CLIENT_ID).expect("sqlite memory"),
-                "In-memory fallback".into(),
-            ),
-        };
-        Self::from_store_with_label(load_catalog(), store, now_ms, db_label)
+            };
+            Self::from_store_with_label(load_catalog(), store, now_ms, db_label)
+        }
     }
 
     pub fn new_in_memory(now_ms: i64) -> Self {
@@ -1764,6 +1800,7 @@ impl State {
         self.vision_state = VisionScanState::Scanning { frame_count };
         self.vision_rx = Some(receiver);
 
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let mut frames = Vec::new();
             let mut err_out = None;
@@ -1796,6 +1833,46 @@ impl State {
                 w();
             }
         });
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut frames = Vec::new();
+            let mut err_out = None;
+            for h in handles {
+                let mime_hint = h.mime().map(str::to_string);
+                match h.read_bytes() {
+                    Ok(bytes) => match encode_frame_bytes(&bytes, mime_hint.as_deref()) {
+                        Ok(f) => frames.push(f),
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        err_out = Some(VisionError::Transport(e.to_string()));
+                        break;
+                    }
+                }
+            }
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match err_out {
+                    Some(e) => Err(e),
+                    None => {
+                        client
+                            .scan_gym_async(&VisionScanRequest {
+                                location_id,
+                                frames,
+                                store_for_eval,
+                            })
+                            .await
+                    }
+                };
+                let _ = sender.send(result);
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
     }
 
     pub fn load_vision_review(&mut self, resp: VisionScanResponse) {
@@ -1934,8 +2011,18 @@ impl State {
         self.sync_status = SyncStatus::Syncing;
         self.sync_rx = Some(receiver);
 
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let result = client.post_sync_with_backoff(&req, 3);
+            let _ = sender.send(SyncJobOutcome { sent_ids, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = client.post_sync_with_backoff_async(&req, 3).await;
             let _ = sender.send(SyncJobOutcome { sent_ids, result });
             if let Some(w) = waker {
                 w();
@@ -9104,7 +9191,7 @@ pub fn start() {
         rune::android::application_context(),
     );
 
-    rune::run(AppSpec::<State> {
+    let app = rune::App::new(AppSpec::<State> {
         scenes: &[
             ("today", |_| {}),
             ("today-recovery-mixed", |s| {
@@ -9974,6 +10061,14 @@ pub fn start() {
         poll: Some(|s, _t, tx| s.poll_runtime(system_now_ms(), tx)),
         ..AppSpec::new("Anyset", (412.0, 915.0), State::new_live, view::view)
     });
+    #[cfg(target_arch = "wasm32")]
+    let app = app.on_service_worker_update(|s, _tx| {
+        // Apply PWA updates automatically when idle; never reload on top of an active workout.
+        if s.active.is_none() {
+            let _ = rune::web::service_worker::apply_update();
+        }
+    });
+    app.run();
 }
 
 #[cfg(test)]

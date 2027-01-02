@@ -3,6 +3,7 @@
 //! precision-recall evaluation helpers.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -168,6 +169,7 @@ pub fn encode_frame_bytes(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct VisionClient {
     base_url: String,
@@ -176,6 +178,7 @@ pub struct VisionClient {
     agent: ureq::Agent,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl VisionClient {
     pub fn new(
         base_url: impl Into<String>,
@@ -228,6 +231,87 @@ impl VisionClient {
                 body: r.into_string().unwrap_or_default(),
             }),
             Err(ureq::Error::Transport(t)) => Err(VisionError::Transport(t.to_string())),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone)]
+pub struct VisionClient {
+    base_url: String,
+    user_id: String,
+    auth_token: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl VisionClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        user_id: impl Into<String>,
+        auth_token: Option<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            user_id: user_id.into(),
+            auth_token: auth_token.filter(|t| !t.trim().is_empty()),
+        }
+    }
+
+    pub async fn scan_gym_async(
+        &self,
+        req: &VisionScanRequest,
+    ) -> Result<VisionScanResponse, VisionError> {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_futures::JsFuture;
+
+        if self.base_url.trim().is_empty() {
+            return Err(VisionError::NotConfigured);
+        }
+        if req.frames.is_empty() {
+            return Err(VisionError::EmptyFrames);
+        }
+        let window = web_sys::window()
+            .ok_or_else(|| VisionError::Transport("browser window unavailable".into()))?;
+        let url = format!("{}/vision/scan", self.base_url);
+        let body_str = serde_json::to_string(req)?;
+
+        let headers = web_sys::Headers::new()
+            .map_err(|e| VisionError::Transport(format!("{e:?}")))?;
+        let _ = headers.set("content-type", "application/json");
+        let _ = headers.set("x-anyset-user-id", &self.user_id);
+        if let Some(tok) = &self.auth_token {
+            let _ = headers.set("authorization", &format!("Bearer {tok}"));
+        }
+
+        let init = web_sys::RequestInit::new();
+        init.set_method("POST");
+        init.set_mode(web_sys::RequestMode::Cors);
+        init.set_headers(&headers.into());
+        init.set_body(&wasm_bindgen::JsValue::from_str(&body_str));
+
+        let request = web_sys::Request::new_with_str_and_init(&url, &init)
+            .map_err(|e| VisionError::Transport(format!("{e:?}")))?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|e| VisionError::Transport(format!("{e:?}")))?;
+        let resp: web_sys::Response = resp_val
+            .dyn_into()
+            .map_err(|_| VisionError::Transport("invalid fetch Response".into()))?;
+
+        let status = resp.status();
+        let text_promise = resp
+            .text()
+            .map_err(|e| VisionError::Transport(format!("{e:?}")))?;
+        let raw = JsFuture::from(text_promise)
+            .await
+            .map_err(|e| VisionError::Transport(format!("{e:?}")))?
+            .as_string()
+            .unwrap_or_default();
+
+        if (200..300).contains(&status) {
+            Ok(serde_json::from_str(&raw)?)
+        } else {
+            Err(VisionError::HttpStatus { status, body: raw })
         }
     }
 }

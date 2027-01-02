@@ -7,6 +7,7 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["rune/default"]
 hot = ["rune/hot"]
 
 [dependencies]
@@ -18,7 +19,21 @@ anyset-openset = { path = "../openset" }
 anyset-storage = { path = "../storage" }
 anyset-sync = { path = "../sync" }
 anyset-vision-bridge = { path = "../vision_bridge" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a0fe85fd88fafac697e5b502072a240e8b04ac69", default-features = false, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "embedded-fonts",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "web-browser",
+    "webp",
+] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
