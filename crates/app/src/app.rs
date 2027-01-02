@@ -2594,7 +2594,7 @@ impl State {
         self.muscle_targets
             .iter()
             .find(|t| t.muscle == muscle)
-            .is_some_and(|t| t.priority_weight >= 1.25)
+            .is_some_and(MuscleTarget::is_priority)
     }
 
     pub fn specialized_muscles(&self) -> Vec<MuscleGroup> {
@@ -14405,6 +14405,12 @@ mod tests {
         assert!(rt.find("muscle_targets_reset_btn").is_none());
 
         // Specialize 3 muscles cleanly (scrolls down to Lats and back up as needed)
+        scroll_and_tap(&mut rt, "muscle_spec_chest");
+        let chest_target =
+            |rt: &Runtime<State>| rt.state.recovery.muscles[&MuscleGroup::Chest].weekly_target_sets;
+        assert_eq!(chest_target(&rt), initial_chest_tgt.weekly_target_sets + 4.0);
+        scroll_and_tap(&mut rt, "muscle_spec_chest");
+        assert_eq!(chest_target(&rt), initial_chest_tgt.weekly_target_sets);
         scroll_and_tap(&mut rt, "muscle_spec_chest");
         scroll_and_tap(&mut rt, "muscle_spec_side_delts");
         scroll_and_tap(&mut rt, "muscle_spec_lats");

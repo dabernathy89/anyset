@@ -5,7 +5,7 @@
 use anyset_android_bridge::RestAlertMode;
 use anyset_domain::{
     EquipmentConstraint, ExerciseCategory, ExecutionMode, ExercisePreference, LoadDisplayMode,
-    MovementPattern, MuscleGroup, MuscleTarget, PreSetWarmupMode, SetKind,
+    MovementPattern, MuscleGroup, MuscleTarget, PRIORITY_EXTRA_SETS, PreSetWarmupMode, SetKind,
 };
 use rune::{Align, Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 
@@ -9211,7 +9211,7 @@ fn muscle_readiness_sheet(
             .gap(10.0)
             .child(
                 text(format!(
-                    "Tap a muscle to customize its sets or recovery. Prioritize up to {MAX_SPECIALIZED_MUSCLES} (1.4×)."
+                    "Tap a muscle to customize its sets or recovery. Prioritize up to {MAX_SPECIALIZED_MUSCLES} (+{PRIORITY_EXTRA_SETS:.0} sets/wk each)."
                 ))
                 .font(sans(13.0, 400.0))
                 .color(Color::srgb(TEXT_SECONDARY))
@@ -9246,7 +9246,7 @@ fn muscle_readiness_sheet(
             let status = s.recovery.muscles.get(&muscle);
             let readiness = status.map(|st| st.readiness).unwrap_or(1.0);
             let completed = status.map(|st| st.weekly_effective_sets).unwrap_or(0.0);
-            let target_sets = s.muscle_target_for(muscle).weekly_target_sets;
+            let target_sets = s.muscle_target_for(muscle).effective_weekly_target_sets();
             let recovery_hours = s.muscle_target_for(muscle).recovery_hours;
 
             match tab {
@@ -9329,7 +9329,7 @@ fn muscle_readiness_sheet(
                     let is_customized = s.is_muscle_target_customized(muscle);
                     let std_target = MuscleTarget::standard(muscle, 0);
                     let spec_label = if is_spec {
-                        "Priority 1.4×"
+                        "Priority +4"
                     } else {
                         "Prioritize"
                     };
@@ -9340,9 +9340,9 @@ fn muscle_readiness_sheet(
                         .label(format!(
                             "{} {label}",
                             if is_spec {
-                                "Remove priority for"
+                                "Remove priority and its 4 extra weekly sets for"
                             } else {
-                                "Prioritize"
+                                "Prioritize with 4 extra weekly sets:"
                             }
                         ))
                         .focusable(true)
@@ -9560,7 +9560,9 @@ fn muscle_readiness_sheet(
                                 }),
                             );
 
-                        let std_sets = std_target.weekly_target_sets;
+                        // Resetting keeps the priority, so count its extra sets here as well.
+                        let std_sets = std_target.weekly_target_sets
+                            + if is_spec { PRIORITY_EXTRA_SETS } else { 0.0 };
                         let std_hours = std_target.recovery_hours;
                         let default_footer = if is_customized {
                             el().key(format!("muscle_use_default_{slug}"))

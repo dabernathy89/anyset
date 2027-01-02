@@ -116,7 +116,7 @@ All workout generation and mid-session replanning executes deterministically in 
   - Each muscle maintains a **Readiness Score** $R_m \in [0, 1]$ computed from recent lifting + station stimulus load decaying over its baseline recovery window (e.g., 36h for delts/biceps/calves, 48–72h for quads/hamstrings/chest/back), paired with a **Systemic Readiness** score $R_{\text{sys}} \in [0, 1]$ that caps high-CNS plyometrics/heavy compounds when acutely depleted.
   - **Due Score** combines recovery readiness + weekly volume deficit:
     $$\text{Due}_m = R_m \cdot \max\left(0,\ \text{TargetWeeklySets}_m - \text{CompletedRolling7dSets}_m\right) \cdot \text{PriorityWeight}_m$$
-  - Users can optionally mark 1–3 **Specialization Muscles** (`PriorityWeight = 1.4`) and/or a **Hybrid Conditioning Goal Profile** (balancing weekly strength volume with target weekly running/erg/station sessions, such as Hyrox race prep).
+  - Users can optionally mark 1–3 **Specialization Muscles** (`PriorityWeight = 1.4`, plus 4 sets on the weekly target; the saved target is unchanged, and session caps still apply) and/or a **Hybrid Conditioning Goal Profile** (balancing weekly strength volume with target weekly running/erg/station sessions, such as Hyrox race prep).
 
 ### 3.2 OpenSet-Aligned Execution Modes & Hybrid Blocks (`openset.dev`)
 To support both traditional progressive overload and cardio/plyometric/conditioning workouts with **zero schema rewrites** — and lossless **OpenSet v1 JSON import/export** (`crates/openset`) — our block model adopts OpenSet's execution modes natively:
