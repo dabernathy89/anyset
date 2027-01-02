@@ -1680,11 +1680,10 @@ impl State {
         self.sync_url_input = TextEdit::new(cfg.base_url.clone());
         self.sync_user_input = TextEdit::new(cfg.user_id.clone());
         self.sync_token_input = TextEdit::new(cfg.auth_token.clone().unwrap_or_default());
-        if cfg.target() != self.sync_config.target() {
-            // A reply from the previous server must not be applied to the new one's position.
-            self.sync_rx = None;
-            self.sync_status = SyncStatus::Idle;
-        }
+        // Drop any reply still on its way: it may be from another server, or from a rejected token.
+        // Ops it carried are sent again, and the server ignores the ones it already has.
+        self.sync_rx = None;
+        self.sync_status = SyncStatus::Idle;
         self.sync_config = cfg;
     }
 
@@ -1702,7 +1701,6 @@ impl State {
             cfg = cfg.with_auth_token(tok);
         }
         self.configure_sync(cfg);
-        self.sync_status = SyncStatus::Idle;
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
 
@@ -6127,9 +6125,16 @@ impl State {
                 && active.last_logged_set_id.as_deref() == Some(set_id.as_str())
             {
                 active.input_rir = new_rir;
+                // The next set starts from this one's weight, and the rest screen already shows it.
+                let next = active.blocks.get(active.block_idx).and_then(|b| b.slots.first());
+                if next.is_some_and(|slot| slot.exercise_id == ex_id) {
+                    active.input_weight_lb =
+                        new_display_w.min(active.max_display_weight_lb.unwrap_or(f32::INFINITY));
+                }
             }
         }
         self.overlay = Overlay::None;
+        self.sync_active_timer_update(now_ms);
         self.persist_active_checkpoint(now_ms);
         tx.haptic(Haptic::Notify(HapticOutcome::Success));
     }
@@ -16601,6 +16606,15 @@ mod tests {
         let used = prescribed - 10.0;
         s.active.as_mut().unwrap().input_weight_lb = used;
         s.log_current_set(t + 60_000, &mut tx);
+
+        // Correcting the set during the rest changes the weight the rest screen tells you to set up.
+        let set_id = s.active.as_ref().unwrap().last_logged_set_id.clone().unwrap();
+        s.open_edit_logged_set(0, set_id, &mut tx);
+        let used = used - 5.0;
+        s.edit_set_weight_lb = used;
+        s.save_edited_logged_set(t + 90_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().input_weight_lb, used);
+
         s.skip_rest(t + 120_000, &mut tx);
 
         let active = s.active.as_ref().unwrap();

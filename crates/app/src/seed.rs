@@ -366,6 +366,8 @@ fn unqueue_sample_data(store: &mut LocalStore) {
         return;
     }
     if !matches!(store.last_synced_seq(), Ok(0)) {
+        // Switching servers resets the position to 0, so remember that this device has synced.
+        let _ = store.set_setting(SAMPLE_DATA_UNQUEUED_KEY, "1");
         return;
     }
     // The Home Gym was the first thing written, and the rest of the sample data has the same
@@ -1348,5 +1350,22 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].op_id, op.op_id);
         assert_eq!(store.list_locations().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rows_queued_after_switching_servers_are_not_mistaken_for_sample_data() {
+        let mut store = LocalStore::open_in_memory("phone").unwrap();
+        write_sample_data(&mut store, 1_000_000);
+        let sent: Vec<String> =
+            store.pending_outbox(1000).unwrap().into_iter().map(|op| op.op_id).collect();
+        store.mark_outbox_synced(&sent, 50).unwrap();
+        ensure_seeded(&mut store, 2_000_000);
+
+        store.bind_sync_target("new server").unwrap();
+        store.commit_join_page(&[], 0).unwrap();
+        let queued = store.pending_outbox(1000).unwrap().len();
+        assert!(queued > 0);
+        ensure_seeded(&mut store, 3_000_000);
+        assert_eq!(store.pending_outbox(1000).unwrap().len(), queued);
     }
 }

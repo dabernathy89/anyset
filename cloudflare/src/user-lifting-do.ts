@@ -295,6 +295,9 @@ export class UserLiftingDO extends DurableObject<Env> {
         );
         return;
       }
+      // Same rule as the app: equipment for a deleted location is ignored.
+      const location = sql.exec("SELECT 1 FROM locations WHERE id = ?", String(p.location_id));
+      if (location.toArray().length === 0) return;
       const constraintJson =
         typeof p.constraint_json === "string"
           ? p.constraint_json

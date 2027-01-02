@@ -23,6 +23,8 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("invalid op payload for {entity_type}: {reason}")]
     InvalidPayload { entity_type: String, reason: String },
+    #[error("the server sent a full page of changes without moving the sync position forward")]
+    SyncStalled,
 }
 
 impl StorageError {
@@ -31,6 +33,7 @@ impl StorageError {
         match self {
             Self::Json(_) | Self::InvalidPayload { .. } => true,
             Self::Sql(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation),
+            Self::SyncStalled => false,
         }
     }
 }
@@ -204,6 +207,11 @@ impl LocalStore {
                 entity_type TEXT NOT NULL,
                 row_key TEXT NOT NULL,
                 PRIMARY KEY (entity_type, row_key)
+            );
+
+            -- Ops the end of a join queued, as opposed to changes the user made.
+            CREATE TABLE IF NOT EXISTS join_queued_ops (
+                op_id TEXT PRIMARY KEY
             );
 
             CREATE TABLE IF NOT EXISTS sync_state (
@@ -892,13 +900,15 @@ impl LocalStore {
         latest_seq: i64,
     ) -> Result<ApplyRemoteResult, StorageError> {
         let tx = self.conn.transaction()?;
+        // Sent ops count as pending while the page is applied: on a device more than a page behind,
+        // it holds older ops for the same rows.
+        let result = apply_ops(&tx, ops, latest_seq)?;
         for id in sent_op_ids {
             tx.execute(
                 "UPDATE local_outbox SET synced = 1 WHERE op_id = ?1",
                 params![id],
             )?;
         }
-        let result = apply_ops(&tx, ops, latest_seq)?;
         tx.commit()?;
         Ok(result)
     }
@@ -924,6 +934,10 @@ impl LocalStore {
         // `unchecked_transaction` leaves `self` readable for the row queries below.
         let tx = self.conn.unchecked_transaction()?;
         for op in ops {
+            if newer_local_row_exists(&tx, op)? {
+                // This device's version wins, so the server still needs it.
+                continue;
+            }
             if let Ok(Some((entity_type, row_key))) = row_key(&op.entity_type, &op.payload_json) {
                 tx.execute(
                     "INSERT OR IGNORE INTO sync_join_seen (entity_type, row_key) VALUES (?1, ?2)",
@@ -1002,11 +1016,31 @@ impl LocalStore {
             .prepare("SELECT entity_type, row_key FROM sync_join_seen")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
+        let mut queued = HashSet::new();
         for op in &ops {
-            let known = row_key(&op.entity_type, &op.payload_json)?
-                .is_some_and(|key| seen.contains(&key) || pending.contains(&key));
-            if !known {
+            let Some(key) = row_key(&op.entity_type, &op.payload_json)? else {
+                continue;
+            };
+            if !seen.contains(&key) && !pending.contains(&key) {
                 insert_outbox(tx, op)?;
+                tx.execute("INSERT INTO join_queued_ops (op_id) VALUES (?1)", params![op.op_id])?;
+                queued.insert(key);
+            }
+        }
+        // Equipment edits that were already waiting have to follow the locations queued just now.
+        for op in self.pending_outbox(i64::MAX as usize)? {
+            if op.entity_type != "location_equipment" {
+                continue;
+            }
+            let Some((_, key)) = row_key(&op.entity_type, &op.payload_json)? else {
+                continue;
+            };
+            let location_id = key.split(KEY_SEPARATOR).next().unwrap_or_default();
+            if queued.contains(&("location".to_string(), location_id.to_string()))
+                && !queued.contains(&("location_equipment".to_string(), key.clone()))
+            {
+                tx.execute("DELETE FROM local_outbox WHERE op_id = ?1", params![op.op_id])?;
+                insert_outbox(tx, &op)?;
             }
         }
         Ok(())
@@ -1025,6 +1059,16 @@ impl LocalStore {
         if started {
             tx.execute("DELETE FROM applied_ops", [])?;
             tx.execute("DELETE FROM sync_join_seen", [])?;
+            tx.execute("DELETE FROM unapplied_ops", [])?;
+            // What the last join queued was meant for the old target, and would overwrite the new
+            // one's rows. The next join queues whatever is missing there. The user's own unsent
+            // changes stay.
+            tx.execute(
+                "DELETE FROM local_outbox
+                 WHERE synced = 0 AND op_id IN (SELECT op_id FROM join_queued_ops)",
+                [],
+            )?;
+            tx.execute("DELETE FROM join_queued_ops", [])?;
             tx.execute(
                 "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('last_seq', '0'), (?1, '0')",
                 params![SYNC_JOINED_KEY],
@@ -2191,6 +2235,37 @@ fn apply_ops(
     })
 }
 
+/// Whether `op` is an upsert that loses to this device's newer copy of the same custom workout or
+/// exercise.
+fn newer_local_row_exists(
+    tx: &rusqlite::Transaction<'_>,
+    op: &SyncOp,
+) -> Result<bool, StorageError> {
+    let table = match op.entity_type.as_str() {
+        "custom_workout" => "custom_workouts",
+        "custom_exercise" => "custom_exercises",
+        _ => return Ok(false),
+    };
+    if op.action == "delete" {
+        return Ok(false);
+    }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&op.payload_json) else {
+        return Ok(false);
+    };
+    let local: Option<i64> = tx
+        .query_row(
+            &format!("SELECT updated_at FROM {table} WHERE id = ?1"),
+            params![payload.get("id").and_then(|v| v.as_str())],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let remote = payload.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(op.created_at);
+    Ok(local.is_some_and(|local| local > remote))
+}
+
+/// Joins the parts of a row key that has more than one.
+const KEY_SEPARATOR: char = '\u{1f}';
+
 /// `(entity_type, key)` of the row an op writes, or `None` for entity types this version doesn't
 /// know.
 fn row_key(
@@ -2209,7 +2284,7 @@ fn row_key(
         .iter()
         .map(|f| payload.get(f).and_then(|v| v.as_str()))
         .collect();
-    Ok(parts.map(|p| (entity_type.to_string(), p.join("\u{1f}"))))
+    Ok(parts.map(|p| (entity_type.to_string(), p.join(&KEY_SEPARATOR.to_string()))))
 }
 
 /// Rows with a local change that hasn't been sent yet.
@@ -2254,10 +2329,15 @@ impl PendingRows {
         let Some(key) = row_key(&op.entity_type, &op.payload_json)? else {
             return Ok(false);
         };
-        // Custom workouts and exercises keep the newest `updated_at`, not the last to arrive, so
-        // `project_remote_op` has to compare the two upserts.
-        let newest_wins = matches!(op.entity_type.as_str(), "custom_workout" | "custom_exercise");
-        if newest_wins && op.action != "delete" {
+        let only_a_delete_replaces_it = match op.entity_type.as_str() {
+            // These keep the newest `updated_at`, not the last to arrive, so every op has to be
+            // applied in the server's order to end up with the same version.
+            "custom_workout" | "custom_exercise" => true,
+            // Deleting a location also deletes its equipment, which a pending upsert won't restore.
+            "location" => op.action == "delete",
+            _ => false,
+        };
+        if only_a_delete_replaces_it {
             return Ok(self.deletes.contains(&key));
         }
         Ok(self.contains(&key))
