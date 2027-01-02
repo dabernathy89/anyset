@@ -963,9 +963,9 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                     keycap(
                         "today_custom_workouts_btn",
                         if s.custom_workouts.is_empty() {
-                            "Custom Workouts".to_string()
+                            "Saved Workouts".to_string()
                         } else {
-                            format!("Custom ({})", s.custom_workouts.len())
+                            format!("Saved ({})", s.custom_workouts.len())
                         },
                         false,
                         36.0,
