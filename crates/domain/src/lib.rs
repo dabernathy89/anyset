@@ -107,7 +107,8 @@ pub enum MovementPattern {
 }
 
 impl MovementPattern {
-    /// Antagonist pairing for time-saving supersets without overlapping local fatigue.
+    /// Antagonist pairing for time-saving supersets without overlapping local fatigue. Squats and
+    /// hinges aren't a pair: both work the glutes, hamstrings and lower back.
     pub fn antagonist(self) -> Option<Self> {
         match self {
             Self::HorizontalPush => Some(Self::HorizontalPull),
@@ -116,8 +117,6 @@ impl MovementPattern {
             Self::VerticalPull => Some(Self::VerticalPush),
             Self::ElbowFlexion => Some(Self::ElbowExtension),
             Self::ElbowExtension => Some(Self::ElbowFlexion),
-            Self::Squat => Some(Self::Hinge),
-            Self::Hinge => Some(Self::Squat),
             Self::LateralRaise => Some(Self::RearDelt),
             Self::RearDelt => Some(Self::LateralRaise),
             _ => None,
