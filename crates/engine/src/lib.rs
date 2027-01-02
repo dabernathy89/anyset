@@ -3964,4 +3964,34 @@ mod tests {
         assert_eq!(rowing[0], "rowing-machine");
         assert!(rowing.contains(&"air-bike".to_string()), "{rowing:?}");
     }
+
+    #[test]
+    fn compound_squats_and_hinges_are_never_paired_automatically() {
+        let cat = load_real_catalog();
+        let eq = machine_gym_with_stations();
+        let prefs = HashMap::new();
+        let mut supersets = 0;
+        for split in [None, Some(SplitKind::Lower), Some(SplitKind::FullBody)] {
+            for minutes in [45u16, 60, 75] {
+                let (plans, _) = train(&cat, &standard_targets(0), &[0, 2, 4], 4, |history, rec, now| {
+                    let mut req =
+                        plain_request(&eq, history, rec, &prefs, SplitKind::Lower, minutes, now);
+                    req.split_override = split;
+                    plan_workout(&cat, &req)
+                });
+                for plan in plans {
+                    assert!(plan.estimated_duration_min <= minutes + 5);
+                    for b in plan.blocks.iter().filter(|b| b.exercises.len() == 2) {
+                        supersets += 1;
+                        let [a, b] = [0, 1].map(|i| cat.get(&b.exercises[i].exercise_id).unwrap());
+                        let legs = [MovementPattern::Squat, MovementPattern::Hinge];
+                        if legs.contains(&a.pattern) && legs.contains(&b.pattern) {
+                            assert!(!a.is_compound && !b.is_compound, "{} + {}", a.id, b.id);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(supersets > 0, "opposing upper body lifts are still paired");
+    }
 }

@@ -842,6 +842,16 @@ fn plan_cardio_finisher(
     out
 }
 
+/// Whether two lifts can share a superset without one tiring the other. Leg extensions and leg curls
+/// are the only squat and hinge pattern lifts that qualify, since both are isolation work.
+fn can_superset(a: &ExerciseSpec, b: &ExerciseSpec) -> bool {
+    use MovementPattern::{Hinge, Squat};
+    let isolation_legs = !a.is_compound
+        && !b.is_compound
+        && matches!((a.pattern, b.pattern), (Squat, Hinge) | (Hinge, Squat));
+    isolation_legs || a.pattern.antagonist() == Some(b.pattern)
+}
+
 /// Synthesizes a ready-to-run workout matching location equipment, caps, time budget,
 /// recovery state, and optional split override ("Recommend, Never Force").
 pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> PlannedWorkout {
@@ -1388,9 +1398,7 @@ fn plan_split(
 
         // Pair antagonist superset for slots after the primary opener when allowed
         let partner = if req.allow_supersets && idx > 0 {
-            ex_a.pattern.antagonist().and_then(|ant| {
-                ((idx + 1)..chosen.len()).find(|&j| !paired[j] && chosen[j].pattern == ant)
-            })
+            ((idx + 1)..chosen.len()).find(|&j| !paired[j] && can_superset(ex_a, chosen[j]))
         } else {
             None
         };
