@@ -6108,7 +6108,11 @@ fn history_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
             }
 
             // 7-Day Volume Summary Strip
-            let week_cutoff = now_sec - 7 * 86_400;
+            // Same window as the weekly set counts
+            let week_cutoff = anyset_engine::weekly_window_start(
+                now_sec,
+                s.platform.local_utc_offset_sec(now_sec),
+            );
             let sess_7d = sessions
                 .iter()
                 .filter(|sess| sess.started_at >= week_cutoff)

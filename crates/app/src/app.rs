@@ -989,7 +989,13 @@ impl State {
         let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
         let show_high_rep_tempo_cues = bool_setting(&store, "show_high_rep_tempo_cues", true);
 
-        let recovery = compute_recovery(&catalog, &muscle_targets, &history, now_sec);
+        let recovery = compute_recovery(
+            &catalog,
+            &muscle_targets,
+            &history,
+            now_sec,
+            platform.local_utc_offset_sec(now_sec),
+        );
         let plan = plan_workout(
             &catalog,
             &PlanRequest {
@@ -2165,7 +2171,13 @@ impl State {
         self.muscle_targets = self.store.list_muscle_targets().unwrap_or_default();
         self.history = self.store.list_all_completed_sets().unwrap_or_default();
         self.exercise_preferences = self.store.list_exercise_preferences().unwrap_or_default();
-        self.recovery = compute_recovery(&self.catalog, &self.muscle_targets, &self.history, now_sec);
+        self.recovery = compute_recovery(
+            &self.catalog,
+            &self.muscle_targets,
+            &self.history,
+            now_sec,
+            self.platform.local_utc_offset_sec(now_sec),
+        );
         self.plan = plan_workout(
             &self.catalog,
             &PlanRequest {
@@ -12255,7 +12267,7 @@ mod tests {
             actual_rest_sec: Some(90),
             completed_at: Some(now_sec - 3600),
         };
-        let recovery = compute_recovery(&catalog, &[], &[set.clone()], now_sec);
+        let recovery = compute_recovery(&catalog, &[], &[set.clone()], now_sec, 0);
         let quads_sets = recovery
             .muscles
             .get(&MuscleGroup::Quads)
