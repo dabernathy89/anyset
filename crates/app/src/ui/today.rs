@@ -1,7 +1,7 @@
 //! Today Launchpad — "Recommend, Never Force" (DESIGN.md §6.D).
 
 use anyset_domain::{ExecutionMode, MuscleGroup, PreSetWarmupMode, SplitKind};
-use anyset_engine::BlockRole;
+use anyset_engine::{BlockRole, LoadBasis};
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{
@@ -405,8 +405,10 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
                     format!("{} rounds · {badge}", block.sets)
                 }
             } else if ex.display_setting_lb > 0.0 {
+                // "~" marks a starting guess for a lift that has never been logged.
+                let approx = if ex.load_basis == LoadBasis::StartingGuess { "~" } else { "" };
                 format!(
-                    "{}×{}-{} @ {} {unit} · {} RIR",
+                    "{}×{}-{} @ {approx}{} {unit} · {} RIR",
                     block.sets,
                     ex.reps_min,
                     ex.reps_max,

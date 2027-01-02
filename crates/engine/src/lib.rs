@@ -6,6 +6,7 @@ pub mod custom;
 pub mod planner;
 pub mod prescription;
 pub mod recovery;
+pub mod starting_load;
 
 pub use custom::{
     CustomPlanRequest, custom_workout_from_planned, custom_workout_from_session,
@@ -19,7 +20,7 @@ pub use planner::{
     prescribe_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained, recommend_split,
 };
 pub use prescription::{
-    HIGH_REP_TEMPO_MIN_REPS, PrescribedExercise, TempoPhases, WarmupRampSet,
+    HIGH_REP_TEMPO_MIN_REPS, LoadBasis, PrescribedExercise, TempoPhases, WarmupRampSet,
     automatic_tempo_for_exercise, calculate_feeler_warmup, calculate_warmup_ramp,
     display_to_total_load, display_to_total_load_opt, format_tempo_cue_readable, parse_tempo_cue,
     prescribe_exercise, prescribe_unconstrained_exercise, total_to_display_setting,
@@ -31,6 +32,7 @@ pub use recovery::{
     detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load,
     reacclimation_factor_for_days, target_load_from_e1rm, working_exercise_e1rm,
 };
+pub use starting_load::retune_starting_guess;
 
 #[cfg(test)]
 mod tests {
@@ -2876,6 +2878,7 @@ mod tests {
                 missing_equipment: Vec::new(),
                 is_missing_exercise: false,
                 snapped_up_to_min: false,
+                load_basis: Default::default(),
             }],
             sets: 3,
             rest_between_sets_sec: 120,
@@ -3043,6 +3046,7 @@ mod tests {
             missing_equipment: Vec::new(),
             is_missing_exercise: false,
             snapped_up_to_min: false,
+            load_basis: Default::default(),
         };
 
         let mut blocks = vec![PlannedBlock {
@@ -3243,5 +3247,186 @@ mod tests {
         // Unconstrained swaps return candidates without needing location equipment
         let swaps = rank_similar_swaps_unconstrained(&cat, press, &[], 2.0, &HashMap::new(), 2000, false, 5);
         assert!(!swaps.is_empty());
+    }
+
+    fn first_prescription(id: &str, eq: &[LocationEquipment], history: &[WorkoutSet]) -> PrescribedExercise {
+        let cat = load_real_catalog();
+        prescribe_for_history(&cat, cat.get(id).unwrap(), eq, history, 2.0, 1_800_000_000, false)
+    }
+
+    fn first_load_gym() -> Vec<LocationEquipment> {
+        let mk = |id: &str, constraint| LocationEquipment {
+            location_id: "gym".into(),
+            equipment_id: id.into(),
+            available: true,
+            constraint,
+            custom_photo_uri: None,
+            notes: None,
+            updated_at: 0,
+        };
+        vec![
+            mk("pullup_bar", EquipmentConstraint::Station {
+                supports_added_weight: true,
+                max_added_weight_lb: Some(90.0),
+                added_weight_increment_lb: Some(5.0),
+            }),
+            mk("dumbbell_pair", EquipmentConstraint::FreeWeight {
+                per_hand: true, min_lb: 5.0, max_lb: 120.0, increment_lb: 5.0, discrete_lb: None,
+            }),
+            mk("olympic_barbell", EquipmentConstraint::PlateLoaded {
+                bar_weight_lb: 45.0, max_total_lb: Some(495.0), smallest_plate_pair_lb: 5.0, plate_pairs: None,
+            }),
+            mk("cable_stack", EquipmentConstraint::SelectorizedStack {
+                min_lb: 5.0, max_lb: 200.0, increment_lb: 5.0, add_on_pin_lb: None,
+                pulley_ratio: PulleyRatio::TwoToOne,
+            }),
+        ]
+    }
+
+    #[test]
+    fn bodyweight_lifts_start_with_nothing_added() {
+        let eq = first_load_gym();
+        for id in ["chin-ups", "pull-up", "hanging-leg-raise", "walking-lunge"] {
+            let p = first_prescription(id, &eq, &[]);
+            assert_eq!((p.display_setting_lb, p.total_load_lb), (0.0, 0.0), "{id}");
+            assert_eq!(p.load_basis, LoadBasis::Known, "{id}");
+        }
+        // Sets logged without added weight still don't trigger a guess, only a nudge.
+        let now = 1_800_000_000;
+        let mut set = mk_completed_set("c1", "chin-ups", 0.0, 10, 2.0, now - 86_400);
+        let p = first_prescription("chin-ups", &eq, &[set.clone()]);
+        assert_eq!(p.display_setting_lb, 0.0);
+        assert!(p.progression_cue.is_some());
+        set.actual_reps = Some(5);
+        assert!(first_prescription("chin-ups", &eq, &[set]).progression_cue.is_none());
+    }
+
+    #[test]
+    fn first_loads_are_cautious_for_every_load_type() {
+        let eq = first_load_gym();
+        // (lift, heaviest acceptable first setting for someone with no history)
+        for (id, max) in [
+            ("bench-press", 75.0),
+            ("single-arm-dumbbell-bench-press", 25.0),
+            ("db-bench-press", 30.0),
+            ("deadlift", 100.0),
+            ("lateral-raise", 10.0),
+            ("cable-lateral-raise", 15.0),
+        ] {
+            let p = first_prescription(id, &eq, &[]);
+            assert!(
+                p.display_setting_lb > 0.0 && p.display_setting_lb <= max,
+                "{id}: {}",
+                p.display_setting_lb
+            );
+            assert_eq!(p.load_basis, LoadBasis::StartingGuess, "{id}");
+        }
+    }
+
+    #[test]
+    fn first_loads_scale_with_related_logged_lifts() {
+        let eq = first_load_gym();
+        let now = 1_800_000_000;
+        let bench = |w| vec![mk_completed_set("b", "bench-press", w, 8, 2.0, now - 86_400)];
+        let light = first_prescription("db-bench-press", &eq, &bench(95.0)).total_load_lb;
+        let heavy = first_prescription("db-bench-press", &eq, &bench(225.0)).total_load_lb;
+        assert!(heavy > light * 1.8, "{light} -> {heavy}");
+        // Still below what the same barbell weight would suggest.
+        assert!(heavy < 200.0, "{heavy}");
+        // Bodyweight and assistance work says nothing about loaded strength.
+        let chins = vec![mk_completed_set("c", "chin-ups", 25.0, 8, 2.0, now - 86_400)];
+        assert_eq!(
+            first_prescription("barbell-row", &eq, &chins).total_load_lb,
+            first_prescription("barbell-row", &eq, &[]).total_load_lb
+        );
+    }
+
+    #[test]
+    fn first_logged_set_replaces_a_guess_and_keeps_the_rep_range() {
+        let cat = load_real_catalog();
+        let eq = first_load_gym();
+        let bench = cat.get("bench-press").unwrap();
+        let mut slot = first_prescription("bench-press", &eq, &[]);
+        (slot.reps_min, slot.reps_max) = (5, 5);
+        let set = mk_completed_set("b", "bench-press", 185.0, 5, 2.0, 1_800_000_000);
+        assert!(retune_starting_guess(&mut slot, bench, &eq, &set, 5.0));
+        assert_eq!(slot.display_setting_lb, 185.0);
+        assert_eq!((slot.reps_min, slot.reps_max), (5, 5));
+        assert_eq!(slot.load_basis, LoadBasis::FirstSet);
+        assert!(!retune_starting_guess(&mut slot, bench, &eq, &set, 5.0));
+    }
+
+    #[test]
+    fn rounding_a_guess_down_does_not_add_reps() {
+        let cat = load_real_catalog();
+        let eq = first_load_gym();
+        for id in ["hammer-curl", "db-bench-press", "lateral-raise"] {
+            let ex = cat.get(id).unwrap();
+            let p = first_prescription(id, &eq, &[]);
+            assert_eq!((p.reps_min, p.reps_max), (ex.default_rep_min, ex.default_rep_max), "{id}");
+            assert!(p.cap_adaptation.is_none() && !p.use_myo_reps, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_guess_above_the_gym_cap_is_corrected_by_the_first_set() {
+        let cat = load_real_catalog();
+        let mut eq = first_load_gym();
+        for le in &mut eq {
+            if le.equipment_id == "dumbbell_pair" {
+                le.constraint = EquipmentConstraint::FreeWeight {
+                    per_hand: true, min_lb: 5.0, max_lb: 50.0, increment_lb: 5.0, discrete_lb: None,
+                };
+            }
+        }
+        let ex = cat.get("db-bench-press").unwrap();
+        let defaults = (ex.default_rep_min, ex.default_rep_max);
+        let bench = mk_completed_set("b", "bench-press", 275.0, 8, 2.0, 1_800_000_000 - 86_400);
+        let guess = first_prescription("db-bench-press", &eq, &[bench]);
+        assert_eq!(guess.display_setting_lb, 50.0);
+        assert!(guess.reps_max > defaults.1 && guess.cap_adaptation.is_some() && !guess.use_myo_reps);
+
+        // Weaker than guessed: normal reps with a weight the gym has.
+        let mut slot = guess.clone();
+        let weak = mk_completed_set("d", "db-bench-press", 80.0, 10, 2.0, 1_800_000_000);
+        assert!(retune_starting_guess(&mut slot, ex, &eq, &weak, 5.0));
+        assert_eq!((slot.reps_min, slot.reps_max), defaults);
+        assert!(slot.cap_adaptation.is_none() && slot.display_setting_lb == 40.0);
+
+        // As strong as guessed: still more reps at the heaviest weight.
+        let mut slot = guess;
+        let strong = mk_completed_set("d", "db-bench-press", 100.0, 20, 2.0, 1_800_000_000);
+        assert!(retune_starting_guess(&mut slot, ex, &eq, &strong, 5.0));
+        assert_eq!((slot.display_setting_lb, slot.reps_max), (50.0, 20));
+    }
+
+    #[test]
+    fn assisted_lifts_start_without_a_guess_to_correct() {
+        let mut eq = first_load_gym();
+        let cat = load_real_catalog();
+        for ex in cat.all().filter(|ex| ex.id.contains("assisted")) {
+            eq[0].equipment_id = ex.primary_equipment.clone();
+            eq[0].constraint = EquipmentConstraint::SelectorizedStack {
+                min_lb: 10.0, max_lb: 50.0, increment_lb: 10.0, add_on_pin_lb: None,
+                pulley_ratio: PulleyRatio::OneToOne,
+            };
+            let p = first_prescription(&ex.id, &eq, &[]);
+            assert_eq!(p.load_basis, LoadBasis::Known, "{}", ex.id);
+            assert_eq!((p.reps_min, p.reps_max), (ex.default_rep_min, ex.default_rep_max), "{}", ex.id);
+            assert!(!p.use_myo_reps, "{}", ex.id);
+        }
+    }
+
+    #[test]
+    fn a_guess_without_a_gym_is_corrected_in_the_users_plate_steps() {
+        let cat = load_real_catalog();
+        let bench = cat.get("bench-press").unwrap();
+        let step = 2.5 * 2.204_622_6;
+        let mut slot =
+            prescribe_unconstrained_for_history(&cat, bench, &[], 2.0, 1_800_000_000, false, step);
+        (slot.reps_min, slot.reps_max) = (8, 8);
+        let set = mk_completed_set("b", "bench-press", 24.0 * step, 8, 2.0, 1_800_000_000);
+        assert!(retune_starting_guess(&mut slot, bench, &[], &set, step));
+        assert!((slot.display_setting_lb - 24.0 * step).abs() < 0.01);
     }
 }

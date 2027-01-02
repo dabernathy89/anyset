@@ -15,13 +15,14 @@ use crate::planner::{
     exercise_available, prescribe_for_history, select_warmup_mobility_drills,
 };
 use crate::prescription::{
-    PrescribedExercise, automatic_tempo_for_exercise, calculate_warmup_ramp, display_to_total_load,
+    LoadBasis, PrescribedExercise, automatic_tempo_for_exercise, calculate_warmup_ramp, display_to_total_load,
     prescribe_unconstrained_exercise, total_to_display_setting, total_to_display_setting_opt,
     unconstrained_warmup_constraint,
 };
 use crate::recovery::{
     detect_reacclimation, estimate_e1rm_epley, projected_reps_at_load, working_exercise_e1rm,
 };
+use crate::starting_load::{guessed_start, starting_e1rm_lb, starts_unloaded, unloaded_start};
 
 pub struct CustomPlanRequest<'a> {
     pub workout: &'a CustomWorkout,
@@ -41,6 +42,7 @@ pub struct CustomPlanRequest<'a> {
 
 /// Prescribes an exercise from logged history in unconstrained mode (no gym caps).
 pub fn prescribe_unconstrained_for_history(
+    catalog: &ExerciseCatalog,
     ex: &ExerciseSpec,
     history: &[WorkoutSet],
     target_rir: f32,
@@ -52,8 +54,16 @@ pub fn prescribe_unconstrained_for_history(
     let Some(est) =
         working_exercise_e1rm(&ex.id, history, now_epoch_sec, ex.default_rep_max, target_rir)
     else {
-        let default_e1rm = if ex.is_compound { 135.0 } else { 55.0 };
-        return prescribe_unconstrained_exercise(ex, default_e1rm, target_rir, step_lb);
+        if starts_unloaded(ex) {
+            return unloaded_start(
+                prescribe_unconstrained_exercise(ex, 0.0, target_rir, step_lb),
+                ex,
+                history,
+            );
+        }
+        let guess = starting_e1rm_lb(catalog, ex, history, now_epoch_sec);
+        let prescribed = prescribe_unconstrained_exercise(ex, guess, target_rir, step_lb);
+        return guessed_start(prescribed, ex, None);
     };
 
     let (working_e1rm_lb, reacclimation_pct) = if bypass_reacclimation {
@@ -94,6 +104,7 @@ fn missing_exercise_placeholder(slot: &CustomWorkoutSlot, default_rir: f32) -> P
         missing_equipment: Vec::new(),
         is_missing_exercise: true,
         snapped_up_to_min: false,
+        load_basis: Default::default(),
     }
 }
 
@@ -237,6 +248,7 @@ fn prescribe_custom_slot(
                     missing_equipment,
                     is_missing_exercise: false,
                     snapped_up_to_min,
+                    load_basis: Default::default(),
                 }
             } else {
                 let mut p = prescribe_for_history(
@@ -253,6 +265,10 @@ fn prescribe_custom_slot(
                 {
                     p.reps_min = desired_lo;
                     p.reps_max = desired_hi;
+                }
+                if let (LoadBasis::StartingGuess, Some(cap)) = (p.load_basis, &mut p.cap_adaptation) {
+                    // The reps to go back to if the first set shows the gym is heavy enough.
+                    cap.baseline_reps = (desired_lo, desired_hi);
                 }
                 p.is_location_override = is_location_override;
                 p.missing_equipment = missing_equipment;
@@ -290,9 +306,11 @@ fn prescribe_custom_slot(
                     missing_equipment,
                     is_missing_exercise: false,
                     snapped_up_to_min: false,
+                    load_basis: Default::default(),
                 }
             } else {
                 let mut p = prescribe_unconstrained_for_history(
+                    catalog,
                     spec,
                     req.history,
                     rir,

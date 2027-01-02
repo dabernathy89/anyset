@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use anyset_domain::ExecutionMode;
-use anyset_engine::{BlockRole, TempoPhases, parse_tempo_cue};
+use anyset_engine::{BlockRole, LoadBasis, TempoPhases, parse_tempo_cue};
 use rune::text::Icon;
 use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 
@@ -1835,6 +1835,18 @@ fn active_set_body(s: &State, active: &ActiveWorkout, blk: &ActiveBlock, now_ms:
         if let Some(phases) = slot.tempo_cue.as_deref().and_then(parse_tempo_cue) {
             well_inner = well_inner.child(tempo_instrument_strip(phases));
         }
+    }
+    if slot.load_basis == LoadBasis::StartingGuess {
+        well_inner = well_inner.child(
+            text(format!(
+                "Starting guess. Use a weight you could lift for {}-{} reps. Your next set adjusts to match.",
+                slot.reps_min, slot.reps_max
+            ))
+            .key("active_starting_guess")
+            .font(sans(13.0, 500.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+        );
     }
     let hero_well = recessed_well().px(14.0).py(16.0).child(well_inner);
 

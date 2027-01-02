@@ -1465,7 +1465,11 @@ fn info_sheet(
                 .fill(Color::srgb(BG_RECESS))
                 .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
                 .child(
-                    text("No prior sets logged yet for this exercise.")
+                    text(if prescribed.is_some_and(|p| p.load_basis == anyset_engine::LoadBasis::StartingGuess) {
+                        "No prior sets logged yet, so the suggested weight is a cautious guess. Your first logged set replaces it."
+                    } else {
+                        "No prior sets logged yet for this exercise."
+                    })
                         .font(sans(13.0, 400.0))
                         .color(Color::srgb(TEXT_SECONDARY))
                         .wrap(),

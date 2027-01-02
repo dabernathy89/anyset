@@ -20,11 +20,13 @@ use anyset_domain::{
     is_unconstrained_location,
 };
 use anyset_engine::{
-    BlockRole, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise, RecoverySnapshot,
+    BlockRole, LoadBasis, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise,
+    RecoverySnapshot,
     SwapCandidate, WarmupMobilityDrill, WarmupRampSet, assign_pre_set_warmups,
     automatic_tempo_for_exercise, compute_recovery, compute_slot_pre_set_warmups,
     display_to_total_load_opt, plan_workout, prescribe_exercise, prescribe_for_history,
     prescribe_unconstrained_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained,
+    retune_starting_guess,
 };
 use anyset_openset::{
     BuiltHistoryImportBatch, ParsedOpenSetHistory, build_history_import_batch, export_workout,
@@ -4568,6 +4570,65 @@ impl State {
         true
     }
 
+    /// Rounding step for loads that no gym equipment constrains.
+    pub(crate) fn unconstrained_step_lb(&self) -> f32 {
+        match self.units.weight {
+            WeightUnit::Lb => 5.0,
+            WeightUnit::Kg => crate::units::to_canonical_lb(2.5, WeightUnit::Kg),
+        }
+    }
+
+    /// Works out set 2 of a never-logged lift again after set 1 was logged or corrected.
+    fn refresh_load_from_first_set(
+        catalog: &ExerciseCatalog,
+        location_equipment: &[LocationEquipment],
+        unconstrained_step_lb: f32,
+        active: &mut ActiveWorkout,
+        block_idx: usize,
+    ) {
+        let Some(blk) = active.blocks.get_mut(block_idx) else {
+            return;
+        };
+        for (slot_idx, slot) in blk.slots.iter_mut().enumerate() {
+            if slot.load_basis == LoadBasis::Known {
+                continue;
+            }
+            let mut rows = blk
+                .logged_sets
+                .iter()
+                .filter(|row| !row.is_myo_mini && row.exercise_id == slot.exercise_id);
+            let (Some(first), None) = (rows.next(), rows.next()) else {
+                continue;
+            };
+            let logged = active.all_session_sets.iter().find(|ws| ws.id == first.set_id);
+            let (basis, old_setting_lb) = (slot.load_basis, slot.display_setting_lb);
+            if let (Some(ex), Some(logged)) = (catalog.get(&slot.exercise_id), logged) {
+                slot.load_basis = LoadBasis::StartingGuess;
+                if !retune_starting_guess(slot, ex, location_equipment, logged, unconstrained_step_lb) {
+                    slot.load_basis = basis;
+                }
+            }
+            if slot.load_basis != LoadBasis::FirstSet
+                || block_idx != active.block_idx
+                || slot_idx != blk.active_slot
+            {
+                continue;
+            }
+            let show_next = match active.phase {
+                // The rest screen and its notification show the weight to set up for the next set.
+                WorkoutPhase::LongRest => blk.execution_mode != ExecutionMode::Superset,
+                // Set 2 is already on screen. Keep a weight the user picked for it.
+                WorkoutPhase::ActiveSet => {
+                    basis == LoadBasis::StartingGuess || active.input_weight_lb == old_setting_lb
+                }
+                _ => false,
+            };
+            if show_next {
+                active.input_weight_lb = slot.display_setting_lb;
+            }
+        }
+    }
+
     pub fn sync_inputs_for_current_slot(
         catalog: &ExerciseCatalog,
         location_equipment: &[LocationEquipment],
@@ -4580,12 +4641,19 @@ impl State {
             return;
         };
         // Start from the weight used on the previous set of this exercise, not the original target.
+        let sets_of_this_exercise = blk
+            .logged_sets
+            .iter()
+            .filter(|row| !row.is_myo_mini && row.exercise_id == slot.exercise_id)
+            .count();
         let previous_weight_lb = blk
             .logged_sets
             .iter()
             .rev()
             .find(|row| !row.is_myo_mini && row.exercise_id == slot.exercise_id)
-            .map(|row| row.display_weight_lb);
+            .map(|row| row.display_weight_lb)
+            // After a starting guess, set 2 uses the load worked out from set 1 instead.
+            .filter(|_| slot.load_basis != LoadBasis::FirstSet || sets_of_this_exercise != 1);
         active.input_weight_lb = previous_weight_lb.unwrap_or(slot.display_setting_lb);
         active.input_reps = ((slot.reps_min + slot.reps_max) / 2).max(1);
         active.input_rir = slot.target_rir;
@@ -5022,6 +5090,7 @@ impl State {
                     missing_equipment: Vec::new(),
                     is_missing_exercise: false,
                     snapped_up_to_min: false,
+                    load_basis: Default::default(),
                 }],
                 total_rounds: rounds,
                 current_round: 1,
@@ -5490,6 +5559,7 @@ impl State {
 
     pub fn log_current_set(&mut self, now_ms: i64, tx: &mut Tx) {
         let session_eq = self.active_session_equipment();
+        let step_lb = self.unconstrained_step_lb();
         let Some(active) = &mut self.active else {
             return;
         };
@@ -5627,6 +5697,16 @@ impl State {
             completed_at: Some(now_sec),
         };
         let _ = self.store.upsert_workout_set(&ws, now_sec);
+        // The first logged set of a never-logged lift replaces the starting guess for later sets.
+        if let (Some(ex), Some(planned)) = (ex_spec, blk.slots.get_mut(slot_idx)) {
+            // Set 1 was undone and is being logged again.
+            if planned.load_basis == LoadBasis::FirstSet
+                && !blk.logged_sets.iter().any(|row| row.exercise_id == planned.exercise_id)
+            {
+                planned.load_basis = LoadBasis::StartingGuess;
+            }
+            retune_starting_guess(planned, ex, &session_eq, &ws, step_lb);
+        }
         active.all_session_sets.push(ws);
 
         blk.logged_sets.push(LoggedRow {
@@ -5724,6 +5804,7 @@ impl State {
             active.rest_started_at_ms = now_ms;
             active.rest_duration_sec = blk.rest_between_sets_sec as i32;
             active.last_active_screen = ActiveScreenKind::Workout;
+            Self::refresh_load_from_first_set(&self.catalog, &session_eq, step_lb, active, b_idx);
             self.start_phase_timer(now_ms, tx);
             self.persist_active_checkpoint(now_ms);
             tx.haptic(Haptic::Notify(HapticOutcome::Success));
@@ -5735,6 +5816,8 @@ impl State {
 
     /// Manually enter Solar Yellow short pause (myo-rep / rest-pause mode) or resume from it.
     pub fn end_short_pause_set_here(&mut self, now_ms: i64, tx: &mut Tx) {
+        let session_eq = self.active_session_equipment();
+        let step_lb = self.unconstrained_step_lb();
         let enter_long_rest = {
             let Some(active) = &mut self.active else {
                 return;
@@ -5750,6 +5833,8 @@ impl State {
                 active.rest_started_at_ms = now_ms;
                 active.rest_duration_sec = blk.rest_between_sets_sec as i32;
                 active.cta_lock_until_ms = now_ms + CTA_LOCK_MS;
+                let block_idx = active.block_idx;
+                Self::refresh_load_from_first_set(&self.catalog, &session_eq, step_lb, active, block_idx);
                 true
             } else {
                 blk.completed = true;
@@ -5823,6 +5908,8 @@ impl State {
     }
 
     pub fn adjust_last_logged_rir(&mut self, new_rir: f32, now_ms: i64, tx: &mut Tx) {
+        let session_eq = self.active_session_equipment();
+        let step_lb = self.unconstrained_step_lb();
         let Some(active) = &mut self.active else {
             return;
         };
@@ -5841,7 +5928,9 @@ impl State {
                     row.rir = new_rir;
                 }
             }
+            Self::refresh_load_from_first_set(&self.catalog, &session_eq, step_lb, active, b_idx);
         }
+        self.sync_active_timer_update(now_ms);
         self.persist_active_checkpoint(now_ms);
         tx.haptic(Haptic::Selection);
     }
@@ -6093,6 +6182,7 @@ impl State {
             return;
         };
         let session_eq = self.active_session_equipment();
+        let step_lb = self.unconstrained_step_lb();
         let total_load = self
             .catalog
             .get(&ex_id)
@@ -6132,6 +6222,7 @@ impl State {
                         new_display_w.min(active.max_display_weight_lb.unwrap_or(f32::INFINITY));
                 }
             }
+            Self::refresh_load_from_first_set(&self.catalog, &session_eq, step_lb, active, block_idx);
         }
         self.overlay = Overlay::None;
         self.sync_active_timer_update(now_ms);
@@ -6160,6 +6251,14 @@ impl State {
             active.all_session_sets.retain(|s| s.id != set_id);
             if let Some(blk) = active.blocks.get_mut(block_idx) {
                 blk.logged_sets.retain(|r| r.set_id != set_id);
+                // The sets that remain decide the next weight, not the one the first set implied.
+                for slot in &mut blk.slots {
+                    if slot.load_basis == LoadBasis::FirstSet
+                        && blk.logged_sets.iter().any(|r| r.exercise_id == slot.exercise_id)
+                    {
+                        slot.load_basis = LoadBasis::Known;
+                    }
+                }
                 for (i, r) in blk.logged_sets.iter_mut().enumerate() {
                     r.set_number = (i + 1) as u16;
                 }
@@ -6683,6 +6782,7 @@ impl State {
                     }
                     let presc = if is_unconstrained {
                         prescribe_unconstrained_for_history(
+                            &self.catalog,
                             alt,
                             &self.history,
                             self.default_target_rir,
@@ -6743,6 +6843,7 @@ impl State {
         };
         let mut prescribed = if is_unconstrained {
             prescribe_unconstrained_for_history(
+                &self.catalog,
                 spec,
                 &self.history,
                 self.default_target_rir,
@@ -7142,6 +7243,7 @@ impl State {
                         self.bypass_reacclimation,
                     ),
                     None => prescribe_unconstrained_for_history(
+                        &self.catalog,
                         ex,
                         &self.history,
                         self.default_target_rir,
@@ -7173,6 +7275,7 @@ impl State {
                 self.bypass_reacclimation,
             ),
             None => prescribe_unconstrained_for_history(
+                &self.catalog,
                 spec,
                 &self.history,
                 self.default_target_rir,
@@ -8496,6 +8599,7 @@ fn build_fallback_active_workout(
                 missing_equipment: Vec::new(),
                 is_missing_exercise: true,
                 snapped_up_to_min: false,
+                load_basis: Default::default(),
             }
         };
 
@@ -15609,6 +15713,9 @@ mod tests {
         rt.state.split_override = Some(SplitKind::Upper);
         rt.state.recompute_plan(base_ms);
         assert!(rt.state.plan.blocks.len() >= 2);
+        // Loads for never-logged lifts can be too light to need warm-ups, so give Block 1 the same ones.
+        let b0_sets = rt.state.plan.blocks[0].exercises[0].warmup_sets.clone();
+        rt.state.plan.blocks[1].exercises[0].warmup_sets = b0_sets;
         let b0_warmups = rt.state.plan.blocks[0].exercises[0].warmup_sets.len();
         assert!(b0_warmups >= 1, "Block 0 should have pre-set warm-ups");
 
@@ -16601,6 +16708,7 @@ mod tests {
             let blk = &mut active.blocks[0];
             blk.execution_mode = ExecutionMode::Sequential;
             blk.slots.truncate(1);
+            blk.slots[0].load_basis = LoadBasis::Known;
         }
         let prescribed = s.active.as_ref().unwrap().input_weight_lb;
         let used = prescribed - 10.0;
@@ -16626,5 +16734,87 @@ mod tests {
         let active = s.active.as_ref().unwrap();
         let blk = &active.blocks[active.block_idx];
         assert_eq!(active.input_weight_lb, blk.slots[blk.active_slot].display_setting_lb);
+    }
+
+    #[test]
+    fn first_set_of_a_never_logged_lift_replaces_the_starting_guess() {
+        let t: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(t);
+        let mut tx = Tx::default();
+        s.set_split(SplitKind::Push, t, &mut tx);
+        s.start_workout(t, &mut tx);
+        {
+            let active = s.active.as_mut().unwrap();
+            active.phase = WorkoutPhase::ActiveSet;
+            let blk = &mut active.blocks[0];
+            blk.execution_mode = ExecutionMode::Sequential;
+            blk.total_rounds = 5;
+            blk.slots.truncate(1);
+            blk.slots[0].load_basis = LoadBasis::StartingGuess;
+        }
+        // The user picks a heavier weight and has plenty left, so set 2 should go up again.
+        let used = s.active.as_ref().unwrap().input_weight_lb + 10.0;
+        {
+            let active = s.active.as_mut().unwrap();
+            active.input_weight_lb = used;
+            active.input_reps = active.blocks[0].slots[0].reps_max;
+            active.input_rir = 6.0;
+        }
+        s.log_current_set(t + 60_000, &mut tx);
+        let next = |s: &State| {
+            let active = s.active.as_ref().unwrap();
+            let slot = &active.blocks[0].slots[0];
+            // The rest screen shows the weight to set up.
+            assert_eq!(active.input_weight_lb, slot.display_setting_lb);
+            slot.display_setting_lb
+        };
+        // Correcting set 1 during the rest works set 2 out again, from the RIR buttons or the editor.
+        let easy = next(&s);
+        s.adjust_last_logged_rir(0.0, t + 70_000, &mut tx);
+        assert!(next(&s) < easy, "{} vs {easy}", next(&s));
+        let set_id = s.active.as_ref().unwrap().last_logged_set_id.clone().unwrap();
+        s.open_edit_logged_set(0, set_id, &mut tx);
+        s.edit_set_rir = 6.0;
+        s.save_edited_logged_set(t + 80_000, &mut tx);
+        assert_eq!(next(&s), easy);
+        // So does undoing it and logging it again.
+        s.undo_last_logged_set(t + 90_000, &mut tx);
+        s.active.as_mut().unwrap().input_rir = 0.0;
+        s.log_current_set(t + 100_000, &mut tx);
+        assert!(next(&s) < easy);
+        s.adjust_last_logged_rir(6.0, t + 110_000, &mut tx);
+        s.skip_rest(t + 120_000, &mut tx);
+        // Correcting set 1 once set 2 is on screen updates the weight there too.
+        let edit_first = |s: &mut State, rir: f32, tx: &mut Tx| {
+            let set_id = s.active.as_ref().unwrap().blocks[0].logged_sets[0].set_id.clone();
+            s.open_edit_logged_set(0, set_id, tx);
+            s.edit_set_rir = rir;
+            s.save_edited_logged_set(t + 130_000, tx);
+        };
+        edit_first(&mut s, 0.0, &mut tx);
+        assert!(next(&s) < easy);
+        edit_first(&mut s, 6.0, &mut tx);
+        assert_eq!(next(&s), easy);
+        let active = s.active.as_ref().unwrap();
+        let slot = &active.blocks[0].slots[0];
+        assert_eq!(slot.load_basis, LoadBasis::FirstSet);
+        assert!(slot.display_setting_lb > used, "{} vs {used}", slot.display_setting_lb);
+        assert_eq!(active.input_weight_lb, slot.display_setting_lb);
+
+        // From set 3 on, the weight actually used carries over as usual.
+        s.active.as_mut().unwrap().input_weight_lb = used;
+        s.log_current_set(t + 180_000, &mut tx);
+        s.skip_rest(t + 240_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().input_weight_lb, used);
+
+        // Deleting set 1 leaves the weight of the set that remains, not the one set 1 implied.
+        s.undo_last_logged_set(t + 250_000, &mut tx);
+        s.active.as_mut().unwrap().input_weight_lb = used + 5.0;
+        s.log_current_set(t + 260_000, &mut tx);
+        let set_id = s.active.as_ref().unwrap().blocks[0].logged_sets[0].set_id.clone();
+        s.open_edit_logged_set(0, set_id, &mut tx);
+        s.delete_edited_logged_set(t + 270_000, &mut tx);
+        s.skip_rest(t + 280_000, &mut tx);
+        assert_eq!(s.active.as_ref().unwrap().input_weight_lb, used + 5.0);
     }
 }
