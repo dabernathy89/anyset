@@ -7,7 +7,8 @@ pub mod custom;
 pub mod planner;
 pub mod prescription;
 pub mod recovery;
-pub mod starting_load;
+pub mod schedule;
+mod starting_load;
 
 pub use custom::{
     CustomPlanRequest, custom_workout_from_planned, custom_workout_from_session,
@@ -18,7 +19,7 @@ pub use planner::{
     WarmupMobilityDrill, assign_pre_set_warmups, build_reason_summary,
     compute_slot_pre_set_warmups, effective_session_muscle_cap, estimate_block_min,
     estimate_pre_set_warmup_min, exercise_available, per_session_muscle_cap, plan_workout,
-    prescribe_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained, recommend_split,
+    prescribe_for_history, rank_similar_swaps, rank_similar_swaps_unconstrained,
 };
 pub use prescription::{
     HIGH_REP_TEMPO_MIN_REPS, LoadBasis, PrescribedExercise, TempoPhases, WarmupRampSet,
@@ -34,6 +35,8 @@ pub use recovery::{
     reacclimation_factor_for_days, target_load_from_e1rm, weekly_window_start,
     working_exercise_e1rm,
 };
+pub use conditioning::ready_made_station_workout;
+pub use schedule::{TrainingGoal, TrainingProfile, recommend_split};
 pub use starting_load::retune_starting_guess;
 
 #[cfg(test)]
@@ -287,6 +290,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(plan.chosen_split, SplitKind::Upper);
@@ -543,6 +547,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
 
@@ -589,6 +594,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(cond_plan.chosen_split, SplitKind::Conditioning);
@@ -642,6 +648,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(upper_plan.blocks[0].role, BlockRole::PlyoPrimer);
@@ -671,6 +678,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(
@@ -715,6 +723,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
 
@@ -766,6 +775,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let std_plan = plan_workout(
@@ -790,6 +800,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let ext_plan = plan_workout(
@@ -814,6 +825,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
 
@@ -1451,6 +1463,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
+                    training_profile: TrainingProfile::default(),
                 },
             );
             assert!(!plan.blocks.is_empty(), "split {split:?} should produce blocks");
@@ -1504,6 +1517,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let picked: Vec<&str> = fav_plan
@@ -1541,6 +1555,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         for b in &adv_plan.blocks {
@@ -1589,6 +1604,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let picked: Vec<&str> = plan
@@ -1700,6 +1716,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let stable_ids: Vec<&str> = stable_plan
@@ -1736,6 +1753,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let first_lat = base_push
@@ -1768,6 +1786,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         let rotated_lat = rotated_push
@@ -1824,6 +1843,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
+                        training_profile: TrainingProfile::default(),
                     },
                 );
                 assert!(!plan.blocks.is_empty());
@@ -1873,6 +1893,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(plan.chosen_split, SplitKind::ArmsDelts);
@@ -1917,6 +1938,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(cond.planned_muscle_sets.is_empty());
@@ -1983,6 +2005,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                         bypass_reacclimation: false,
                         now_epoch_sec: now,
+                        training_profile: TrainingProfile::default(),
                     },
                 );
                 let direct = planned_primary_sets(&cat, &plan);
@@ -2095,6 +2118,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         for m in [
@@ -2149,6 +2173,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(full_week.planned_muscle_sets.is_empty());
@@ -2220,6 +2245,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
+                    training_profile: TrainingProfile::default(),
                 },
             );
 
@@ -2423,7 +2449,7 @@ mod tests {
         let mut rec = compute_recovery(&cat, &targets, &[], now, 0);
 
         // Fresh recovery on recommended split names fresh muscles + "is due"
-        let recommended = recommend_split(&rec);
+        let recommended = recommend_split(&rec, &TrainingProfile::default());
         let fresh_summary = build_reason_summary(&rec, recommended, recommended);
         assert!(
             fresh_summary.contains("are fresh") && fresh_summary.contains("is due"),
@@ -2495,6 +2521,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(arms_plan.chosen_split, SplitKind::ArmsDelts);
@@ -2542,6 +2569,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(chest_back_plan.chosen_split, SplitKind::ChestBack);
@@ -2601,6 +2629,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                     bypass_reacclimation: false,
                     now_epoch_sec: now,
+                    training_profile: TrainingProfile::default(),
                 },
             );
             assert!(
@@ -2758,6 +2787,7 @@ mod tests {
                 show_high_rep_tempo_cues: false,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(
@@ -2978,6 +3008,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(
@@ -3014,6 +3045,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert_eq!(plan_preset_only.warmup_min, 0);
@@ -3462,6 +3494,7 @@ mod tests {
             show_high_rep_tempo_cues: true,
             bypass_reacclimation: false,
             now_epoch_sec: now,
+            training_profile: TrainingProfile::default(),
         }
     }
 
@@ -3706,10 +3739,10 @@ mod tests {
             for t in targets.iter_mut().filter(|t| prioritize && priority.contains(&t.muscle)) {
                 t.priority_weight = 1.4;
             }
-            train(&cat, &targets, &[0, 1, 2, 4, 5], 6, |history, rec, now| {
-                let split = recommend_split(rec);
-                let plan =
-                    plan_workout(&cat, &plain_request(&eq, history, rec, &prefs, split, 75, now));
+            train(&cat, &targets, &[0, 1, 2, 4, 5], 8, |history, rec, now| {
+                let mut req = plain_request(&eq, history, rec, &prefs, SplitKind::Lower, 75, now);
+                req.split_override = None;
+                let plan = plan_workout(&cat, &req);
                 for (m, sets) in &plan.planned_muscle_sets {
                     assert!(*sets <= 10.0 + 1e-3, "{m:?}: {sets}");
                 }
@@ -3720,8 +3753,215 @@ mod tests {
         let (normal, prioritized) = (run(false), run(true));
         for m in priority {
             let (before, after) =
-                (weekly_sets(&cat, &normal, m, 6), weekly_sets(&cat, &prioritized, m, 6));
+                (weekly_sets(&cat, &normal, m, 8), weekly_sets(&cat, &prioritized, m, 8));
             assert!(after >= before + 1.5, "{m:?}: {before:.1} -> {after:.1}");
         }
+    }
+
+    fn machine_gym_with_stations() -> Vec<LocationEquipment> {
+        let mut eq = full_gym_with_stations();
+        let stack = eq.iter().find(|e| e.equipment_id == "selectorized_machine").unwrap().clone();
+        for id in ["leg_extension", "leg_curl", "seated_cable_row", "calf_raise_machine"] {
+            eq.push(LocationEquipment { equipment_id: id.into(), ..stack.clone() });
+        }
+        eq
+    }
+
+    /// Eight weeks of the app's own recommendations, with each planned set logged.
+    fn follow_recommendations(
+        cat: &ExerciseCatalog,
+        eq: &[LocationEquipment],
+        days: &[i64],
+        minutes: u16,
+        profile: TrainingProfile,
+    ) -> Vec<PlannedWorkout> {
+        let prefs = HashMap::new();
+        train(cat, &standard_targets(0), days, 8, |history, rec, now| {
+            let mut req = plain_request(eq, history, rec, &prefs, SplitKind::Lower, minutes, now);
+            req.split_override = None;
+            req.training_profile = profile;
+            plan_workout(cat, &req)
+        })
+        .0
+    }
+
+    #[test]
+    fn three_or_fewer_lifting_days_recommend_full_body() {
+        let cat = load_real_catalog();
+        let eq = machine_gym_with_stations();
+        for lifting_days in 1..=3u8 {
+            let profile = TrainingProfile { lifting_days: Some(lifting_days), ..Default::default() };
+            let days: Vec<i64> = (0..i64::from(lifting_days)).map(|d| d * 2).collect();
+            let plans = follow_recommendations(&cat, &eq, &days, 45, profile);
+            assert!(plans.iter().all(|p| p.recommended_split == SplitKind::FullBody));
+        }
+        let rec = compute_recovery(&cat, &standard_targets(0), &[], 1_700_000_000, 0);
+        let four = TrainingProfile { lifting_days: Some(4), ..Default::default() };
+        assert_ne!(recommend_split(&rec, &four), SplitKind::FullBody);
+
+        // With nothing set, it follows how often the user lifted in the past week
+        let auto = TrainingProfile::default();
+        let plans = follow_recommendations(&cat, &eq, &[0, 2, 4], 45, auto);
+        assert!(plans.iter().all(|p| p.recommended_split == SplitKind::FullBody));
+        let mut busy = rec.clone();
+        busy.lifting_days_this_week = 3;
+        assert_ne!(recommend_split(&busy, &auto), SplitKind::FullBody);
+    }
+
+    #[test]
+    fn mixed_goal_recommends_conditioning_at_the_chosen_frequency() {
+        let cat = load_real_catalog();
+        let eq = machine_gym_with_stations();
+        for (lifting, conditioning, days) in [
+            (Some(3), 2u8, vec![0i64, 1, 2, 4, 5]),
+            (Some(3), 1, vec![0, 2, 4, 5]),
+            (Some(2), 3, vec![0, 1, 3, 4, 6]),
+            (Some(4), 2, vec![0, 1, 2, 3, 4, 5]),
+            (None, 2, vec![0, 1, 2, 4, 5]),
+        ] {
+            let profile = TrainingProfile {
+                goal: TrainingGoal::Mixed,
+                lifting_days: lifting,
+                conditioning_days: conditioning,
+            };
+            let plans = follow_recommendations(&cat, &eq, &days, 45, profile);
+            for (week, plans) in plans.chunks(days.len()).enumerate() {
+                let splits: Vec<_> = plans.iter().map(|p| p.recommended_split).collect();
+                let count = splits.iter().filter(|s| **s == SplitKind::Conditioning).count();
+                assert_eq!(count, conditioning as usize, "{lifting:?} week {week}: {splits:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_finisher_does_not_count_as_a_conditioning_day() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let lift = |i: i64| mk_completed_set(&format!("l{i}"), "bench-press", 135.0, 8, 2.0, now - i * 60);
+        let row = |i: i64, at: i64| WorkoutSet {
+            set_kind: SetKind::Station,
+            actual_duration_sec: Some(240.0),
+            ..mk_completed_set(&format!("r{i}"), "rowing-machine", 0.0, 1, 2.0, at - i * 60)
+        };
+        let mut sets: Vec<WorkoutSet> = (1..=9).map(lift).collect();
+        sets.extend((1..=3).map(|i| row(i, now)));
+        sets.extend((1..=5).map(|i| row(i, now - 2 * 86_400)));
+        let rec = compute_recovery(&cat, &[], &sets, now, 0);
+        assert_eq!((rec.lifting_days_this_week, rec.conditioning_days_this_week), (1, 1));
+    }
+
+    #[test]
+    fn training_days_are_classified_by_time_not_by_set_count() {
+        let cat = load_real_catalog();
+        let now = 1_700_000_000i64;
+        let lift = |i: i64, rir: f32| {
+            mk_completed_set(&format!("l{i}"), "bench-press", 135.0, 8, rir, now - i * 60)
+        };
+        let cardio = |i: i64, sec: f32| WorkoutSet {
+            set_kind: SetKind::Station,
+            actual_duration_sec: Some(sec),
+            ..mk_completed_set(&format!("c{i}"), "rowing-machine", 0.0, 1, 2.0, now - i * 60)
+        };
+        let days = |sets: Vec<WorkoutSet>| {
+            let rec = compute_recovery(&cat, &[], &sets, now, 0);
+            (rec.lifting_days_this_week, rec.conditioning_days_this_week)
+        };
+        let emom_finisher = (1..=8).map(|i| lift(i, 2.0)).chain((1..=10).map(|i| cardio(i, 60.0)));
+        assert_eq!(days(emom_finisher.collect()), (1, 0));
+        let run_with_arms = vec![lift(1, 2.0), lift(2, 2.0), cardio(1, 2400.0)];
+        assert_eq!(days(run_with_arms), (0, 1));
+        // Easy rehab sets are not a lifting day
+        assert_eq!(days((1..=3).map(|i| lift(i, 6.0)).collect()), (0, 0));
+    }
+
+    #[test]
+    fn long_sessions_do_not_switch_to_tired_muscles() {
+        let cat = load_real_catalog();
+        let eq = machine_gym_with_stations();
+        let prefs = HashMap::new();
+        let now = 1_700_000_000i64;
+        let mut rec = compute_recovery(&cat, &standard_targets(0), &[], now, 0);
+        for (m, s) in rec.muscles.iter_mut() {
+            (s.readiness, s.weekly_effective_sets) = if m.is_lower() {
+                (0.35, 8.0)
+            } else if m.is_pull() {
+                (0.45, s.weekly_target_sets - 2.0)
+            } else {
+                (1.0, 0.0)
+            };
+            s.due_score = s.readiness * (s.weekly_target_sets - s.weekly_effective_sets).max(0.0);
+        }
+        for minutes in [60, 75, 90] {
+            let mut req = plain_request(&eq, &[], &rec, &prefs, SplitKind::Push, minutes, now);
+            req.split_override = None;
+            req.training_profile.lifting_days = Some(5);
+            let plan = plan_workout(&cat, &req);
+            assert!(
+                matches!(plan.chosen_split, SplitKind::Push | SplitKind::Upper),
+                "{minutes} min: {:?}",
+                plan.chosen_split
+            );
+        }
+    }
+
+    #[test]
+    fn recommended_lower_days_mostly_train_legs() {
+        let cat = load_real_catalog();
+        let mut lower_days = 0;
+        for (eq, days, minutes) in [
+            (machine_gym_with_stations(), vec![0i64, 1, 3, 4], 60u16),
+            (machine_gym_with_stations(), vec![0, 1, 2, 4, 5], 60),
+            (commercial_gym_equipment(), vec![0, 1, 2, 4, 5], 60),
+            (home_gym_equipment(), vec![0, 1, 3, 4], 30),
+        ] {
+            for plan in follow_recommendations(&cat, &eq, &days, minutes, TrainingProfile::default()) {
+                if plan.chosen_split != SplitKind::Lower || plan.blocks.is_empty() {
+                    continue;
+                }
+                lower_days += 1;
+                let (mut legs, mut all) = (0u32, 0u32);
+                for b in &plan.blocks {
+                    for p in &b.exercises {
+                        all += u32::from(b.sets);
+                        if cat.get(&p.exercise_id).unwrap().primary_muscles().any(|m| m.is_lower()) {
+                            legs += u32::from(b.sets);
+                        }
+                    }
+                }
+                assert!(legs * 2 > all, "{legs} of {all} sets train legs on a Lower day");
+            }
+        }
+        assert!(lower_days > 0);
+    }
+
+    #[test]
+    fn ready_made_station_workout_alternates_running_with_available_stations() {
+        let cat = load_real_catalog();
+        let none = HashMap::new();
+        let full = ready_made_station_workout(&cat, &full_gym_with_stations(), &none, 90);
+        assert_eq!(full.len(), 16);
+        assert!(full.iter().step_by(2).all(|id| id == "treadmill-running"));
+        for id in ["ski-erg", "sled-push", "sled-row", "walking-lunge", "wall-ball"] {
+            assert!(full.contains(&id.to_string()), "{id} missing from {full:?}");
+        }
+        let short = ready_made_station_workout(&cat, &full_gym_with_stations(), &none, 30);
+        assert_eq!(short.len(), 4);
+
+        // Without running or any gear it still works, and respects exclusions
+        let no_run: HashMap<_, _> = ["running", "burpees"]
+            .map(|id| (id.to_string(), ExercisePreference::Excluded))
+            .into();
+        assert!(ready_made_station_workout(&cat, &[], &no_run, 45).is_empty());
+        let outdoors = ready_made_station_workout(&cat, &[], &none, 45);
+        assert_eq!(outdoors[0], "running");
+        assert!(outdoors.contains(&"burpees".to_string()));
+
+        // Rowing instead of running leaves the rower's station step to the air bike
+        let no_runs: HashMap<_, _> = ["running", "treadmill-running"]
+            .map(|id| (id.to_string(), ExercisePreference::Excluded))
+            .into();
+        let rowing = ready_made_station_workout(&cat, &full_gym_with_stations(), &no_runs, 90);
+        assert_eq!(rowing[0], "rowing-machine");
+        assert!(rowing.contains(&"air-bike".to_string()), "{rowing:?}");
     }
 }

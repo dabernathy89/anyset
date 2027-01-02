@@ -182,6 +182,52 @@ pub(crate) fn custom_workouts_sheet(s: &State, now_ms: i64, insets: SafeInsets) 
         );
     }
 
+    if s.training_profile.goal == anyset_engine::TrainingGoal::Mixed {
+        let exercises = s.ready_made_station_exercises();
+        if !exercises.is_empty() {
+            let stations: Vec<&str> = exercises
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .filter_map(|id| s.catalog.get(id).map(|e| e.name.as_str()))
+                .collect();
+            list = list.child(
+                col()
+                    .key("cw_ready_made_stations")
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(Color::srgb(BG_RECESS))
+                    .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+                    .child(
+                        text("READY-MADE")
+                            .font(mono(10.0, 700.0))
+                            .color(Color::srgb(TEXT_SECONDARY)),
+                    )
+                    .child(
+                        text("Station Workout")
+                            .font(sans(16.0, 700.0))
+                            .color(Color::srgb(TEXT_PRIMARY)),
+                    )
+                    .child(
+                        text(format!("About 1 km of running or erg before each: {}", stations.join(" · ")))
+                            .font(sans(13.0, 400.0))
+                            .color(Color::srgb(TEXT_SECONDARY))
+                            .wrap(),
+                    )
+                    .child(
+                        keycap("cw_ready_made_open_btn", "Review & Start", false, 48.0)
+                            .w_full()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                st.open_ready_made_station_workout(now_ms, tx);
+                            }),
+                    ),
+            );
+        }
+    }
+
     if s.custom_workouts.is_empty() {
         list = list.child(
             col()

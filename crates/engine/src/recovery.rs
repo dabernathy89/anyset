@@ -26,6 +26,11 @@ pub struct RecoverySnapshot {
     /// Systemic / CNS / aerobic readiness (`0.0`..=`1.0`), impacted by heavy compounds,
     /// plyometrics, and cardio/conditioning blocks.
     pub systemic_readiness: f32,
+    /// Days in the weekly window that were mostly lifting.
+    pub lifting_days_this_week: u8,
+    /// Days in the weekly window that were mostly conditioning. A short finisher after lifting
+    /// doesn't make a day count.
+    pub conditioning_days_this_week: u8,
 }
 
 /// RIR-normalized Epley estimated 1RM (total load).
@@ -81,6 +86,13 @@ fn conditioning_local_fatigue(minutes: f32) -> f32 {
     MAX_CONDITIONING_LOCAL_FATIGUE * (1.0 - (-minutes.max(0.0) / 20.0).exp())
 }
 
+/// Time one lifting set takes with its rest, for telling lifting days from conditioning days.
+const MIN_PER_LIFTING_SET: f32 = 3.0;
+
+fn conditioning_set_min(set: &WorkoutSet) -> f32 {
+    set.actual_duration_sec.unwrap_or(180.0).max(0.0) / 60.0
+}
+
 /// Start of the weekly volume window: local midnight six days ago, so it covers today and the
 /// previous six days. Counting calendar days keeps last week's workout on this weekday out, whatever
 /// time it was done.
@@ -107,6 +119,8 @@ pub fn compute_recovery(
     let mut local_fatigue: HashMap<MuscleGroup, f32> = HashMap::new();
     let mut conditioning_min: HashMap<MuscleGroup, f32> = HashMap::new();
     let mut systemic_fatigue = 0.0f32;
+    // Approximate minutes of lifting and of conditioning on each local day
+    let mut minutes_by_day: HashMap<i64, (f32, f32)> = HashMap::new();
 
     let seven_days_sec = 7 * 24 * 3600;
     let week_start = weekly_window_start(now_epoch_sec, utc_offset_sec);
@@ -133,9 +147,23 @@ pub fn compute_recovery(
             continue;
         };
 
+        if completed_at >= week_start {
+            let day = minutes_by_day
+                .entry(((completed_at - week_start) / 86_400).min(6))
+                .or_default();
+            if !is_conditioning_set(ex, set) {
+                // Easy sets that don't count toward weekly volume don't make a lifting day either.
+                if counts_toward_weekly_volume(ex, set) {
+                    day.0 += MIN_PER_LIFTING_SET;
+                }
+            } else if ex.category != ExerciseCategory::Plyometrics || set.set_kind != SetKind::Working {
+                day.1 += conditioning_set_min(set);
+            }
+        }
+
         // Conditioning / Cardio / Plyo sets contribute both systemic fatigue and local muscular fatigue
         if is_conditioning_set(ex, set) {
-            let duration_min = set.actual_duration_sec.unwrap_or(180.0).max(0.0) / 60.0;
+            let duration_min = conditioning_set_min(set);
             let rpe_mult = (set.actual_rpe.unwrap_or(7.5) / 8.0).clamp(0.5, 1.4);
             let sys_decay = (-age_hours / 30.0).exp();
             systemic_fatigue += 0.06 * duration_min.min(20.0) * rpe_mult * sys_decay;
@@ -209,9 +237,15 @@ pub fn compute_recovery(
         );
     }
 
+    let conditioning_days = minutes_by_day.values().filter(|(lift, cond)| cond > lift).count();
+    let lifting_days =
+        minutes_by_day.values().filter(|(lift, cond)| *lift > 0.0 && lift >= cond).count();
+
     RecoverySnapshot {
         muscles,
         systemic_readiness: (1.0 - systemic_fatigue).clamp(0.15, 1.0),
+        lifting_days_this_week: lifting_days as u8,
+        conditioning_days_this_week: conditioning_days as u8,
     }
 }
 

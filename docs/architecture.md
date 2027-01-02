@@ -131,6 +131,13 @@ To support both traditional progressive overload and cardio/plyometric/condition
    - It re-ranks exercises to hit the highest-`Due` muscles matching the chosen split while respecting a configurable **Fatigue Guardrail** (e.g., if Quads are at 35% readiness from yesterday, it still includes lower-body work if the user picked Full Body, biasing toward recovered posterior chain/hamstrings or lighter stimulus rather than junk volume).
    - Completing the overridden session naturally updates each muscle's readiness and rolling 7-day volume, so **tomorrow's recommendation automatically adapts** without manual calendar rescheduling.
 
+**Training plan (optional, opened from Today or Settings):** a goal (build muscle, or lift and condition), lifting days per week and, for the mixed goal, conditioning days per week (`crates/engine/src/schedule.rs`). It only changes the recommendation, never an override.
+   - With no number set, lifting days are counted from the past week: today plus the lifting days already in it. So a new user starts with Full Body and moves to splits after training a fourth day.
+   - Splits follow recovery and weekly deficits. Small muscles that mostly get helper work (calves, forearms, traps and similar) count a quarter toward that choice, since they would otherwise always look overdue.
+   - At three or fewer lifting days, lifting days are Full Body. The mixed goal assumes three when no number is set.
+   - The mixed goal spreads conditioning days between lifting days, counting the last seven calendar days. A short finisher after lifting doesn't count as one. The custom workout library also offers a ready-made Station Workout that alternates running with the gym's stations.
+   - A recommended split has to fill most of the time with its own muscles. If it can't, because the gym or this week's targets leave too little to train, the app recommends the split with the most useful work instead, usually Full Body. A split the user picks still fills the whole time budget.
+
 ### 3.3 Time-Budget Packing Algorithm
 Given `target_minutes` (e.g., 20, 30, 45, 60, 75, 90) and optional toggles (`include_warmup`, `include_plyo`, `include_cardio`, `include_stretch`):
 1. Reserve `warmup_mins` (5–7 min if enabled), `plyo_mins` (6–8 min primer before main lifting while CNS is fresh, gated by readiness), `cardio_mins` (8–12 min conditioning finisher after lifting), and `stretch_mins` (4–6 min if enabled).

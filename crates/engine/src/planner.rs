@@ -13,6 +13,7 @@ use crate::prescription::{
     PrescribedExercise, WarmupRampSet, calculate_feeler_warmup, calculate_warmup_ramp,
     prescribe_exercise,
 };
+use crate::schedule::{TrainingProfile, recommend_split};
 use crate::recovery::{
     ReacclimationNotice, RecoverySnapshot, detect_reacclimation, working_exercise_e1rm,
 };
@@ -104,6 +105,8 @@ pub struct PlanRequest<'a> {
     /// Skip the post-layoff load reduction ("Use Full Load").
     pub bypass_reacclimation: bool,
     pub now_epoch_sec: i64,
+    /// The user's optional training days and goal, used to recommend a split.
+    pub training_profile: TrainingProfile,
 }
 
 pub(crate) fn scaled_rest_sec(base_sec: u16, scale: f32) -> u16 {
@@ -118,42 +121,6 @@ pub fn exercise_available(ex: &ExerciseSpec, location_equipment: &[LocationEquip
             .iter()
             .any(|le| le.available && le.equipment_id == *req)
     })
-}
-
-/// Recommends the split with the highest recovery-weighted muscle due score.
-pub fn recommend_split(recovery: &RecoverySnapshot) -> SplitKind {
-    let sum_due = |pred: fn(MuscleGroup) -> bool| -> f32 {
-        recovery
-            .muscles
-            .values()
-            .filter(|m| pred(m.muscle))
-            .map(|m| m.due_score)
-            .sum()
-    };
-
-    let lower = sum_due(MuscleGroup::is_lower);
-    let push = sum_due(MuscleGroup::is_push);
-    let pull = sum_due(MuscleGroup::is_pull);
-    let upper = push + pull;
-
-    // If systemic readiness is low, prefer an isolated upper/push/pull day over heavy lower
-    let lower_adj = if recovery.systemic_readiness < 0.55 {
-        lower * 0.65
-    } else {
-        lower
-    };
-
-    if lower_adj >= upper * 0.65 && lower_adj >= 10.0 {
-        SplitKind::Lower
-    } else if push > pull * 1.25 {
-        SplitKind::Push
-    } else if pull > push * 1.25 {
-        SplitKind::Pull
-    } else if upper >= 10.0 {
-        SplitKind::Upper
-    } else {
-        SplitKind::FullBody
-    }
 }
 
 fn muscle_matches_split(m: MuscleGroup, split: SplitKind) -> bool {
@@ -245,6 +212,15 @@ pub fn build_reason_summary(
     let split = split_short_name(chosen);
 
     if chosen == recommended {
+        if chosen == SplitKind::Conditioning {
+            return match recovery.conditioning_days_this_week {
+                0 => "First conditioning day this week · Conditioning is due".to_string(),
+                n => format!(
+                    "{n} conditioning {} this week · Conditioning is due",
+                    if n == 1 { "day" } else { "days" }
+                ),
+            };
+        }
         if recovery.systemic_readiness < 0.55 {
             return format!(
                 "Systemic fatigue is elevated · lighter {} session due",
@@ -869,8 +845,110 @@ fn plan_cardio_finisher(
 /// Synthesizes a ready-to-run workout matching location equipment, caps, time budget,
 /// recovery state, and optional split override ("Recommend, Never Force").
 pub fn plan_workout(catalog: &ExerciseCatalog, req: &PlanRequest<'_>) -> PlannedWorkout {
-    let recommended_split = recommend_split(req.recovery);
-    let chosen_split = req.split_override.unwrap_or(recommended_split);
+    let due = recommend_split(req.recovery, &req.training_profile);
+    let first = plan_split(catalog, req, due, due);
+    let recommended = if fills_its_split(catalog, &first, req.target_duration_min) {
+        first
+    } else {
+        best_alternative(catalog, req, first)
+    };
+    match req.split_override {
+        Some(split) if split != recommended.chosen_split => {
+            plan_split(catalog, req, recommended.recommended_split, split)
+        }
+        _ => recommended,
+    }
+}
+
+/// Main sets that train the plan's own split, and all main sets.
+fn split_set_counts(catalog: &ExerciseCatalog, plan: &PlannedWorkout) -> (u32, u32) {
+    let (mut inside, mut all) = (0, 0);
+    for b in plan.blocks.iter().filter(|b| b.role == BlockRole::Main) {
+        for ex in b.exercises.iter().filter_map(|p| catalog.get(&p.exercise_id)) {
+            all += u32::from(b.sets);
+            if ex.primary_muscles().any(|m| muscle_matches_split(m, plan.chosen_split)) {
+                inside += u32::from(b.sets);
+            }
+        }
+    }
+    (inside, all)
+}
+
+/// Session length a single split can usually fill. Time beyond it goes to other muscles.
+const SPLIT_MINUTES: u16 = 60;
+/// Main sets for its own muscles that make a split worth one of those longer sessions.
+const FULL_SPLIT_SETS: u32 = 12;
+
+/// Whether a recommended split has enough work left this week to be worth a session: mostly its own
+/// muscles, and not far shorter than requested. Full Body and Conditioning always qualify.
+fn fills_its_split(catalog: &ExerciseCatalog, plan: &PlannedWorkout, minutes: u16) -> bool {
+    if matches!(plan.chosen_split, SplitKind::FullBody | SplitKind::Conditioning) {
+        return true;
+    }
+    let (inside, all) = split_set_counts(catalog, plan);
+    let mostly_inside =
+        inside * 2 > all || (minutes > SPLIT_MINUTES && inside >= FULL_SPLIT_SETS);
+    let enough_min = 0.7 * f32::from(minutes.min(SPLIT_MINUTES));
+    mostly_inside && f32::from(plan.estimated_duration_min) >= enough_min
+}
+
+/// Muscles below this readiness don't count as a reason to recommend a different split.
+const RECOVERED_READINESS: f32 = 0.5;
+/// How many more useful sets another split needs before it replaces the one most due.
+const MIN_EXTRA_SETS: u32 = 4;
+
+/// Main sets that train at least one recovered muscle of the plan's own split.
+fn recovered_split_sets(
+    catalog: &ExerciseCatalog,
+    recovery: &RecoverySnapshot,
+    plan: &PlannedWorkout,
+) -> u32 {
+    let recovered =
+        |m| recovery.muscles.get(&m).is_none_or(|s| s.readiness >= RECOVERED_READINESS);
+    plan.blocks
+        .iter()
+        .filter(|b| b.role == BlockRole::Main)
+        .flat_map(|b| b.exercises.iter().map(|p| (u32::from(b.sets), p)))
+        .filter(|(_, p)| {
+            catalog.get(&p.exercise_id).is_some_and(|ex| {
+                ex.primary_muscles()
+                    .any(|m| muscle_matches_split(m, plan.chosen_split) && recovered(m))
+            })
+        })
+        .map(|(sets, _)| sets)
+        .sum()
+}
+
+/// The most due split can be one this gym can't train further, for example quads with no leg
+/// extension once glutes have hit their weekly target. Recommends whichever split has the most useful
+/// work instead.
+fn best_alternative(
+    catalog: &ExerciseCatalog,
+    req: &PlanRequest<'_>,
+    first: PlannedWorkout,
+) -> PlannedWorkout {
+    let mut best_sets = recovered_split_sets(catalog, req.recovery, &first);
+    let mut best = first;
+    for split in [SplitKind::Lower, SplitKind::Upper, SplitKind::FullBody] {
+        if split == best.chosen_split {
+            continue;
+        }
+        let plan = plan_split(catalog, req, split, split);
+        let sets = recovered_split_sets(catalog, req.recovery, &plan);
+        // With nothing left to train this week, Full Body is the honest label for the empty day.
+        if sets >= best_sets + MIN_EXTRA_SETS || (best_sets == 0 && split == SplitKind::FullBody) {
+            (best, best_sets) = (plan, sets);
+        }
+    }
+    best
+}
+
+fn plan_split(
+    catalog: &ExerciseCatalog,
+    req: &PlanRequest<'_>,
+    recommended_split: SplitKind,
+    chosen_split: SplitKind,
+) -> PlannedWorkout {
 
     let warmup_min_f = if req.include_warmup {
         if req.include_pre_set_warmups { 3.0 } else { 6.0 }

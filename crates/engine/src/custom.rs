@@ -80,6 +80,15 @@ pub fn prescribe_unconstrained_for_history(
     }
 }
 
+/// Duration of one block. Conditioning the user picked is a full effort, not a short finisher.
+fn estimate_custom_block_min(block: &PlannedBlock) -> f32 {
+    if block.execution_mode == ExecutionMode::ForTime {
+        estimate_block_min(&PlannedBlock { role: BlockRole::Main, ..block.clone() })
+    } else {
+        estimate_block_min(block)
+    }
+}
+
 fn missing_exercise_placeholder(slot: &CustomWorkoutSlot, default_rir: f32) -> PrescribedExercise {
     let reps_min = slot.target_reps_min.unwrap_or(8);
     let reps_max = slot.target_reps_max.unwrap_or(reps_min.max(12));
@@ -522,7 +531,7 @@ pub fn materialize_custom_workout(
 
     let warmup_min = if req.workout.include_warmup { 6 } else { 0 };
     let stretch_min = if req.workout.include_stretch { 5 } else { 0 };
-    let work_min: f32 = blocks.iter().map(estimate_block_min).sum();
+    let work_min: f32 = blocks.iter().map(estimate_custom_block_min).sum();
     let estimated_duration_min =
         (work_min + warmup_min as f32 + pre_set_warmup_min as f32 + stretch_min as f32)
             .ceil()

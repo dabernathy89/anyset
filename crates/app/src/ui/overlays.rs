@@ -88,6 +88,12 @@ pub fn overlay_layer(s: &State, cx: &mut Cx<State>) -> Option<El> {
                 insets,
             ))
         }
+        Overlay::TrainingPlan => Some(bottom_sheet(
+            "training_plan_sheet",
+            "Training Plan",
+            insets,
+            training_plan_section(s, now_ms),
+        )),
         Overlay::MuscleReadiness { tab } => Some(muscle_readiness_sheet(s, *tab, now_ms, insets)),
         Overlay::SessionDetail { session_id } => {
             Some(session_detail_sheet(s, session_id, now_ms, insets))
@@ -5668,6 +5674,11 @@ fn settings_sync_sheet(s: &State, now_ms: i64, insets: SafeInsets) -> El {
                     .wrap(),
                 )
                 .child(
+                    keycap("settings_training_plan_btn", "Training Days & Goal →", false, 48.0)
+                        .w_full()
+                        .on_press(|st: &mut State, tx: &mut Tx| st.open_training_plan(tx)),
+                )
+                .child(
                     keycap(
                         "settings_muscle_targets_btn",
                         "Muscle Targets & Priority →",
@@ -5805,6 +5816,91 @@ fn rest_scale_keycap(
                 .font(mono(11.0, 700.0))
                 .color(Color::srgb(mult_col)),
         )
+}
+
+fn training_plan_section(s: &State, now_ms: i64) -> El {
+    let profile = s.training_profile;
+    let mixed = profile.goal == anyset_engine::TrainingGoal::Mixed;
+    let choice = |key: String, label: &str, a11y: String, active: bool| -> El {
+        keycap(key, label.to_string(), active, 48.0).label(a11y).grow(1.0).min_w(0.0).px(4.0)
+    };
+    let setting = |title: &str, options: El| -> El {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(title.to_string())
+                    .font(sans(14.0, 700.0))
+                    .color(Color::srgb(TEXT_PRIMARY)),
+            )
+            .child(options)
+    };
+
+    let mut goal_row = row().w_full().gap(6.0);
+    for (goal, key, label) in [
+        (anyset_engine::TrainingGoal::BuildMuscle, "plan_goal_muscle", "Build muscle"),
+        (anyset_engine::TrainingGoal::Mixed, "plan_goal_mixed", "Lift + condition"),
+    ] {
+        goal_row = goal_row.child(
+            choice(key.into(), label, format!("Goal: {label}"), profile.goal == goal).on_press(
+                move |st: &mut State, tx: &mut Tx| st.set_training_goal(goal, now_ms, tx),
+            ),
+        );
+    }
+
+    let mut lifting_row = row().w_full().gap(4.0);
+    for days in [None, Some(2u8), Some(3), Some(4), Some(5), Some(6)] {
+        let (key, label, a11y) = match days {
+            None => ("auto".to_string(), "Auto".to_string(), "Lifting days: automatic".to_string()),
+            Some(d) => (d.to_string(), d.to_string(), format!("{d} lifting days a week")),
+        };
+        lifting_row = lifting_row.child(
+            choice(format!("plan_lifting_{key}"), &label, a11y, profile.lifting_days == days)
+                .on_press(move |st: &mut State, tx: &mut Tx| st.set_lifting_days(days, now_ms, tx)),
+        );
+    }
+
+    let mut section = col()
+        .key("training_plan_section")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(10.0)
+        .radius(6.0)
+        .fill(Color::srgb(BG_RECESS))
+        .border_sides([1.0, 1.0, 1.0, 1.0], Color::srgb(BORDER_HAIRLINE))
+        .child(setting("Goal", goal_row))
+        .child(setting("Lifting Days per Week", lifting_row));
+
+    if mixed {
+        let mut conditioning_row = row().w_full().gap(4.0);
+        for days in 1..=4u8 {
+            conditioning_row = conditioning_row.child(
+                choice(
+                    format!("plan_conditioning_{days}"),
+                    &days.to_string(),
+                    format!("{days} conditioning days a week"),
+                    profile.conditioning_days == days,
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    st.set_conditioning_days(days, now_ms, tx)
+                }),
+            );
+        }
+        section = section.child(setting("Conditioning Days per Week", conditioning_row));
+    }
+
+    let effect = match (mixed, profile.lifting_days) {
+        (false, None) => "Auto recommends Full Body up to three lifting days a week, and splits beyond that.",
+        (true, None) | (_, Some(0..=3)) => "Lifting days are Full Body, so each muscle is trained often.",
+        (_, Some(_)) => "Lifting days follow the split that is most due.",
+    };
+    section.child(
+        text(format!("{effect} You can change any day on Today."))
+            .font(sans(12.0, 400.0))
+            .color(Color::srgb(TEXT_SECONDARY))
+            .wrap(),
+    )
 }
 
 fn training_preferences_section(s: &State, now_ms: i64) -> El {
