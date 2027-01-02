@@ -14,6 +14,7 @@ pub struct MuscleStatus {
     pub readiness: f32,
     /// Fractional effective hard sets (`RIR <= 4`) completed today and in the previous six days.
     pub weekly_effective_sets: f32,
+    /// Includes the extra sets for a priority muscle.
     pub weekly_target_sets: f32,
     /// Combined priority score for recommending today's split/exercises.
     pub due_score: f32,
@@ -188,7 +189,7 @@ pub fn compute_recovery(
     let mut muscles = HashMap::with_capacity(MuscleGroup::ALL.len());
     for mg in MuscleGroup::ALL {
         let tgt = target_map.get(&mg);
-        let weekly_target = tgt.map(|t| t.weekly_target_sets).unwrap_or(10.0);
+        let weekly_target = tgt.map(|t| t.effective_weekly_target_sets()).unwrap_or(10.0);
         let priority = tgt.map(|t| t.priority_weight).unwrap_or(1.0);
         let completed = weekly_sets.get(&mg).copied().unwrap_or(0.0);
         let fatigue = local_fatigue.get(&mg).copied().unwrap_or(0.0);

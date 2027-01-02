@@ -638,7 +638,24 @@ impl MuscleTarget {
             updated_at: now,
         }
     }
+
+    pub fn is_priority(&self) -> bool {
+        self.priority_weight >= 1.25
+    }
+
+    /// The weekly target to train toward: the chosen target, plus `PRIORITY_EXTRA_SETS` for a
+    /// priority muscle. `weekly_target_sets` itself never changes, so turning priority off restores it.
+    pub fn effective_weekly_target_sets(&self) -> f32 {
+        if self.is_priority() {
+            self.weekly_target_sets + PRIORITY_EXTRA_SETS
+        } else {
+            self.weekly_target_sets
+        }
+    }
 }
+
+/// Extra weekly sets for a muscle the user marked as a priority.
+pub const PRIORITY_EXTRA_SETS: f32 = 4.0;
 
 /// Sentinel `location_id` for workouts executed with no bound gym location (unconstrained mode).
 pub const UNCONSTRAINED_LOCATION_ID: &str = "none";

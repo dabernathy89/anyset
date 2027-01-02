@@ -3638,4 +3638,90 @@ mod tests {
             assert_eq!(chest(local(0, 7), local(0, 18)), 1.0);
         }
     }
+
+    /// Trains the app's plans on the given weekdays for `weeks` weeks and returns every plan.
+    /// Each planned set is logged as prescribed.
+    fn train(
+        cat: &ExerciseCatalog,
+        targets: &[MuscleTarget],
+        days: &[i64],
+        weeks: i64,
+        plan: impl Fn(&[WorkoutSet], &RecoverySnapshot, i64) -> PlannedWorkout,
+    ) -> (Vec<PlannedWorkout>, Vec<WorkoutSet>) {
+        let mut history: Vec<WorkoutSet> = Vec::new();
+        let mut plans = Vec::new();
+        for week in 0..weeks {
+            for day in days {
+                let now = 1_700_438_400 + (week * 7 + day) * 86_400 + 18 * 3600;
+                let rec = compute_recovery(cat, targets, &history, now, 0);
+                let planned = plan(&history, &rec, now);
+                for (i, b) in planned.blocks.iter().enumerate() {
+                    for p in &b.exercises {
+                        let strength = b.execution_mode != ExecutionMode::ForTime
+                            && b.execution_mode != ExecutionMode::Interval;
+                        for n in 0..b.sets {
+                            let mut set = mk_completed_set(
+                                &format!("{now}-{i}-{}-{n}", p.exercise_id),
+                                &p.exercise_id,
+                                p.total_load_lb,
+                                p.reps_max,
+                                2.0,
+                                now + 60 * (i as i64 * 10 + n as i64),
+                            );
+                            if !strength {
+                                set.set_kind = SetKind::Station;
+                                set.actual_duration_sec = Some(180.0);
+                            }
+                            history.push(set);
+                        }
+                    }
+                }
+                plans.push(planned);
+            }
+        }
+        (plans, history)
+    }
+
+    /// Average weekly sets for a muscle, skipping the first two weeks.
+    fn weekly_sets(cat: &ExerciseCatalog, history: &[WorkoutSet], m: MuscleGroup, weeks: i64) -> f32 {
+        let from = 1_700_438_400 + 14 * 86_400;
+        let total: f32 = history
+            .iter()
+            .filter(|s| s.completed_at.unwrap() >= from)
+            .filter_map(|s| Some((s, cat.get(&s.exercise_id)?)))
+            .filter(|(s, ex)| counts_toward_weekly_volume(ex, s))
+            .flat_map(|(_, ex)| ex.muscles.iter().filter(|c| c.muscle == m).map(|c| c.weight))
+            .sum();
+        total / (weeks - 2) as f32
+    }
+
+    #[test]
+    fn priority_muscles_get_more_weekly_sets_within_session_caps() {
+        let cat = load_real_catalog();
+        let eq = commercial_gym_equipment();
+        let prefs = HashMap::new();
+        let priority = [MuscleGroup::Chest, MuscleGroup::SideDelts, MuscleGroup::Biceps];
+        let run = |prioritize: bool| {
+            let mut targets = standard_targets(0);
+            for t in targets.iter_mut().filter(|t| prioritize && priority.contains(&t.muscle)) {
+                t.priority_weight = 1.4;
+            }
+            train(&cat, &targets, &[0, 1, 2, 4, 5], 6, |history, rec, now| {
+                let split = recommend_split(rec);
+                let plan =
+                    plan_workout(&cat, &plain_request(&eq, history, rec, &prefs, split, 75, now));
+                for (m, sets) in &plan.planned_muscle_sets {
+                    assert!(*sets <= 10.0 + 1e-3, "{m:?}: {sets}");
+                }
+                plan
+            })
+            .1
+        };
+        let (normal, prioritized) = (run(false), run(true));
+        for m in priority {
+            let (before, after) =
+                (weekly_sets(&cat, &normal, m, 6), weekly_sets(&cat, &prioritized, m, 6));
+            assert!(after >= before + 1.5, "{m:?}: {before:.1} -> {after:.1}");
+        }
+    }
 }
