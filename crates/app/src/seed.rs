@@ -1,6 +1,7 @@
 //! Offline catalog loading (708-exercise RepDB SQLite seed with built-in fallback)
 //! and first-run location/equipment/history bootstrapping in `LocalStore`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyset_catalog::ExerciseCatalog;
@@ -335,12 +336,54 @@ fn writable_catalog_path() -> Option<PathBuf> {
 
 /// Ensures first-run Home Gym, Commercial Gym, standard muscle targets, and sample
 /// prior-week sets exist so recovery gauges and 55 lb Home Gym cap adaptation work immediately.
+///
+/// Sample data is not queued for sync, because it would overwrite the real data of the user's other
+/// devices. The first sync uploads whatever part of it the server doesn't have.
 pub fn ensure_seeded(store: &mut LocalStore, now_sec: i64) {
     if let Ok(locs) = store.list_locations() {
         if !locs.is_empty() {
+            unqueue_sample_data(store);
             return;
         }
     }
+    let queued_before: HashSet<String> = store
+        .pending_outbox(i64::MAX as usize)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|op| op.op_id)
+        .collect();
+    write_sample_data(store, now_sec);
+    let _ = store.discard_unsent_ops(|op| !queued_before.contains(&op.op_id));
+    let _ = store.set_setting(SAMPLE_DATA_UNQUEUED_KEY, "1");
+}
+
+const SAMPLE_DATA_UNQUEUED_KEY: &str = "sample_data_unqueued";
+
+/// Older versions queued the sample data. Takes it back out of the outbox of a device that has never
+/// synced, and leaves anything the user changed since.
+fn unqueue_sample_data(store: &mut LocalStore) {
+    if !matches!(store.get_setting(SAMPLE_DATA_UNQUEUED_KEY), Ok(None)) {
+        return;
+    }
+    if !matches!(store.last_synced_seq(), Ok(0)) {
+        return;
+    }
+    // The Home Gym was the first thing written, and the rest of the sample data has the same
+    // timestamp, except for the sample sets.
+    let first = store.pending_outbox(1).unwrap_or_default();
+    let seeded_at = first
+        .first()
+        .filter(|op| op.entity_type == "location" && op.payload_json.contains(HOME_LOC_ID))
+        .map(|op| op.created_at);
+    if let Some(seeded_at) = seeded_at {
+        let _ = store.discard_unsent_ops(|op| {
+            op.created_at == seeded_at || op.payload_json.contains("\"id\":\"seed-")
+        });
+    }
+    let _ = store.set_setting(SAMPLE_DATA_UNQUEUED_KEY, "1");
+}
+
+fn write_sample_data(store: &mut LocalStore, now_sec: i64) {
 
     let _ = store.upsert_location(&Location {
         id: HOME_LOC_ID.into(),
@@ -1278,4 +1321,32 @@ fn builtin_repdb_specs() -> Vec<ExerciseSpec> {
             image_peak: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_data_is_added_without_queuing_it_for_sync() {
+        let mut store = LocalStore::open_in_memory("phone").unwrap();
+        ensure_seeded(&mut store, 1_000_000);
+        assert_eq!(store.list_locations().unwrap().len(), 2);
+        assert!(store.pending_outbox(1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sample_data_queued_by_an_older_version_is_dropped_but_user_changes_are_kept() {
+        let mut store = LocalStore::open_in_memory("phone").unwrap();
+        write_sample_data(&mut store, 1_000_000);
+        let mut edited = store.list_location_equipment(HOME_LOC_ID).unwrap().remove(0);
+        edited.updated_at = 1_000_500;
+        let op = store.upsert_location_equipment(&edited).unwrap();
+
+        ensure_seeded(&mut store, 2_000_000);
+        let pending = store.pending_outbox(100).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op_id, op.op_id);
+        assert_eq!(store.list_locations().unwrap().len(), 2);
+    }
 }

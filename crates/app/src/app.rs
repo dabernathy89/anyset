@@ -33,6 +33,7 @@ use anyset_openset::{
 use anyset_storage::LocalStore;
 use anyset_sync::{
     SyncClient, SyncConfig, SyncError, SyncResponse, build_sync_request, commit_sync_response,
+    needs_another_round,
 };
 use anyset_vision_bridge::{
     ScanEvalSummary, VisionClient, VisionError, VisionScanRequest, VisionScanResponse,
@@ -327,8 +328,17 @@ pub enum VisionScanState {
 pub enum SyncStatus {
     Idle,
     Syncing,
-    Synced { pushed: usize, pulled: usize, seq: i64 },
+    /// `unapplied` counts pulled changes that were set aside because they could not be applied.
+    Synced { pushed: usize, pulled: usize, unapplied: usize, seq: i64 },
     Error(String),
+}
+
+/// Totals across the round trips of one sync.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncTotals {
+    pub pushed: usize,
+    pub pulled: usize,
+    pub unapplied: usize,
 }
 
 pub struct SyncJobOutcome {
@@ -606,6 +616,7 @@ pub struct State {
     pub sync_status: SyncStatus,
     pub waker: Option<Waker>,
     pub sync_rx: Option<mpsc::Receiver<SyncJobOutcome>>,
+    pub sync_totals: SyncTotals,
     pub last_openset_export: Option<String>,
     pub share_feedback: Option<String>,
     // Phase 4: Gym Vision Equipment Scanner (Native Photo Picker -> Gemini Decision 2)
@@ -858,6 +869,9 @@ impl State {
         if let Some(tok) = auth_token {
             sync_config = sync_config.with_auth_token(tok);
         }
+        if sync_config.is_configured() {
+            let _ = store.adopt_sync_target(&sync_config.target());
+        }
 
         let locations = store.list_locations().unwrap_or_default();
         let active_location_id = locations
@@ -1067,6 +1081,7 @@ impl State {
             sync_status: SyncStatus::Idle,
             waker: None,
             sync_rx: None,
+            sync_totals: SyncTotals::default(),
             last_openset_export: None,
             share_feedback: None,
             vision_state: VisionScanState::Idle,
@@ -1665,6 +1680,11 @@ impl State {
         self.sync_url_input = TextEdit::new(cfg.base_url.clone());
         self.sync_user_input = TextEdit::new(cfg.user_id.clone());
         self.sync_token_input = TextEdit::new(cfg.auth_token.clone().unwrap_or_default());
+        if cfg.target() != self.sync_config.target() {
+            // A reply from the previous server must not be applied to the new one's position.
+            self.sync_rx = None;
+            self.sync_status = SyncStatus::Idle;
+        }
         self.sync_config = cfg;
     }
 
@@ -1877,6 +1897,16 @@ impl State {
             tx.haptic(Haptic::Notify(HapticOutcome::Warning));
             return;
         }
+        if let Err(e) = self.store.bind_sync_target(&self.sync_config.target()) {
+            self.sync_status = SyncStatus::Error(e.to_string());
+            return;
+        }
+        self.sync_totals = SyncTotals::default();
+        self.start_sync_round();
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    fn start_sync_round(&mut self) {
         let req = match build_sync_request(&self.store, self.sync_config.batch_limit) {
             Ok(r) => r,
             Err(e) => {
@@ -1891,7 +1921,6 @@ impl State {
 
         self.sync_status = SyncStatus::Syncing;
         self.sync_rx = Some(receiver);
-        tx.haptic(Haptic::Impact(ImpactStrength::Light));
 
         std::thread::spawn(move || {
             let result = client.post_sync_with_backoff(&req, 3);
@@ -1912,11 +1941,22 @@ impl State {
             match outcome.result {
                 Ok(resp) => match commit_sync_response(&mut self.store, &outcome.sent_ids, &resp) {
                     Ok(apply_res) => {
-                        self.sync_status = SyncStatus::Synced {
-                            pushed: outcome.sent_ids.len(),
-                            pulled: apply_res.applied_count,
-                            seq: apply_res.latest_seq,
-                        };
+                        self.sync_totals.pushed += outcome.sent_ids.len();
+                        self.sync_totals.pulled += apply_res.applied_count;
+                        self.sync_totals.unapplied += apply_res.unapplied_count;
+                        match needs_another_round(&self.store, &resp) {
+                            Ok(true) => self.start_sync_round(),
+                            Ok(false) => {
+                                let SyncTotals { pushed, pulled, unapplied } = self.sync_totals;
+                                self.sync_status = SyncStatus::Synced {
+                                    pushed,
+                                    pulled,
+                                    unapplied,
+                                    seq: apply_res.latest_seq,
+                                };
+                            }
+                            Err(e) => self.sync_status = SyncStatus::Error(e.to_string()),
+                        }
                         if apply_res.applied_count > 0 {
                             self.reload_custom_entities_from_store();
                             if self.active.is_none() {
@@ -4541,7 +4581,14 @@ impl State {
         let Some(slot) = blk.slots.get(blk.active_slot) else {
             return;
         };
-        active.input_weight_lb = slot.display_setting_lb;
+        // Start from the weight used on the previous set of this exercise, not the original target.
+        let previous_weight_lb = blk
+            .logged_sets
+            .iter()
+            .rev()
+            .find(|row| !row.is_myo_mini && row.exercise_id == slot.exercise_id)
+            .map(|row| row.display_weight_lb);
+        active.input_weight_lb = previous_weight_lb.unwrap_or(slot.display_setting_lb);
         active.input_reps = ((slot.reps_min + slot.reps_max) / 2).max(1);
         active.input_rir = slot.target_rir;
         active.short_pause_burst = 0;
@@ -4571,6 +4618,9 @@ impl State {
 
         active.max_display_weight_lb = max_lb;
         active.weight_step_lb = step_lb;
+        if let (Some(previous), Some(max_lb)) = (previous_weight_lb, max_lb) {
+            active.input_weight_lb = previous.min(max_lb);
+        }
 
         // Default conditioning distance & increment based on equipment / station
         let eq = catalog
@@ -5833,7 +5883,7 @@ impl State {
             ) else {
                 return;
             };
-            let _ = self.store.delete_workout_set(&set_id);
+            let _ = self.store.delete_workout_set(&set_id, now_ms / 1000);
             active.all_session_sets.retain(|s| s.id != set_id);
             let Some(blk) = active.blocks.get_mut(b_idx) else {
                 return;
@@ -6100,7 +6150,7 @@ impl State {
             return;
         }
 
-        let _ = self.store.delete_workout_set(&set_id);
+        let _ = self.store.delete_workout_set(&set_id, now_ms / 1000);
         if let Some(active) = &mut self.active {
             active.all_session_sets.retain(|s| s.id != set_id);
             if let Some(blk) = active.blocks.get_mut(block_idx) {
@@ -10406,52 +10456,55 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut raw_bytes = Vec::new();
-            let mut chunk = [0u8; 8192];
-            let mut content_len: Option<usize> = None;
-            let mut body_offset: Option<usize> = None;
-            loop {
-                let n = stream.read(&mut chunk).unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw_bytes.extend_from_slice(&chunk[..n]);
-                if body_offset.is_none() {
-                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&raw_bytes[..pos]);
-                        for line in head.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().ok();
-                                }
-                            }
-                        }
-                        body_offset = Some(pos + 4);
-                    }
-                }
-                if let (Some(off), Some(cl)) = (body_offset, content_len) {
-                    if raw_bytes.len() >= off + cl {
+            // Round 1 pulls from an empty server. Round 2 sends what it was missing.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut body_offset: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
                         break;
                     }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if body_offset.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().ok();
+                                    }
+                                }
+                            }
+                            body_offset = Some(pos + 4);
+                        }
+                    }
+                    if let (Some(off), Some(cl)) = (body_offset, content_len) {
+                        if raw_bytes.len() >= off + cl {
+                            break;
+                        }
+                    }
                 }
+                let body = &raw_bytes[body_offset.unwrap()..];
+                let req: anyset_sync::SyncRequest = serde_json::from_slice(body).unwrap();
+                let count = req.ops.len();
+                let resp_body = serde_json::to_string(&SyncResponse {
+                    accepted_count: count,
+                    deduped_count: 0,
+                    latest_seq: count as i64,
+                    new_ops: req.ops,
+                })
+                .unwrap();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http.as_bytes()).unwrap();
             }
-            let body = &raw_bytes[body_offset.unwrap()..];
-            let req: anyset_sync::SyncRequest = serde_json::from_slice(body).unwrap();
-            let count = req.ops.len();
-            let resp_body = serde_json::to_string(&SyncResponse {
-                accepted_count: count,
-                deduped_count: 0,
-                latest_seq: count as i64,
-                new_ops: req.ops,
-            })
-            .unwrap();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp_body.len(),
-                resp_body
-            );
-            stream.write_all(http.as_bytes()).unwrap();
         });
 
         let base_ms: i64 = 1_798_500_000_000;
@@ -10461,7 +10514,7 @@ mod tests {
         };
         let mut st = State::new_in_memory(base_ms);
         st.configure_sync(SyncConfig::new(format!("http://{addr}"), "demo-user"));
-        assert!(st.pending_outbox_count() > 0);
+        assert_eq!(st.pending_outbox_count(), 0, "sample data is not queued");
 
         let mut rt = Runtime::new(st, view::view, (412.0, 915.0), env);
         rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
@@ -10476,15 +10529,16 @@ mod tests {
         assert_eq!(rt.state.sync_status, SyncStatus::Syncing);
 
         // Poll until background thread finishes (fast loopback)
-        for _ in 0..40 {
-            if rt.state.poll_background_sync(base_ms + 500) {
+        for _ in 0..200 {
+            rt.state.poll_background_sync(base_ms + 500);
+            if rt.state.sync_status != SyncStatus::Syncing {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         srv.join().unwrap();
 
-        assert!(matches!(rt.state.sync_status, SyncStatus::Synced { .. }));
+        assert!(matches!(rt.state.sync_status, SyncStatus::Synced { pushed: 1.., .. }));
         assert_eq!(rt.state.pending_outbox_count(), 0);
         assert!(rt.state.last_synced_seq() > 0);
     }
@@ -16527,5 +16581,36 @@ mod tests {
             .filter(|o| o.entity_type == "custom_workout")
             .count();
         assert_eq!(extra_cw_ops, 0, "touching last_used_at must not queue a custom_workout sync op");
+    }
+
+    #[test]
+    fn next_set_starts_from_the_weight_used_on_the_previous_set() {
+        let t: i64 = 1_798_500_000_000;
+        let mut s = State::new_in_memory(t);
+        let mut tx = Tx::default();
+        s.set_split(SplitKind::Push, t, &mut tx);
+        s.start_workout(t, &mut tx);
+        {
+            let active = s.active.as_mut().unwrap();
+            active.phase = WorkoutPhase::ActiveSet;
+            let blk = &mut active.blocks[0];
+            blk.execution_mode = ExecutionMode::Sequential;
+            blk.slots.truncate(1);
+        }
+        let prescribed = s.active.as_ref().unwrap().input_weight_lb;
+        let used = prescribed - 10.0;
+        s.active.as_mut().unwrap().input_weight_lb = used;
+        s.log_current_set(t + 60_000, &mut tx);
+        s.skip_rest(t + 120_000, &mut tx);
+
+        let active = s.active.as_ref().unwrap();
+        assert_eq!((active.block_idx, active.blocks[0].current_round), (0, 2));
+        assert_eq!(active.input_weight_lb, used);
+
+        // The next exercise still starts from its own prescription.
+        s.complete_current_block_early(t + 180_000, &mut tx);
+        let active = s.active.as_ref().unwrap();
+        let blk = &active.blocks[active.block_idx];
+        assert_eq!(active.input_weight_lb, blk.slots[blk.active_slot].display_setting_lb);
     }
 }
