@@ -61,10 +61,10 @@ cargo run -p anyset-catalog --bin seed_catalog
 rune dev
 
 # Verify Rune checks / dependency pin consistency
-rune check --manifest-path crates/app/Cargo.toml
-rune check --pins-only --manifest-path crates/app/Cargo.toml
+rune check
+rune check --pins-only
 
-# Build Android release APK (requires Android SDK/NDK + kotlinc + rune-cli)
+# Build Android release APK (requires Android SDK/NDK + rune-cli)
 source scripts/android-env.sh
 rune android build --release --manifest-path crates/app/Cargo.toml --abi arm64-v8a
 
@@ -73,8 +73,7 @@ scripts/ios-build.sh --install
 ```
 
 - `crates/app/build.rs` reads `ANYSET_DEFAULT_API_URL` from the environment or gitignored `anyset.local.env`, and embeds `data/generated/catalog.sqlite` (setting `cfg(has_bundled_catalog)`) if present.
-- Rune is pinned to an exact Git revision in `crates/app/Cargo.toml`. Do not bump it casually without running `rune check --pins-only --manifest-path crates/app/Cargo.toml` and full headless tests.
-- **Cloud / remote agent VMs:** Default startup (`.agents/environment.json` -> `scripts/remote-env-setup.sh`) skips `rune-cli` and Android NDK to keep cold starts fast. Any provisioned VM can opt in on demand by running `ANYSET_REMOTE_ANDROID=1 bash scripts/remote-env-setup.sh` (installs Android NDK, `kotlinc`, `aarch64-linux-android` target, and pinned `rune-cli` onto `PATH`) or `ANYSET_INSTALL_RUNE_CLI=1 bash scripts/remote-env-setup.sh` (`rune-cli` only).
+- Rune is pinned to an exact Git revision in `crates/app/Cargo.toml`. Do not bump it casually without running `rune check --pins-only` and full headless tests.
 
 ### Cloudflare Worker (`cloudflare/`)
 ```bash
