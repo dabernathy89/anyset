@@ -8,7 +8,7 @@ use anyset_domain::{
 };
 use anyset_engine::{
     CustomPlanRequest, PlannedWorkout, custom_workout_from_planned, custom_workout_from_session,
-    display_to_total_load_opt, materialize_custom_workout, total_to_display_setting_opt,
+    display_to_total_load_opt, materialize_custom_workout, ready_made_station_workout, total_to_display_setting_opt,
 };
 use anyset_openset::{export_custom_workout, import_custom_workout_json};
 use rune::{Haptic, HapticOutcome, ImpactStrength, Share, TextEdit, Tx};
@@ -77,6 +77,51 @@ impl State {
         self.cw_feedback = None;
         self.overlay = Overlay::CustomWorkoutBuilder;
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    /// Exercises for the ready-made station workout at the active gym, or empty if it has too few.
+    pub fn ready_made_station_exercises(&self) -> Vec<String> {
+        ready_made_station_workout(
+            &self.catalog,
+            &self.location_equipment,
+            &self.exercise_preferences,
+            self.target_duration_min,
+        )
+    }
+
+    /// Opens the ready-made station workout as an unsaved draft to edit, save or start.
+    pub fn open_ready_made_station_workout(&mut self, now_ms: i64, tx: &mut Tx) {
+        let exercises = self.ready_made_station_exercises();
+        if exercises.is_empty() {
+            return;
+        }
+        self.open_new_custom_workout(now_ms, CustomBuilderReturn::CustomWorkouts, tx);
+        self.cw_draft.notes =
+            Some("Cover about 1 km on the run or erg before each station. Keep a pace you can hold to the end.".into());
+        self.cw_draft.include_warmup = true;
+        self.cw_draft.blocks = exercises
+            .into_iter()
+            .map(|exercise_id| CustomWorkoutBlock {
+                id: format!("cwb-{}", Uuid::now_v7()),
+                execution_mode: ExecutionMode::ForTime,
+                group_label: None,
+                slots: vec![CustomWorkoutSlot {
+                    exercise_id,
+                    target_weight_lb: None,
+                    target_reps_min: None,
+                    target_reps_max: None,
+                    target_rir: None,
+                }],
+                sets: 1,
+                rest_between_sets_sec: 30,
+                block_time_cap_sec: None,
+                work_interval_sec: None,
+                intra_set_rest_sec: None,
+                tempo_cue: None,
+            })
+            .collect();
+        self.cw_draft_name = TextEdit::new("Station Workout".to_string());
+        self.cw_draft_dirty = true;
     }
 
     pub fn open_edit_custom_workout(&mut self, workout_id: &str, tx: &mut Tx) {

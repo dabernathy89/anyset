@@ -21,7 +21,7 @@ use anyset_domain::{
 };
 use anyset_engine::{
     BlockRole, LoadBasis, PlanRequest, PlannedBlock, PlannedWorkout, PrescribedExercise,
-    RecoverySnapshot,
+    RecoverySnapshot, TrainingGoal, TrainingProfile,
     SwapCandidate, WarmupMobilityDrill, WarmupRampSet, assign_pre_set_warmups,
     automatic_tempo_for_exercise, compute_recovery, compute_slot_pre_set_warmups,
     display_to_total_load_opt, plan_workout, prescribe_exercise, prescribe_for_history,
@@ -257,6 +257,7 @@ pub enum Overlay {
     ConfirmDeleteCustomExercise {
         exercise_id: String,
     },
+    TrainingPlan,
     MuscleReadiness {
         tab: MuscleSheetTab,
     },
@@ -675,6 +676,8 @@ pub struct State {
     pub exercise_preferences: HashMap<String, ExercisePreference>,
     pub include_advanced_lifts: bool,
     pub show_high_rep_tempo_cues: bool,
+    /// Optional training days and goal, used to recommend a split.
+    pub training_profile: TrainingProfile,
     pub swap_prefer_mode: bool,
     pub show_pre_set_warmup_style_info: bool,
     // Custom Workouts library & builder draft state
@@ -988,6 +991,7 @@ impl State {
         let default_hands_free_myo_reps = bool_setting(&store, "hands_free_myo_reps", false);
         let include_advanced_lifts = bool_setting(&store, "include_advanced_auto_picks", false);
         let show_high_rep_tempo_cues = bool_setting(&store, "show_high_rep_tempo_cues", true);
+        let training_profile = load_training_profile(&store);
 
         let recovery = compute_recovery(
             &catalog,
@@ -1018,6 +1022,7 @@ impl State {
                 show_high_rep_tempo_cues,
                 bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
+                training_profile,
             },
         );
 
@@ -1140,6 +1145,7 @@ impl State {
             exercise_preferences,
             include_advanced_lifts,
             show_high_rep_tempo_cues,
+            training_profile,
             swap_prefer_mode: false,
             show_pre_set_warmup_style_info: false,
             custom_workouts,
@@ -2200,6 +2206,7 @@ impl State {
                 show_high_rep_tempo_cues: self.show_high_rep_tempo_cues,
                 bypass_reacclimation: self.bypass_reacclimation,
                 now_epoch_sec: now_sec,
+                training_profile: self.training_profile,
             },
         );
         for exercise_id in self.added_plan_exercise_ids.clone() {
@@ -2280,6 +2287,45 @@ impl State {
         );
         self.recompute_plan(now_ms);
         tx.haptic(Haptic::Selection);
+    }
+
+    pub fn open_training_plan(&mut self, tx: &mut Tx) {
+        self.overlay = Overlay::TrainingPlan;
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+    }
+
+    fn update_training_profile(&mut self, profile: TrainingProfile, now_ms: i64, tx: &mut Tx) {
+        self.training_profile = profile;
+        for (key, value) in [
+            (GOAL_KEY, profile.goal.as_setting_str().to_string()),
+            (LIFTING_DAYS_KEY, profile.lifting_days.map(|d| d.to_string()).unwrap_or_default()),
+            (CONDITIONING_DAYS_KEY, profile.conditioning_days.to_string()),
+        ] {
+            let _ = self.store.set_setting(key, &value);
+        }
+        self.recompute_plan(now_ms);
+        tx.haptic(Haptic::Selection);
+    }
+
+    pub fn set_training_goal(&mut self, goal: TrainingGoal, now_ms: i64, tx: &mut Tx) {
+        self.update_training_profile(TrainingProfile { goal, ..self.training_profile }, now_ms, tx);
+    }
+
+    /// `None` goes back to choosing splits from recovery alone.
+    pub fn set_lifting_days(&mut self, lifting_days: Option<u8>, now_ms: i64, tx: &mut Tx) {
+        self.update_training_profile(
+            TrainingProfile { lifting_days, ..self.training_profile },
+            now_ms,
+            tx,
+        );
+    }
+
+    pub fn set_conditioning_days(&mut self, conditioning_days: u8, now_ms: i64, tx: &mut Tx) {
+        self.update_training_profile(
+            TrainingProfile { conditioning_days, ..self.training_profile },
+            now_ms,
+            tx,
+        );
     }
 
     pub fn toggle_show_high_rep_tempo_cues(&mut self, now_ms: i64, tx: &mut Tx) {
@@ -8700,6 +8746,23 @@ fn build_fallback_active_workout(
     Some(active)
 }
 
+const GOAL_KEY: &str = "training_goal";
+const LIFTING_DAYS_KEY: &str = "lifting_days_per_week";
+const CONDITIONING_DAYS_KEY: &str = "conditioning_days_per_week";
+
+fn load_training_profile(store: &LocalStore) -> TrainingProfile {
+    let setting = |key: &str| store.get_setting(key).ok().flatten().unwrap_or_default();
+    let days = |key: &str, max: u8| {
+        setting(key).trim().parse::<u8>().ok().filter(|d| (1..=max).contains(d))
+    };
+    TrainingProfile {
+        goal: TrainingGoal::from_setting_str(&setting(GOAL_KEY)),
+        lifting_days: days(LIFTING_DAYS_KEY, 7),
+        conditioning_days: days(CONDITIONING_DAYS_KEY, 7)
+            .unwrap_or(TrainingProfile::DEFAULT_CONDITIONING_DAYS),
+    }
+}
+
 fn normalize_target_rir(v: f32) -> f32 {
     if v <= 1.5 {
         1.0
@@ -9251,6 +9314,7 @@ pub fn start() {
                             show_high_rep_tempo_cues: s.show_high_rep_tempo_cues,
                             bypass_reacclimation: false,
                             now_epoch_sec: s.now_ms / 1000,
+                            training_profile: TrainingProfile::default(),
                         },
                     );
                 }
@@ -10321,6 +10385,7 @@ mod tests {
                     show_high_rep_tempo_cues: state.show_high_rep_tempo_cues,
                     bypass_reacclimation: false,
                     now_epoch_sec: base_ms / 1000,
+                    training_profile: TrainingProfile::default(),
                 },
             );
         }
@@ -11890,7 +11955,7 @@ mod tests {
         }
 
         // Toggling Keep Screen On mid-workout in Settings takes effect on Resume
-        tap(&mut rt, "keep_screen_on_toggle", 0.5);
+        tap_scrolled(&mut rt, "keep_screen_on_toggle", 0.5);
         assert!(!rt.state.keep_screen_on);
         tap(&mut rt, "overlay_close_btn", 0.55);
         tap(&mut rt, "resume_workout_btn", 0.6);
@@ -12318,6 +12383,7 @@ mod tests {
                 show_high_rep_tempo_cues: true,
                 bypass_reacclimation: false,
                 now_epoch_sec: now_sec,
+                training_profile: TrainingProfile::default(),
             },
         );
         assert!(
@@ -13521,6 +13587,80 @@ mod tests {
         assert_eq!(session.status, "abandoned");
         assert!(!session.include_stretch);
         assert!(relaunch(state, base_ms + 64_000).active.is_none());
+    }
+
+    #[test]
+    fn training_plan_settings_drive_the_recommended_split_and_survive_relaunch() {
+        let base_ms: i64 = 1_798_500_000_000;
+        let db_path = std::env::temp_dir().join(format!("anyset-plan-{}.sqlite", Uuid::now_v7()));
+        let open = || {
+            State::from_store_with_label_and_platform(
+                load_catalog(),
+                LocalStore::open(&db_path, "test-device").expect("open temp sqlite"),
+                base_ms,
+                "Temp SQLite".into(),
+                Box::new(RecordingPlatformBridge::default()),
+            )
+        };
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(open(), view::view, (360.0, 800.0), env);
+        rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(base_ms as u64));
+        rt.frame(0.0);
+        assert_eq!(rt.state.training_profile, TrainingProfile::default());
+
+        rt.wheel(200.0, 400.0, -900.0);
+        rt.frame(0.05);
+        tap_scrolled(&mut rt, "today_training_plan_btn", 0.1);
+        assert_eq!(rt.state.overlay, Overlay::TrainingPlan);
+        rt.frame(0.15);
+        for key in ["plan_goal_muscle", "plan_goal_mixed", "plan_lifting_auto", "plan_lifting_6"] {
+            let (x, _) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!((0.0..350.0).contains(&x), "{key} overflows at x={x}");
+        }
+        assert!(rt.find("plan_conditioning_2").is_none());
+        tap_scrolled(&mut rt, "plan_lifting_5", 0.18);
+        assert_ne!(rt.state.plan.recommended_split, SplitKind::FullBody);
+        tap_scrolled(&mut rt, "plan_lifting_3", 0.2);
+        assert_eq!(rt.state.plan.recommended_split, SplitKind::FullBody);
+        assert_eq!(rt.state.plan.chosen_split, SplitKind::FullBody);
+
+        tap_scrolled(&mut rt, "plan_goal_mixed", 0.3);
+        tap_scrolled(&mut rt, "plan_conditioning_3", 0.4);
+        let expected = TrainingProfile {
+            goal: TrainingGoal::Mixed,
+            lifting_days: Some(3),
+            conditioning_days: 3,
+        };
+        assert_eq!(rt.state.training_profile, expected);
+
+        // The custom workout library offers the station workout as an unsaved, editable draft
+        rt.update(|s, tx| s.open_custom_workouts_library(tx));
+        rt.frame(0.5);
+        tap_scrolled(&mut rt, "cw_ready_made_open_btn", 0.6);
+        assert_eq!(rt.state.overlay, Overlay::CustomWorkoutBuilder);
+        assert_eq!(rt.state.cw_draft_name.text, "Station Workout");
+        let blocks = &rt.state.cw_draft.blocks;
+        assert!(blocks.len() >= 4 && blocks.len() % 2 == 0);
+        assert!(blocks.iter().all(|b| b.execution_mode == ExecutionMode::ForTime));
+        assert!(rt.state.custom_workouts.is_empty());
+
+        // An override still wins over the plan
+        rt.update(|s, _| s.overlay = Overlay::None);
+        rt.frame(0.7);
+        tap_scrolled(&mut rt, "split_lower", 0.8);
+        assert_eq!(rt.state.plan.chosen_split, SplitKind::Lower);
+
+        drop(rt);
+        let mut reopened = open();
+        assert_eq!(reopened.training_profile, expected);
+        reopened.update_training_profile(
+            TrainingProfile { goal: TrainingGoal::BuildMuscle, lifting_days: None, ..expected },
+            base_ms,
+            &mut Tx::default(),
+        );
+        drop(reopened);
+        assert_eq!(open().training_profile.lifting_days, None);
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]

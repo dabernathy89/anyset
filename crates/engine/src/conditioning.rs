@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyset_catalog::ExerciseCatalog;
 use anyset_domain::{
-    ExerciseCategory, ExercisePreference, ExerciseSpec, ExecutionMode, SetKind,
+    ExerciseCategory, ExercisePreference, ExerciseSpec, ExecutionMode, LocationEquipment, SetKind,
 };
 
 use crate::planner::{
@@ -319,4 +319,53 @@ pub(crate) fn plan_conditioning_blocks(
         }
     }
     blocks
+}
+
+/// Steps of the ready-made station workout, in order. Each lists interchangeable exercises.
+const READY_MADE_STEPS: &[&[&str]] = &[
+    &["ski-erg"],
+    &["sled-push"],
+    &["sled-row"],
+    &["burpees"],
+    &["rowing-machine", "air-bike"],
+    &["kettlebell-farmers-walk", "dumbbell-farmers-walk", "sandbag-carry"],
+    &["walking-lunge"],
+    &["wall-ball", "kettlebell-swing"],
+    &["jump-rope", "mountain-climbers"],
+];
+
+/// The most steps in one ready-made workout.
+const READY_MADE_MAX_STEPS: usize = 8;
+
+/// Exercise ids, in order, for a workout that alternates running with stations the location has.
+/// Uses an erg when running is excluded. Empty if fewer than two stations are available.
+pub fn ready_made_station_workout(
+    catalog: &ExerciseCatalog,
+    location_equipment: &[LocationEquipment],
+    preferences: &HashMap<String, ExercisePreference>,
+    minutes: u16,
+) -> Vec<String> {
+    let usable = |id: &&str| {
+        preferences.get(*id) != Some(&ExercisePreference::Excluded)
+            && catalog.get(id).is_some_and(|ex| exercise_available(ex, location_equipment))
+    };
+    let first = |options: &[&'static str]| options.iter().copied().find(|id| usable(&id));
+    let Some(engine) = first(&["treadmill-running", "running", "rowing-machine", "air-bike", "ski-erg"])
+    else {
+        return Vec::new();
+    };
+    let stations: Vec<&str> = READY_MADE_STEPS
+        .iter()
+        .filter_map(|options| options.iter().copied().find(|id| *id != engine && usable(&id)))
+        .take(READY_MADE_MAX_STEPS)
+        .collect();
+    if stations.len() < 2 {
+        return Vec::new();
+    }
+    // After the warm-up, a run of about 1 km plus a station and changeovers takes around 10 minutes.
+    let count = usize::from(minutes.saturating_sub(6) / 10).clamp(2, stations.len());
+    (0..count)
+        .flat_map(|i| [engine, stations[i * stations.len() / count]])
+        .map(String::from)
+        .collect()
 }

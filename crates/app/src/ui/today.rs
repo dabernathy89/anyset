@@ -83,6 +83,43 @@ fn duration_keycap(mins: u16, active: bool) -> El {
         )
 }
 
+/// Shows the training days and goal behind the recommended split, and opens them for editing.
+fn training_plan_link(s: &State) -> El {
+    let profile = s.training_profile;
+    let mixed = profile.goal == anyset_engine::TrainingGoal::Mixed;
+    let summary = match (profile.lifting_days, mixed) {
+        (None, false) => "Set days & goal".to_string(),
+        (Some(lift), false) => format!("{lift} lifting days"),
+        (lift, true) => format!(
+            "{} lifting · {} conditioning",
+            lift.unwrap_or(3),
+            profile.conditioning_days
+        ),
+    };
+    row()
+        .key("today_training_plan_btn")
+        .role("button")
+        .label(format!("Training plan: {summary}"))
+        .focusable(true)
+        .w_full()
+        .h(44.0)
+        .px(4.0)
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .on_press(|st: &mut State, tx: &mut Tx| st.open_training_plan(tx))
+        .child(
+            text("Training plan")
+                .font(sans(12.0, 700.0))
+                .color(Color::srgb(TEXT_SECONDARY)),
+        )
+        .child(
+            text(format!("{summary} →"))
+                .font(mono(11.0, 700.0))
+                .color(Color::srgb(TEXT_PRIMARY)),
+        )
+}
+
 pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
     let now_ms = cx.unix_ms();
     if s.active.is_some() {
@@ -767,7 +804,8 @@ pub fn today_screen(s: &State, cx: &mut Cx<State>) -> El {
         .gap(6.0)
         .child(split_row_1)
         .child(split_row_2)
-        .child(split_row_3);
+        .child(split_row_3)
+        .child(training_plan_link(s));
 
     // 6-option Time Budget row (guaranteed zero overflow at 360dp: 52dp x 48dp each)
     let mut dur_row = row().w_full().gap(4.0);
